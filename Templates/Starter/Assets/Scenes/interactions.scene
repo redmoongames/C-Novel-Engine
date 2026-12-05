@@ -1,0 +1,130 @@
+{
+  "schema": 1,
+  "id": "interactions",
+  "name": "Рация и двери",
+  "variables": {
+    "radio_used": false
+  },
+  "objects": [
+    {
+      "id": "map",
+      "name": "Медблок",
+      "type": "Map2D",
+      "asset": "Assets/Maps/interaction-room.map",
+      "ambient": "#877889",
+      "children": [
+        {
+          "id": "camera",
+          "name": "Камера 2D",
+          "type": "Camera",
+          "width": 480,
+          "height": 270
+        },
+        {
+          "id": "player",
+          "name": "Player",
+          "type": "Player",
+          "x": 196,
+          "y": 139
+        },
+        {
+          "id": "radio",
+          "name": "Рация",
+          "type": "Interaction2D",
+          "x": 208,
+          "y": 128,
+          "width": 14,
+          "height": 14,
+          "on_interaction": [
+            {
+              "type": "set_variable",
+              "variable": {
+                "scope": "game",
+                "name": "medical_door_open"
+              },
+              "value": true
+            },
+            {
+              "type": "set_variable",
+              "variable": {
+                "scope": "scene",
+                "name": "radio_used"
+              },
+              "value": true
+            },
+            {
+              "type": "start_novel",
+              "target": "radio-response"
+            }
+          ]
+        },
+        {
+          "id": "medical-door",
+          "name": "Дверь медблока",
+          "type": "Door2D",
+          "x": 224,
+          "y": 112,
+          "widthCells": 3,
+          "axis": "vertical",
+          "openWhen": {
+            "scope": "game",
+            "name": "medical_door_open"
+          }
+        },
+        {
+          "id": "narrow-door",
+          "name": "Дверь 2 × 2",
+          "type": "Door2D",
+          "x": 64,
+          "y": 192,
+          "widthCells": 2,
+          "axis": "horizontal"
+        },
+        {
+          "id": "wide-door",
+          "name": "Дверь 4 × 2",
+          "type": "Door2D",
+          "x": 352,
+          "y": 192,
+          "widthCells": 4,
+          "axis": "horizontal"
+        },
+        {
+          "id": "warm-light",
+          "name": "Лампа",
+          "type": "Light2D",
+          "x": 201,
+          "y": 96,
+          "radius": 130,
+          "color": "#FFD99B",
+          "intensity": 0.8,
+          "softness": 3
+        },
+        {
+          "id": "clinic-light",
+          "name": "Свет в медблоке",
+          "type": "Light2D",
+          "x": 361,
+          "y": 102,
+          "radius": 117,
+          "color": "#A6DAF5",
+          "intensity": 0.43
+        }
+      ]
+    },
+    {
+      "id": "radio-response",
+      "name": "Ответ по рации",
+      "type": "VisualNovel",
+      "asset": "Assets/Novels/radio-door.novel",
+      "layout": "Assets/UI/radio.rml",
+      "mode": "overlay"
+    },
+    {
+      "id": "hud",
+      "name": "Подсказки",
+      "type": "Interface",
+      "asset": "Assets/UI/interactions.rml"
+    }
+  ]
+}

@@ -1,0 +1,134 @@
+#pragma once
+
+#include "Core/Project.hpp"
+#include "Core/Gameplay.hpp"
+#include "Core/ObjectMetadata.hpp"
+#include "World/Lighting.hpp"
+
+#include <map>
+#include <optional>
+
+namespace cn {
+
+struct TileAtlas {
+    std::uint32_t first;
+    int count, columns, width, height, spacing, margin;
+    fs::path image, definition;
+};
+
+struct TileLayer {
+    std::string name;
+    int width, height;
+    std::vector<std::uint32_t> cells;
+};
+
+struct MapSprite {
+    SDL_FRect bounds;
+    fs::path image;
+    float depth;
+    std::optional<SDL_FRect> source;
+    bool flipX = false;
+    std::string objectId;
+    int layer = 0;
+};
+
+struct MapDoor {
+    std::string id;
+    SDL_FRect bounds;
+    MapSprite closedSprite, openSprite;
+    bool open;
+    std::optional<VariableRef> openWhen;
+    bool cutsWall = false;
+    bool vertical = false;
+    bool openWhenValue = true;
+    int layer = 0;
+};
+
+struct MapLight {
+    std::string id;
+    SceneLight emitter;
+    bool enabled;
+    std::optional<VariableRef> enabledWhen;
+    bool enabledWhenValue = true;
+    int layer = 0;
+};
+
+struct MapObstacle {
+    SDL_FRect bounds;
+    VariableRef activeWhen;
+    bool activeWhenValue;
+    bool active = true;
+};
+
+struct MapFurniture {
+    SDL_FRect artwork, footprint;
+    std::string surface;
+};
+
+struct MapPlaceholder {
+    SDL_FRect bounds;
+    int layer;
+    std::string objectId;
+};
+
+struct Map2D {
+    int tileWidth = 16, tileHeight = 16, columns = 0, rows = 0;
+    SDL_Color floor{64, 50, 50, 255};
+    SDL_Color ambient{255, 255, 255, 255};
+    bool tiled = false, lighting = false;
+    bool lamp = false, drawPlayer = true;
+    int layer = 0, playerLayer = 0;
+    SDL_Point playerFacing{0,1};
+    SDL_FPoint spawn{64, 64};
+    std::map<std::string, SDL_FPoint> spawns;
+    fs::path playerImage;
+    std::string playerObjectId;
+    float playerSpeed = 86.f;
+    float playerFootAnchorY = .5f;
+    SDL_FPoint playerFootprint{8, 8};
+    SDL_FPoint playerAnchor{12, 27};
+    SDL_FPoint playerSize{24, 28};
+    int walkFrames = 0;
+    float walkCycle = .43f;
+    std::optional<SDL_FRect> playerSource;
+    std::vector<TileAtlas> atlases;
+    std::vector<TileLayer> back, front;
+    std::vector<MapSprite> sprites;
+    std::map<std::string, MapFurniture> furniture;
+    std::vector<SDL_FRect> walls, wallCollision, obstacles, casters;
+    std::vector<MapPlaceholder> placeholders;
+    std::vector<MapDoor> doors;
+    std::vector<MapObstacle> conditionalObstacles;
+    std::vector<WallLightReceiver> wallReceivers;
+    std::vector<MapLight> lights;
+};
+
+const Json* findMap2D(const Json& nodes);
+Map2D loadMap2D(const Project& project, const Json& mapNode, std::string_view omittedObject = {});
+MapLight readMapLight(const Json& node);
+SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
+MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);
+bool canWalk(const Map2D& map, SDL_FRect body);
+float cameraOffset(float center, float frame, float world);
+
+struct MapViewport {
+    SDL_FPoint origin;
+    int width, height;
+    float scale = 1.f;
+    LayerMask layers = allLayers;
+    std::string_view suppressedObject{};
+};
+
+class MapRenderer {
+public:
+    void draw(SDL_Renderer* renderer, const Map2D& map, MapViewport view, SDL_FPoint player,
+              SDL_Point facing, bool lighting = true, float walkTime = 0.f);
+    SDL_Texture* image(SDL_Renderer* renderer, const fs::path& path);
+
+private:
+    using Texture = std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)>;
+    std::map<fs::path, Texture> images_;
+    SceneLighting lighting_;
+};
+
+}

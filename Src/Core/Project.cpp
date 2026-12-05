@@ -1,4 +1,5 @@
 #include "Core/Project.hpp"
+#include "Core/ObjectMetadata.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,20 +33,26 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     return nullptr;
 }
 
-void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids) {
+void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata) {
     if (!nodes.is_array()) throw std::runtime_error("objects must be an array");
     for (const auto& node : nodes) {
         const auto id = node.at("id").get<std::string>();
         const auto type = node.at("type").get<std::string>();
         if (id.empty() || !ids.insert(id).second) throw std::runtime_error("Duplicate or empty object ID: " + id);
         if (node.contains("enabled") && !node.at("enabled").is_boolean()) throw std::runtime_error("Invalid enabled field: " + id);
+        const auto tag=objectTag(node);
+        if (std::find(metadata.tags.begin(),metadata.tags.end(),tag)==metadata.tags.end())
+            throw std::runtime_error(id+" references unknown tag "+tag);
+        if (metadata.layers[objectLayer(node)].empty())
+            throw std::runtime_error(id+" references an unnamed layer");
+        if (type=="Camera") readLayerMask(node,"cullingMask");
         for (const auto key : {"asset", "layout", "style"}) {
             if (!node.contains(key)) continue;
             const auto file = node.at(key).get<std::string>();
             if (!file.empty() && !fs::is_regular_file(project.asset(file)))
                 throw std::runtime_error(id + " references missing " + file);
         }
-        if (node.contains("children")) validateNodes(project, node.at("children"), ids);
+        if (node.contains("children")) validateNodes(project, node.at("children"), ids, metadata);
     }
 }
 }
@@ -168,12 +175,19 @@ Json Project::validate() const {
     } catch (const std::exception& error) {
         issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
     }
+    ObjectMetadata metadata;
+    try {
+        metadata=objectMetadata(data);
+    } catch (const std::exception& error) {
+        issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
+        return issues;
+    }
     for (const auto& [id, file] : data.at("scenes").items()) {
         try {
             const auto scene = readJson(scenePath(id));
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
             std::set<std::string> ids{"scene"};
-            validateNodes(*this, scene.at("objects"), ids);
+            validateNodes(*this, scene.at("objects"), ids, metadata);
         } catch (const std::exception& error) {
             issues.push_back({{"path", file}, {"message", error.what()}});
         }

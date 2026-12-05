@@ -54,18 +54,94 @@ def within(root, filename):
 
 def validate(root, manifest):
     issues = []
+    tags = {"Untagged", "Respawn", "Finish", "MainCamera", "Player", "GameController"}
+    layers = {"0": "Default", "1": "TransparentFX", "2": "Ignore Raycast", "4": "Water", "5": "UI"}
+
+    def valid_label(label):
+        return isinstance(label, str) and label.strip() and not any(char in label for char in "\t\r\n")
+
+    custom_tags = manifest.get("tags", [])
+    custom_layers = manifest.get("layers", {})
+    if not isinstance(custom_tags, list) or not isinstance(custom_layers, dict):
+        issues.append({"path": "project.cnproj", "message": "Tags must be a list and layers must map slots to names"})
+        return issues
+    for tag in custom_tags:
+        if not valid_label(tag) or tag in tags:
+            issues.append({"path": "project.cnproj", "message": f"Invalid or duplicate tag: {tag}"})
+        else:
+            tags.add(tag)
+    slots = {str(slot) for slot in range(8, 32)}
+    for slot, layer in custom_layers.items():
+        if slot not in slots or not valid_label(layer) or layer in layers.values():
+            issues.append({"path": "project.cnproj", "message": f"Invalid or duplicate layer {slot}: {layer}"})
+        else:
+            layers[slot] = layer
+
     def check(location):
         if not within(root, location).is_file():
             issues.append({"path": location, "message": "Missing file"})
+    checked_tilesets = set()
+    checked_furniture = {}
+
+    def tileset(location):
+        path = within(root, location)
+        if path in checked_tilesets:
+            return
+        checked_tilesets.add(path)
+        check(location)
+        if path.is_file():
+            descriptor = read(path)
+            check(str((path.parent / descriptor["image"]).relative_to(root)))
+
+    def furniture(location):
+        path = within(root, location)
+        if path not in checked_furniture:
+            checked_furniture[path] = read(path)
+            for view in checked_furniture[path]["views"].values():
+                check(view["image"])
+        return checked_furniture[path]
+
+    if catalog := manifest.get("tileCatalog"):
+        check(catalog)
+        path = within(root, catalog)
+        if path.is_file():
+            for item in read(path)["tilesets"]:
+                tileset(item["asset"])
+
     def visit(nodes, ids, scene):
         for node in nodes:
             key = node["id"]
             if key in ids or not key:
                 issues.append({"path": scene, "message": f"Duplicate or empty object ID: {key}"})
             ids.add(key)
-            for field in ("asset", "layout", "style"):
+            tag = node.get("tag", "Untagged")
+            layer = node.get("layer", 0)
+            if not isinstance(tag, str) or tag not in tags:
+                issues.append({"path": scene, "message": f"{key} references an unknown tag"})
+            if type(layer) is not int or str(layer) not in layers:
+                issues.append({"path": scene, "message": f"{key} references an unnamed layer"})
+            if node.get("type") == "Camera":
+                mask = node.get("cullingMask", 0xFFFFFFFF)
+                if type(mask) is not int or not 0 <= mask <= 0xFFFFFFFF:
+                    issues.append({"path": scene, "message": f"{key} has an invalid 32-bit culling mask"})
+            for field in ("asset", "layout", "style", "openAsset", "overlayAsset"):
                 if node.get(field):
                     check(node[field])
+            asset = node.get("asset", "")
+            if asset.endswith(".furniture") and within(root, asset).is_file():
+                definition = furniture(asset)
+                view = node.get("orientation", definition.get("defaultView", "front"))
+                if view not in definition["views"]:
+                    issues.append({"path": scene, "message": f"Unavailable furniture view: {view} on {key}"})
+            if asset.endswith(".tmj") and within(root, asset).is_file():
+                map_file = within(root, asset)
+                for atlas in read(map_file)["tilesets"]:
+                    if "source" in atlas:
+                        tileset(str((map_file.parent / atlas["source"]).relative_to(root)))
+                    elif "image" in atlas:
+                        check(str((map_file.parent / atlas["image"]).relative_to(root)))
+                for atlas in node.get("extraTilesets", []):
+                    tileset(atlas["source"])
             visit(node.get("children", []), ids, scene)
     check(manifest["startup"]["source"])
     if manifest["startup"]["scene"] not in manifest["scenes"]:
@@ -340,7 +416,7 @@ def main():
     build.add_argument("--arch")
     build.add_argument("--version")
     live=commands.choices["agent"]
-    live.add_argument("action",choices=["status","open","document","select","add","rename","enabled","save","undo","redo","play","stop","snapshot"])
+    live.add_argument("action",choices=["status","open","document","select","add","move","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
     live.add_argument("--scene",default="")
     live.add_argument("--node",default="")
     live.add_argument("--type",default="Group")
