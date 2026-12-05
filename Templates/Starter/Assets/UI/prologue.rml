@@ -1,0 +1,3 @@
+<rml><body id="prologue-controls">
+  <button id="skip" x="350" y="14" width="110" height="27" onclick="load_scene mansion">Skip</button>
+</body></rml>

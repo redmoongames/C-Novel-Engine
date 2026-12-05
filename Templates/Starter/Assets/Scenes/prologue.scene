@@ -1,0 +1,7 @@
+{
+  "schema": 1, "id": "prologue", "name": "Prologue",
+  "objects": [
+    {"id": "intro", "name": "Prologue", "type": "VisualNovel", "asset": "Assets/Novels/prologue.novel", "layout": "Assets/UI/dialogue.rml", "mode": "modal", "autoplay": true},
+    {"id": "skip", "name": "Prologue controls", "type": "Interface", "asset": "Assets/UI/prologue.rml"}
+  ]
+}

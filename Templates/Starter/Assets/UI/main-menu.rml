@@ -1,0 +1,6 @@
+<rml><body id="main-menu">
+  <h1 id="game-title" x="100" y="46" width="300">C-Novels</h1>
+  <button id="new-game" x="142" y="107" width="196" height="34" onclick="new_game mansion">New Game</button>
+  <button id="play-prologue" x="142" y="153" width="196" height="34" onclick="load_scene prologue">Prologue</button>
+  <button id="quit" x="142" y="199" width="196" height="34" onclick="quit">Quit</button>
+</body></rml>

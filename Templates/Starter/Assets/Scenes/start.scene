@@ -1,0 +1,6 @@
+{
+  "schema": 1, "id": "start", "name": "Main Menu",
+  "objects": [
+    {"id": "main-menu", "name": "Main menu", "type": "Interface", "asset": "Assets/UI/main-menu.rml"}
+  ]
+}

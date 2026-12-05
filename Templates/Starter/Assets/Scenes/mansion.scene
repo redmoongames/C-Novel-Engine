@@ -1,0 +1,15 @@
+{
+  "schema": 1, "id": "mansion", "name": "First Room",
+  "objects": [
+    {"id": "map", "name": "First room", "type": "Map2D", "asset": "Assets/Maps/first-room.map", "children": [
+      {"id": "camera", "name": "Camera", "type": "Camera", "width": 480, "height": 270},
+      {"id": "player", "name": "Player", "type": "Player", "x": 80, "y": 104},
+      {"id": "light", "name": "Ceiling light", "type": "Light", "x": 150, "y": 70},
+      {"id": "table", "name": "Table", "type": "Furniture", "x": 128, "y": 96, "width": 32, "height": 16},
+      {"id": "door", "name": "Door", "type": "Trigger", "x": 352, "y": 98, "width": 24, "height": 36, "novel": "dialogue"}
+    ]},
+    {"id": "hud", "name": "HUD", "type": "Interface", "asset": "Assets/UI/hud.rml"},
+    {"id": "dialogue", "name": "Dialogue", "type": "VisualNovel", "asset": "Assets/Novels/dialogue.novel", "layout": "Assets/UI/dialogue.rml", "mode": "modal"},
+    {"id": "radio", "name": "Radio", "type": "VisualNovel", "asset": "Assets/Novels/radio.novel", "layout": "Assets/UI/radio.rml", "mode": "overlay"}
+  ]
+}

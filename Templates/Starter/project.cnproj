@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "New Project",
+  "runtime": "cnovels",
+  "startup": {"source": "src/main.cpp", "scene": "start"},
+  "scenes": {
+    "start": "Assets/Scenes/start.scene",
+    "mansion": "Assets/Scenes/mansion.scene",
+    "prologue": "Assets/Scenes/prologue.scene"
+  }
+}
