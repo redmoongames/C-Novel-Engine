@@ -77,6 +77,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     BOOL _tiled;
     BOOL _hasView;
     BOOL _space;
+    BOOL _spacePanDrag;
     std::optional<cn::Map2D> _world;
     std::unique_ptr<SDL_Surface, std::integral_constant<decltype(&SDL_DestroySurface), &SDL_DestroySurface>> _worldSurface;
     std::unique_ptr<SDL_Renderer, std::integral_constant<decltype(&SDL_DestroyRenderer), &SDL_DestroyRenderer>> _worldRenderer;
@@ -109,6 +110,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
         _zoom=1;
         _previewLighting=YES;
         _dragLightingFPS=10;
+        _scrollSensitivity=studio::defaultSceneScrollSensitivity;
         _visibleLayers=cn::allLayers;
         _images=[NSMutableDictionary dictionary];
     }
@@ -119,7 +121,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)resignFirstResponder {
     [self cancelMove];
-    _space=NO;
+    [self setSpacePan:NO];
     return [super resignFirstResponder];
 }
 - (void)dealloc {
@@ -128,11 +130,17 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 - (void)setHidden:(BOOL)hidden {
-    if (hidden) [self cancelMove];
+    if (hidden) {
+        [self cancelMove];
+        [self setSpacePan:NO];
+    }
     [super setHidden:hidden];
 }
 - (void)viewWillMoveToWindow:(NSWindow*)window {
-    if (window!=self.window) [self cancelMove];
+    if (window!=self.window) {
+        [self cancelMove];
+        [self setSpacePan:NO];
+    }
     [super viewWillMoveToWindow:window];
 }
 - (void)showProject:(const cn::Project&)project document:(const cn::Document&)document {
@@ -629,7 +637,12 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
 - (void)mouseDown:(NSEvent*)event {
     if (self.onFocus) self.onFocus();
     [self.window makeFirstResponder:self];
-    if (_space) { _drag=event.locationInWindow; return; }
+    if (_space) {
+        _drag=event.locationInWindow;
+        _spacePanDrag=YES;
+        [self updatePanCursor];
+        return;
+    }
     [self cancelMove];
     const auto point=[self mapPoint:event];
     if (_world && self.tileBrushLayer.length) {
@@ -817,7 +830,10 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
 }
 
 - (void)mouseDragged:(NSEvent*)event {
-    if (_space) { [self pan:event]; return; }
+    if (_space) {
+        if (_spacePanDrag) [self pan:event];
+        return;
+    }
     if (_moveID && !_moving) {
         const auto point=[self mapPoint:event];
         if (std::hypot(point.x-_moveStart.x,point.y-_moveStart.y)*_zoom>3) [self beginMove];
@@ -825,6 +841,11 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     [self trackMove:event];
 }
 - (void)mouseUp:(NSEvent*)event {
+    if (_spacePanDrag) {
+        _spacePanDrag=NO;
+        [self updatePanCursor];
+        return;
+    }
     [self trackMove:event];
     if (!_moving || !_pointerOnCanvas || !_destination || !_destination->problem.empty()) {
         [self cancelMove];
@@ -862,7 +883,9 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     if (self.onFocus) self.onFocus();
     const auto point=[self mapPoint:event];
     const auto view=[self convertPoint:event.locationInWindow fromView:nil];
-    _zoom=std::clamp<CGFloat>(_zoom*std::exp(event.scrollingDeltaY*.035),.12,8);
+    constexpr CGFloat baseZoomRate=.035;
+    const auto rate=baseZoomRate*self.scrollSensitivity/100.;
+    _zoom=std::clamp<CGFloat>(_zoom*std::exp(event.scrollingDeltaY*rate),.12,8);
     _offset=NSMakePoint(view.x-point.x*_zoom,view.y-point.y*_zoom);
     [self trackMove:event];
     [self setNeedsDisplay:YES];
@@ -874,7 +897,10 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
         if (_moving && _pointerOnCanvas) [self updateMoveAt:_lastMovePointer];
         return;
     }
-    if (event.keyCode==49) { _space=YES; return; }
+    if (event.keyCode==49 && !(event.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
+        if (!event.isARepeat) [self setSpacePan:YES];
+        return;
+    }
     if (event.keyCode>=123 && event.keyCode<=126) {
         const auto key=event.keyCode;
         _offset.x+=(key==123?20:key==124?-20:0);
@@ -886,16 +912,45 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     [super keyDown:event];
 }
 - (void)keyUp:(NSEvent*)event {
-    if (event.keyCode==49) _space=NO;
+    if (event.keyCode==49 && _space) [self setSpacePan:NO];
     else [super keyUp:event];
 }
 - (cn::Json)viewState {
-    Json state{{"zoom",_zoom},{"offset",{_offset.x,_offset.y}},{"lighting",static_cast<bool>(self.previewLighting)},{"visibleLayers",self.visibleLayers},{"dragLightingFPS",self.dragLightingFPS}};
+    Json state{{"zoom",_zoom},{"offset",{_offset.x,_offset.y}},{"lighting",static_cast<bool>(self.previewLighting)},{"visibleLayers",self.visibleLayers},{"dragLightingFPS",self.dragLightingFPS},{"scrollSensitivity",self.scrollSensitivity}};
     if (_moving && _destination) state["move"]={{"id",_moveID.UTF8String},
         {"position",{_destination->position.x,_destination->position.y}},{"visible",bool(_pointerOnCanvas)},
         {"valid",bool(_pointerOnCanvas) && _destination->problem.empty()},{"problem",std::string(_destination->problem)}};
     if (_dragLightIndex) state["move"]["lightPreviewPosition"]={_dragLightPosition.x,_dragLightPosition.y};
     return state;
 }
-- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor]; }
+- (void)setScrollSensitivity:(NSInteger)value {
+    _scrollSensitivity=std::clamp(value,studio::minSceneScrollSensitivity,studio::maxSceneScrollSensitivity);
+}
+
+- (NSCursor*)sceneCursor {
+    if (_spacePanDrag) return NSCursor.closedHandCursor;
+    return _space?NSCursor.openHandCursor:NSCursor.crosshairCursor;
+}
+
+- (void)updatePanCursor {
+    auto window=self.window;
+    [window invalidateCursorRectsForView:self];
+    if (!window.isKeyWindow || self.isHiddenOrHasHiddenAncestor) return;
+    auto root=window.contentView;
+    const auto pointer=window.mouseLocationOutsideOfEventStream;
+    auto hit=[root hitTest:[root.superview convertPoint:pointer fromView:nil]];
+    if (hit==self || [hit isDescendantOf:self]) [[self sceneCursor] set];
+}
+
+- (void)setSpacePan:(BOOL)pressed {
+    if (_space==pressed) return;
+    _space=pressed;
+    _spacePanDrag=NO;
+    if (pressed) [self cancelMove];
+    [self updatePanCursor];
+}
+
+- (void)resetCursorRects {
+    [self addCursorRect:NSIntersectionRect(self.bounds,self.visibleRect) cursor:[self sceneCursor]];
+}
 @end

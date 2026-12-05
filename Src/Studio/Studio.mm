@@ -12,6 +12,7 @@
 #include "Core/Interface.hpp"
 #include "World/Map2D.hpp"
 #include "Studio/MapPlacement.hpp"
+#include "stb_image.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,165 @@
 using cn::Json;
 namespace fs = std::filesystem;
 namespace {
+constexpr CGFloat inspectorFieldInset=4;
+
+NSRect inspectorTextBounds(NSRect frame,NSFont* font,CGFloat left,CGFloat right) {
+    font=font ?: [NSFont systemFontOfSize:cn::studio::defaultFontSize];
+    const CGFloat line=std::ceil(font.ascender-font.descender+font.leading);
+    const auto top=std::max<CGFloat>(0,std::floor((NSHeight(frame)-line)/2));
+    return NSMakeRect(NSMinX(frame)+left,NSMinY(frame)+top,
+                      std::max<CGFloat>(0,NSWidth(frame)-left-right),NSHeight(frame)-top*2);
+}
+}
+
+@interface CNInspectorPopupCell : NSPopUpButtonCell
+@end
+
+@implementation CNInspectorPopupCell
+- (void)drawWithFrame:(NSRect)frame inView:(NSView*)view {
+    using namespace cn::studio;
+    if (self.isHighlighted) {
+        [color(Surface::InactiveSelection) setFill];
+        NSRectFill(NSInsetRect(frame,1,1));
+    }
+    const auto textColor=color(self.isEnabled?Surface::DropdownText:Surface::Caption);
+    auto font=self.font ?: [NSFont systemFontOfSize:defaultFontSize];
+    auto paragraph=[NSMutableParagraphStyle new];
+    paragraph.lineBreakMode=NSLineBreakByTruncatingTail;
+    const auto textRect=inspectorTextBounds(frame,font,8,17);
+    auto content=[[NSCell alloc] initTextCell:self.title ?: @""];
+    content.font=font;
+    content.usesSingleLineMode=YES;
+    content.lineBreakMode=NSLineBreakByTruncatingTail;
+    content.attributedStringValue=[[NSAttributedString alloc] initWithString:self.title ?: @""
+        attributes:@{NSFontAttributeName:font,NSForegroundColorAttributeName:textColor,NSParagraphStyleAttributeName:paragraph}];
+    [content drawInteriorWithFrame:textRect inView:view];
+    const CGFloat x=NSMaxX(frame)-9,y=NSMidY(frame),down=view.isFlipped?1:-1;
+    auto arrow=[NSBezierPath bezierPath];
+    [arrow moveToPoint:NSMakePoint(x-3,y-down)];
+    [arrow lineToPoint:NSMakePoint(x+3,y-down)];
+    [arrow lineToPoint:NSMakePoint(x,y+2*down)];
+    [arrow closePath];
+    [textColor setFill];
+    [arrow fill];
+}
+@end
+
+@interface CNInspectorPopup : NSPopUpButton
+@end
+
+@implementation CNInspectorPopup
++ (Class)cellClass { return CNInspectorPopupCell.class; }
+@end
+
+@interface CNInspectorToggleCell : NSButtonCell
+@end
+
+@implementation CNInspectorToggleCell
+- (void)drawWithFrame:(NSRect)frame inView:(NSView*)view {
+    using namespace cn::studio;
+    const auto box=NSMakeRect(NSMidX(frame)-6,NSMidY(frame)-6,12,12);
+    [color(self.isHighlighted?Surface::InactiveSelection:Surface::Field) setFill];
+    NSRectFill(box);
+    [color(self.state==NSControlStateValueOn?Surface::Accent:Surface::Caption) setStroke];
+    NSFrameRect(box);
+    if (self.state==NSControlStateValueOn) {
+        const CGFloat x=NSMidX(box),y=NSMidY(box),down=view.isFlipped?1:-1;
+        auto check=[NSBezierPath bezierPath];
+        check.lineWidth=1.5;
+        [check moveToPoint:NSMakePoint(x-3,y)];
+        [check lineToPoint:NSMakePoint(x-1,y+2*down)];
+        [check lineToPoint:NSMakePoint(x+3,y-3*down)];
+        [check stroke];
+    }
+}
+@end
+
+@interface CNInspectorToggle : NSButton
+@end
+
+@implementation CNInspectorToggle
++ (Class)cellClass { return CNInspectorToggleCell.class; }
+- (NSSize)intrinsicContentSize { return NSMakeSize(16,16); }
+@end
+
+@interface CNInspectorFieldCell : NSTextFieldCell
+@end
+
+@implementation CNInspectorFieldCell
+- (NSRect)drawingRectForBounds:(NSRect)bounds {
+    return inspectorTextBounds([super drawingRectForBounds:bounds],self.font,inspectorFieldInset,inspectorFieldInset);
+}
+- (void)editWithFrame:(NSRect)frame inView:(NSView*)view editor:(NSText*)editor
+            delegate:(id)delegate event:(NSEvent*)event {
+    [super editWithFrame:inspectorTextBounds(frame,self.font,inspectorFieldInset,inspectorFieldInset)
+                  inView:view editor:editor delegate:delegate event:event];
+}
+- (void)selectWithFrame:(NSRect)frame inView:(NSView*)view editor:(NSText*)editor
+              delegate:(id)delegate start:(NSInteger)start length:(NSInteger)length {
+    [super selectWithFrame:inspectorTextBounds(frame,self.font,inspectorFieldInset,inspectorFieldInset)
+                    inView:view editor:editor delegate:delegate start:start length:length];
+}
+@end
+
+@interface CNInspectorField : NSTextField
+@end
+
+@implementation CNInspectorField
++ (Class)cellClass { return CNInspectorFieldCell.class; }
+@end
+
+@interface CNStudioWindow : NSWindow
+@end
+
+@implementation CNStudioWindow {
+    __weak CNMapView* _spaceCanvas;
+}
+
+- (void)sendEvent:(NSEvent*)event {
+    auto responder=self.firstResponder;
+    auto text=[responder isKindOfClass:NSTextView.class]?(NSTextView*)responder:nil;
+    if (text.isFieldEditor && (event.type==NSEventTypeLeftMouseDown ||
+        event.type==NSEventTypeRightMouseDown || event.type==NSEventTypeOtherMouseDown)) {
+        auto field=[text.delegate isKindOfClass:NSTextField.class]?(NSTextField*)text.delegate:nil;
+        if (field.currentEditor==text) {
+            const auto click=[field convertPoint:event.locationInWindow fromView:nil];
+            if (!NSPointInRect(click,NSIntersectionRect(field.bounds,field.visibleRect))) [self makeFirstResponder:self];
+        }
+    }
+    if (event.type==NSEventTypeKeyUp && event.keyCode==49 && _spaceCanvas) {
+        [_spaceCanvas setSpacePan:NO];
+        _spaceCanvas=nil;
+        return;
+    }
+    if (event.type==NSEventTypeKeyDown && event.keyCode==49 && !text.isEditable &&
+        !(event.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl|NSEventModifierFlagOption))) {
+        if (_spaceCanvas) return;
+        if (!event.isARepeat) {
+            auto root=self.contentView;
+            const auto pointer=self.mouseLocationOutsideOfEventStream;
+            NSView* view=[root hitTest:[root.superview convertPoint:pointer fromView:nil]];
+            while (view && ![view isKindOfClass:CNMapView.class]) view=view.superview;
+            auto canvas=(CNMapView*)view;
+            if (!canvas && [responder isKindOfClass:CNMapView.class]) canvas=(CNMapView*)responder;
+            if (canvas && !canvas.isHiddenOrHasHiddenAncestor && canvas.window==self) {
+                _spaceCanvas=canvas;
+                [canvas setSpacePan:YES];
+                return;
+            }
+        }
+    }
+    [super sendEvent:event];
+}
+
+- (void)resignKeyWindow {
+    [super resignKeyWindow];
+    [_spaceCanvas setSpacePan:NO];
+    _spaceCanvas=nil;
+}
+@end
+
+namespace {
 using cn::studio::Surface;
 using cn::studio::color;
 using cn::studio::trackFont;
@@ -34,6 +194,14 @@ NSString* ns(const std::string& value) {
 }
 std::string cpp(NSString* value) { return value.UTF8String ?: ""; }
 NSString* const dragLightingRateKey=@"studio-drag-lighting-fps";
+NSString* const sceneScrollSensitivityKey=@"studio-scene-scroll-sensitivity";
+
+NSInteger sceneScrollSensitivity() {
+    id stored=[NSUserDefaults.standardUserDefaults objectForKey:sceneScrollSensitivityKey];
+    return [stored isKindOfClass:NSNumber.class]
+        ?std::clamp<NSInteger>([stored integerValue],cn::studio::minSceneScrollSensitivity,cn::studio::maxSceneScrollSensitivity)
+        :cn::studio::defaultSceneScrollSensitivity;
+}
 
 NSInteger dragLightingRate() {
     id stored=[NSUserDefaults.standardUserDefaults objectForKey:dragLightingRateKey];
@@ -115,6 +283,237 @@ NSStackView* stack(NSArray<NSView*>* views,NSUserInterfaceLayoutOrientation axis
         if ([child isKindOfClass:NSControl.class]) trackFont(child);
     return view;
 }
+NSPopUpButton* inspectorPopup(NSArray<NSString*>* options,NSInteger index) {
+    auto control=[[NSPopUpButton alloc] initWithFrame:NSZeroRect];
+    [control addItemsWithTitles:options];
+    [control selectItemAtIndex:std::max<NSInteger>(0,index)];
+    return control;
+}
+
+void inspectorControl(NSControl* control) {
+    control.controlSize=NSControlSizeSmall;
+    control.wantsLayer=YES;
+    control.layer.backgroundColor=color(Surface::Field).CGColor;
+    control.layer.borderColor=color(Surface::Border).CGColor;
+    control.layer.borderWidth=1;
+    control.layer.cornerRadius=2;
+    [control setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                      forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [control.heightAnchor constraintGreaterThanOrEqualToConstant:18].active=YES;
+    trackFont(control);
+}
+
+NSPopUpButton* compactPopup(NSArray<NSString*>* options,NSInteger index) {
+    auto popup=[[CNInspectorPopup alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [popup addItemsWithTitles:options];
+    if (index>=0) [popup selectItemAtIndex:index];
+    popup.bordered=NO;
+    [popup setContentHuggingPriority:NSLayoutPriorityDefaultLow-2 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    inspectorControl(popup);
+    popup.layer.backgroundColor=color(Surface::Dropdown).CGColor;
+    return popup;
+}
+
+NSString* objectKindLabel(cn::FurnitureKind kind) {
+    switch (kind) {
+    case cn::FurnitureKind::WallTexture: return @"Настенная текстура";
+    case cn::FurnitureKind::FloorTexture: return @"Напольная текстура";
+    case cn::FurnitureKind::Ceiling: return @"Потолочный объект";
+    case cn::FurnitureKind::FloorObject: return @"Напольный объект";
+    }
+    return @"";
+}
+
+struct ObjectSprite {
+    fs::path file;
+    Json view=Json::object();
+};
+
+struct ObjectLibraryEntry {
+    std::string path, title;
+    cn::FurnitureKind kind;
+    SDL_FPoint cells;
+    ObjectSprite sprite;
+};
+
+NSString* cellDimensions(SDL_FPoint cells) {
+    return [NSString stringWithFormat:@"%g × %g кл.",cells.x,cells.y];
+}
+
+NSImage* objectThumbnail(const ObjectSprite& sprite) {
+    if (sprite.file.empty()) return nil;
+    const auto foundRegion=sprite.view.find("spriteRegion");
+    const auto region=foundRegion==sprite.view.end()?Json::array():*foundRegion;
+    if (!region.is_array() || (!region.empty() && (region.size()!=4 ||
+        !std::all_of(region.begin(),region.end(),[](const auto& value){return value.is_number();})))) return nil;
+    const auto flip=sprite.view.find("flipX");
+    const bool flipped=flip!=sprite.view.end() && flip->is_boolean() && flip->get<bool>();
+    std::error_code error;
+    const auto stamp=fs::last_write_time(sprite.file,error);
+    if (error) return nil;
+    NSString* key=ns(sprite.file.string()+"|"+region.dump()+"|"+(flipped?"left":"right")+"|"+
+                     std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(stamp.time_since_epoch()).count()));
+    static NSCache<NSString*,NSImage*>* cache=[] {
+        auto result=[NSCache new];
+        result.totalCostLimit=6*1024*1024;
+        return result;
+    }();
+    if (auto cached=[cache objectForKey:key]) return cached;
+    auto image=[[NSImage alloc] initWithContentsOfFile:ns(sprite.file.string())];
+    const auto source=[image CGImageForProposedRect:nullptr context:nil hints:nil];
+    if (!source) return nil;
+    auto crop=region.size()==4?CGImageCreateWithImageInRect(source,CGRectMake(region.at(0),region.at(1),region.at(2),region.at(3))):nullptr;
+    if (!region.empty() && !crop) return nil;
+    const auto bitmap=crop?crop:source;
+    const auto width=CGImageGetWidth(bitmap),height=CGImageGetHeight(bitmap);
+    constexpr CGFloat maxSize=108;
+    const auto scale=maxSize/std::max(width,height);
+    const auto w=std::max<std::size_t>(1,std::lround(width*scale)),h=std::max<std::size_t>(1,std::lround(height*scale));
+    auto space=CGColorSpaceCreateDeviceRGB();
+    auto canvas=CGBitmapContextCreate(nullptr,w,h,8,0,space,kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    NSImage* result=nil;
+    if (canvas) {
+        CGContextSetInterpolationQuality(canvas,kCGInterpolationNone);
+        if (flipped) {
+            CGContextTranslateCTM(canvas,w,0);
+            CGContextScaleCTM(canvas,-1,1);
+        }
+        CGContextDrawImage(canvas,CGRectMake(0,0,w,h),bitmap);
+        auto pixels=CGBitmapContextCreateImage(canvas);
+        if (pixels) {
+            result=[[NSImage alloc] initWithCGImage:pixels size:NSMakeSize(w,h)];
+            CGImageRelease(pixels);
+            [cache setObject:result forKey:key cost:w*h*4];
+        }
+        CGContextRelease(canvas);
+    }
+    if (crop) CGImageRelease(crop);
+    return result;
+}
+
+NSImageView* objectPreview() {
+    auto view=[NSImageView imageViewWithImage:[NSImage new]];
+    view.imageScaling=NSImageScaleProportionallyDown;
+    view.wantsLayer=YES;
+    view.layer.backgroundColor=color(Surface::List).CGColor;
+    view.layer.magnificationFilter=kCAFilterNearest;
+    return view;
+}
+
+void setObjectPreview(NSImageView* preview,const ObjectSprite& sprite) {
+    preview.image=objectThumbnail(sprite) ?: [NSImage imageWithSystemSymbolName:@"shippingbox" accessibilityDescription:@"Объект"];
+}
+
+std::string libraryOrientation(const cn::Project& project,const Json& definition) {
+    const auto orientation=definition.value("defaultView",std::string{"front"});
+    const auto& view=definition.at("views").at(orientation);
+    cn::furnitureCells(definition,orientation);
+    if (!fs::is_regular_file(project.asset(view.at("image").get<std::string>())))
+        throw std::runtime_error("Спрайт объекта не найден");
+    return orientation;
+}
+
+std::vector<ObjectLibraryEntry> objectLibrary(const cn::Project& project) {
+    std::vector<ObjectLibraryEntry> entries;
+    std::error_code ec;
+    fs::recursive_directory_iterator cursor(project.root()/"Assets",fs::directory_options::skip_permission_denied,ec),end;
+    while (!ec && cursor!=end) {
+        const auto& path=cursor->path();
+        if (path.extension()==".furniture") {
+            try {
+                const auto relative=path.lexically_relative(project.root()).generic_string();
+                const auto definition=cn::readJson(project.asset(relative));
+                const auto key=libraryOrientation(project,definition);
+                const auto& frame=definition.at("views").at(key);
+                entries.push_back({relative,definition.value("name",path.stem().string()),cn::furnitureKind(definition),
+                    cn::furnitureCells(definition,key),{project.asset(frame.at("image")),frame}});
+            } catch (const std::exception&) {
+                // Incomplete catalog assets remain editable in the Assets panel.
+            }
+        }
+        cursor.increment(ec);
+    }
+    std::sort(entries.begin(),entries.end(),[](const auto& a,const auto& b) {
+        const auto order=[ns(a.title) localizedStandardCompare:ns(b.title)];
+        return order==NSOrderedSame?a.path<b.path:order==NSOrderedAscending;
+    });
+    return entries;
+}
+
+NSURL* draggedFurniture(NSPasteboard* pasteboard) {
+    auto urls=[pasteboard readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    auto url=(NSURL*)urls.firstObject;
+    return urls.count==1 && url.isFileURL && [url.pathExtension isEqualToString:@"furniture"]?url:nil;
+}
+
+struct ObjectImport {
+    std::string asset;
+    fs::path newDirectory;
+};
+
+ObjectImport importObjectAsset(const cn::Project& project,const fs::path& file) {
+    const auto source=fs::canonical(file);
+    if (source.extension()!=".furniture" || !fs::is_regular_file(source))
+        throw std::runtime_error("Перетащите файл объекта .furniture");
+    const auto root=fs::canonical(project.root());
+    const auto assets=fs::weakly_canonical(root/"Assets");
+    if (cn::containsPath(assets,source) && cn::containsPath(root,source))
+        return {source.lexically_relative(root).generic_string(),{}};
+
+    auto definition=cn::readJson(source);
+    if (definition.value("name",std::string{}).empty()) definition["name"]=source.stem().string();
+    auto& views=definition.at("views");
+    cn::furnitureKind(definition);
+    cn::furnitureCells(definition,definition.value("defaultView",std::string{"front"}));
+
+    auto sourceRoot=source.parent_path();
+    for (auto directory=sourceRoot;directory!=directory.root_path();directory=directory.parent_path()) {
+        if (fs::is_regular_file(directory/"project.cnproj")) { sourceRoot=directory; break; }
+        if (directory.filename()=="Assets") { sourceRoot=directory.parent_path(); break; }
+    }
+
+    const auto folder=fs::path("Assets/Objects/Imported")/(source.stem().string()+"-"+cpp(NSUUID.UUID.UUIDString.lowercaseString));
+    const auto relativeFile=(folder/source.filename()).generic_string();
+    std::map<fs::path,fs::path> sprites;
+    for (auto& [key, frame] : views.items()) {
+        cn::furnitureCells(definition,key);
+        const auto image=fs::path(frame.at("image").get<std::string>());
+        if (image.empty() || image.is_absolute()) throw std::runtime_error("Пути к спрайтам должны быть относительными");
+        auto sprite=fs::weakly_canonical(sourceRoot/image);
+        if (!cn::containsPath(sourceRoot,sprite) || !fs::is_regular_file(sprite))
+            sprite=fs::weakly_canonical(source.parent_path()/image);
+        if (!cn::containsPath(sourceRoot,sprite) || !fs::is_regular_file(sprite))
+            throw std::runtime_error("Спрайт не найден в папке исходного объекта: "+image.generic_string());
+        if (!objectThumbnail({sprite,frame}))
+            throw std::runtime_error("Не удалось прочитать спрайт: "+image.generic_string());
+        auto [it,inserted]=sprites.try_emplace(sprite);
+        if (inserted) {
+            const auto bytes=cn::readText(sprite);
+            if (bytes.size()>std::numeric_limits<int>::max() ||
+                !stbi_info_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()),static_cast<int>(bytes.size()),
+                                       nullptr,nullptr,nullptr))
+                throw std::runtime_error("Для спрайта требуется PNG: "+image.generic_string());
+            it->second=folder/"Sprites"/(std::to_string(sprites.size())+"-"+sprite.filename().string());
+        }
+        frame["image"]=it->second.generic_string();
+    }
+
+    const auto target=project.asset(folder.generic_string());
+    if (fs::exists(target)) throw std::runtime_error("Папка импорта уже существует");
+    try {
+        fs::create_directories(target/"Sprites");
+        for (const auto& [sprite, destination] : sprites) fs::copy_file(sprite,project.asset(destination.generic_string()));
+        cn::writeJson(project.asset(relativeFile),definition);
+    } catch (...) {
+        std::error_code error;
+        fs::remove_all(target,error);
+        throw;
+    }
+    return {relativeFile,target};
+}
+
 std::optional<cn::LayerMask> chooseLayerMask(NSString* title,const cn::ObjectMetadata& metadata,cn::LayerMask current) {
     auto columns= [NSMutableArray<NSView*> array];
     auto checkboxes=[NSMutableArray<NSButton*> array];
@@ -369,6 +768,333 @@ std::string tabScene(std::string_view tab) {
 }
 @end
 
+@interface CNObjectDropView : NSView
+@property(copy) BOOL (^onDrop)(NSURL*);
+@end
+@implementation CNObjectDropView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self=[super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer=YES;
+        self.layer.backgroundColor=color(Surface::Field).CGColor;
+        self.layer.cornerRadius=3;
+        self.layer.borderWidth=1;
+        self.layer.borderColor=color(Surface::Border).CGColor;
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    }
+    return self;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    const BOOL supported=draggedFurniture(sender.draggingPasteboard)!=nil &&
+        (sender.draggingSourceOperationMask&NSDragOperationCopy)!=0;
+    self.layer.borderColor=color(supported?Surface::Accent:Surface::Border).CGColor;
+    return supported?NSDragOperationCopy:NSDragOperationNone;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    self.layer.borderColor=color(Surface::Border).CGColor;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    [self draggingExited:sender];
+    auto url=draggedFurniture(sender.draggingPasteboard);
+    auto apply=self.onDrop;
+    return url && apply && apply(url);
+}
+@end
+
+@interface CNObjectGridItem : NSCollectionViewItem
+- (void)showEntry:(const ObjectLibraryEntry&)entry;
+@end
+@implementation CNObjectGridItem {
+    NSImageView* _preview;
+    NSTextField* _title;
+    NSTextField* _kind;
+    NSTextField* _cells;
+}
+- (void)loadView {
+    self.view=[NSView new];
+    self.view.wantsLayer=YES;
+    self.view.layer.cornerRadius=3;
+    self.view.layer.borderWidth=1;
+    _preview=objectPreview();
+    [_preview.heightAnchor constraintEqualToConstant:50].active=YES;
+    _title=label(@"",12,YES);
+    _kind=label(@"",11);
+    _cells=label(@"",11);
+    _kind.textColor=_cells.textColor=color(Surface::Caption);
+    auto form=stack(@[_preview,_title,_kind,_cells]);
+    form.spacing=2;
+    for (NSView* row in form.arrangedSubviews) [row.widthAnchor constraintEqualToAnchor:form.widthAnchor].active=YES;
+    pin(self.view,form,5);
+    [self updateSelectionStyle];
+}
+- (void)updateSelectionStyle {
+    self.view.layer.backgroundColor=color(self.isSelected?Surface::Selection:Surface::List).CGColor;
+    self.view.layer.borderColor=color(self.isSelected?Surface::Accent:Surface::Border).CGColor;
+}
+- (void)setSelected:(BOOL)selected {
+    [super setSelected:selected];
+    if (self.isViewLoaded) [self updateSelectionStyle];
+}
+- (void)showEntry:(const ObjectLibraryEntry&)entry {
+    (void)self.view;
+    setObjectPreview(_preview,entry.sprite);
+    _title.stringValue=ns(entry.title);
+    _kind.stringValue=objectKindLabel(entry.kind);
+    _cells.stringValue=cellDimensions(entry.cells);
+    self.view.toolTip=ns(entry.path);
+    self.view.accessibilityLabel=[NSString stringWithFormat:@"%@, %@, %@",_title.stringValue,_kind.stringValue,_cells.stringValue];
+}
+@end
+
+@interface CNObjectLibrary : NSObject <NSTableViewDataSource,NSTableViewDelegate,NSSearchFieldDelegate,
+    NSCollectionViewDataSource,NSCollectionViewDelegate>
+@property(readonly) NSView* view;
+@property(weak) NSButton* confirm;
+- (instancetype)initWithEntries:(std::vector<ObjectLibraryEntry>)entries current:(const std::string&)current;
+- (std::string)chosenAsset;
+- (void)revealSelection;
+@end
+
+@implementation CNObjectLibrary {
+    NSView* _view;
+    NSSearchField* _search;
+    NSPopUpButton* _kind;
+    NSSegmentedControl* _mode;
+    NSTableView* _results;
+    NSCollectionView* _grid;
+    NSScrollView *_listScroll,*_gridScroll;
+    NSTextField* _assetPath;
+    NSTextField* _empty;
+    std::vector<ObjectLibraryEntry> _entries;
+    std::vector<std::size_t> _rows;
+    NSInteger _selectedRow;
+    BOOL _refreshing;
+}
+
+- (instancetype)initWithEntries:(std::vector<ObjectLibraryEntry>)entries current:(const std::string&)current {
+    self=[super init];
+    if (!self) return nil;
+    _entries=std::move(entries);
+    _selectedRow=-1;
+    _search=[NSSearchField new];
+    _search.placeholderString=@"Название или путь к ассету";
+    _search.accessibilityLabel=@"Поиск объектов";
+    _search.delegate=self;
+    _search.sendsSearchStringImmediately=YES;
+    _kind=compactPopup(@[@"Все типы",objectKindLabel(cn::FurnitureKind::WallTexture),
+        objectKindLabel(cn::FurnitureKind::FloorTexture),objectKindLabel(cn::FurnitureKind::Ceiling),
+        objectKindLabel(cn::FurnitureKind::FloorObject)],0);
+    _kind.accessibilityLabel=@"Тип объекта";
+    _kind.target=self;
+    _kind.action=@selector(filter:);
+    [_kind.widthAnchor constraintEqualToConstant:178].active=YES;
+    _mode=[NSSegmentedControl segmentedControlWithLabels:@[@"Список",@"Иконки"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changeMode:)];
+    _mode.accessibilityLabel=@"Вид библиотеки";
+    _mode.selectedSegment=[NSUserDefaults.standardUserDefaults boolForKey:@"studio-object-library-icons"]?1:0;
+    auto filters=stack(@[_search,_kind,_mode],NSUserInterfaceLayoutOrientationHorizontal);
+
+    _results=table(@"name",self);
+    _results.accessibilityLabel=@"Объекты";
+    _results.rowHeight=cn::studio::rowHeight(32);
+    _results.headerView=[NSTableHeaderView new];
+    _results.tableColumns.firstObject.title=@"Объект";
+    _results.target=self;
+    _results.doubleAction=@selector(chooseTableRow:);
+    auto types=[[NSTableColumn alloc] initWithIdentifier:@"kind"];
+    types.title=@"Тип";
+    types.width=176;
+    [_results addTableColumn:types];
+    auto sizes=[[NSTableColumn alloc] initWithIdentifier:@"cells"];
+    sizes.title=@"Размер";
+    sizes.width=105;
+    [_results addTableColumn:sizes];
+    _results.columnAutoresizingStyle=NSTableViewFirstColumnOnlyAutoresizingStyle;
+    _listScroll=scroll(_results);
+
+    auto layout=[NSCollectionViewFlowLayout new];
+    layout.itemSize=NSMakeSize(153,cn::studio::rowHeight(113));
+    layout.minimumInteritemSpacing=8;
+    layout.minimumLineSpacing=8;
+    layout.sectionInset=NSEdgeInsetsMake(5,5,5,5);
+    _grid=[NSCollectionView new];
+    _grid.collectionViewLayout=layout;
+    _grid.selectable=YES;
+    _grid.dataSource=self;
+    _grid.delegate=self;
+    _grid.backgroundColors=@[color(Surface::Panel)];
+    _grid.accessibilityLabel=@"Иконки объектов";
+    [_grid registerClass:CNObjectGridItem.class forItemWithIdentifier:@"object"];
+    auto doubleClick=[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(chooseGridItem:)];
+    doubleClick.numberOfClicksRequired=2;
+    doubleClick.delaysPrimaryMouseButtonEvents=NO;
+    [_grid addGestureRecognizer:doubleClick];
+    _gridScroll=scroll(_grid);
+
+    _assetPath=label(@"",11);
+    _assetPath.lineBreakMode=NSLineBreakByTruncatingMiddle;
+    _assetPath.textColor=color(Surface::Caption);
+    _empty=label(@"Объекты не найдены",13);
+    _empty.textColor=color(Surface::Caption);
+    _empty.alignment=NSTextAlignmentCenter;
+    _view=[[NSView alloc] initWithFrame:NSMakeRect(0,0,660,410)];
+    _view.wantsLayer=YES;
+    _view.layer.backgroundColor=color(Surface::Panel).CGColor;
+    filters.frame=NSMakeRect(0,382,660,26);
+    _listScroll.frame=_gridScroll.frame=NSMakeRect(0,24,660,350);
+    _empty.frame=NSMakeRect(0,185,660,24);
+    _assetPath.frame=NSMakeRect(0,0,660,17);
+    for (NSView* child in @[filters,_listScroll,_gridScroll,_empty,_assetPath]) {
+        child.translatesAutoresizingMaskIntoConstraints=YES;
+        child.autoresizingMask=NSViewWidthSizable;
+        [_view addSubview:child];
+    }
+    [self filter:nil];
+    for (std::size_t row=0;row<_rows.size();++row) {
+        if (_entries[_rows[row]].path!=current) continue;
+        _selectedRow=row;
+        break;
+    }
+    [self changeMode:nil];
+    return self;
+}
+
+- (std::string)chosenAsset {
+    return _selectedRow>=0?_entries[_rows.at(_selectedRow)].path:std::string{};
+}
+
+- (void)controlTextDidChange:(NSNotification*)notification { [self filter:notification.object]; }
+
+- (void)filter:(id)sender {
+    (void)sender;
+    const auto selection=[self chosenAsset];
+    const auto text=[_search.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    const auto type=_kind.indexOfSelectedItem;
+    _rows.clear();
+    _selectedRow=-1;
+    for (std::size_t index=0;index<_entries.size();++index) {
+        const auto& entry=_entries[index];
+        if (type>0 && static_cast<NSInteger>(entry.kind)!=type-1) continue;
+        if (text.length && ![ns(entry.title) localizedCaseInsensitiveContainsString:text] &&
+            ![ns(entry.path) localizedCaseInsensitiveContainsString:text]) continue;
+        if (entry.path==selection) _selectedRow=_rows.size();
+        _rows.push_back(index);
+    }
+    if (_selectedRow<0 && !_rows.empty()) _selectedRow=0;
+    [self reloadVisibleResults];
+}
+
+- (void)changeMode:(id)sender {
+    if (sender) [NSUserDefaults.standardUserDefaults setBool:_mode.selectedSegment==1 forKey:@"studio-object-library-icons"];
+    [self reloadVisibleResults];
+}
+
+- (void)reloadVisibleResults {
+    _refreshing=YES;
+    const BOOL icons=_mode.selectedSegment==1;
+    _listScroll.hidden=icons;
+    _gridScroll.hidden=!icons;
+    _empty.hidden=!_rows.empty();
+    if (icons) {
+        [_grid reloadData];
+        if (_selectedRow>=0) {
+            auto path=[NSIndexPath indexPathForItem:_selectedRow inSection:0];
+            _grid.selectionIndexPaths=[NSSet setWithObject:path];
+        } else _grid.selectionIndexPaths=[NSSet set];
+    } else {
+        [_results reloadData];
+        if (_selectedRow>=0) {
+            [_results selectRowIndexes:[NSIndexSet indexSetWithIndex:_selectedRow] byExtendingSelection:NO];
+        } else [_results deselectAll:nil];
+    }
+    _refreshing=NO;
+    [self updateSelection];
+    dispatch_async(dispatch_get_main_queue(),^{ [self revealSelection]; });
+}
+
+- (void)revealSelection {
+    if (_selectedRow<0 || !_view.window) return;
+    [_view layoutSubtreeIfNeeded];
+    if (_mode.selectedSegment==1) {
+        [_grid layoutSubtreeIfNeeded];
+        [_grid scrollToItemsAtIndexPaths:_grid.selectionIndexPaths scrollPosition:NSCollectionViewScrollPositionCenteredVertically];
+    } else [_results scrollRowToVisible:_selectedRow];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView*)tableView { (void)tableView; return _rows.size(); }
+- (NSView*)tableView:(NSTableView*)tableView viewForTableColumn:(NSTableColumn*)column row:(NSInteger)row {
+    const auto& entry=_entries[_rows.at(row)];
+    if ([column.identifier isEqualToString:@"name"]) {
+        auto cell=(NSTableCellView*)[tableView makeViewWithIdentifier:column.identifier owner:self];
+        if (!cell) {
+            cell=[NSTableCellView new];
+            cell.identifier=column.identifier;
+            auto preview=objectPreview();
+            auto title=label(@"",12);
+            auto form=stack(@[preview,title],NSUserInterfaceLayoutOrientationHorizontal);
+            [preview.widthAnchor constraintEqualToConstant:28].active=YES;
+            [preview.heightAnchor constraintEqualToConstant:27].active=YES;
+            [title setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                             forOrientation:NSLayoutConstraintOrientationHorizontal];
+            pin(cell,form);
+            cell.imageView=preview;
+            cell.textField=title;
+        }
+        setObjectPreview(cell.imageView,entry.sprite);
+        cell.textField.stringValue=ns(entry.title);
+        cell.toolTip=ns(entry.path);
+        return cell;
+    }
+    auto field=(NSTextField*)[tableView makeViewWithIdentifier:column.identifier owner:self];
+    if (!field) { field=label(@"",12); field.identifier=column.identifier; }
+    field.stringValue=[column.identifier isEqualToString:@"kind"]?objectKindLabel(entry.kind):cellDimensions(entry.cells);
+    field.toolTip=field.stringValue;
+    return field;
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification*)notification {
+    (void)notification;
+    if (_refreshing || _listScroll.hidden) return;
+    _selectedRow=_results.selectedRow;
+    [self updateSelection];
+}
+- (void)chooseTableRow:(id)sender {
+    (void)sender;
+    if (_results.clickedRow>=0 && self.confirm.enabled) [self.confirm performClick:nil];
+}
+
+- (NSInteger)collectionView:(NSCollectionView*)view numberOfItemsInSection:(NSInteger)section {
+    (void)view; (void)section;
+    return _rows.size();
+}
+- (__kindof NSCollectionViewItem*)collectionView:(NSCollectionView*)view itemForRepresentedObjectAtIndexPath:(NSIndexPath*)path {
+    auto item=(CNObjectGridItem*)[view makeItemWithIdentifier:@"object" forIndexPath:path];
+    [item showEntry:_entries[_rows.at(path.item)]];
+    return item;
+}
+- (void)collectionView:(NSCollectionView*)view didSelectItemsAtIndexPaths:(NSSet<NSIndexPath*>*)paths {
+    (void)view;
+    if (_refreshing || _gridScroll.hidden || !paths.count) return;
+    _selectedRow=paths.anyObject.item;
+    [self updateSelection];
+}
+- (void)chooseGridItem:(NSClickGestureRecognizer*)gesture {
+    const auto path=[_grid indexPathForItemAtPoint:[gesture locationInView:_grid]];
+    if (!path) return;
+    _selectedRow=path.item;
+    [self updateSelection];
+    [self.confirm performClick:nil];
+}
+
+- (void)updateSelection {
+    const auto selection=[self chosenAsset];
+    self.confirm.enabled=!selection.empty();
+    _assetPath.stringValue=ns(selection);
+    _assetPath.toolTip=ns(selection);
+}
+@end
+
 @interface CNStudio : NSObject <NSApplicationDelegate,NSWindowDelegate,NSOutlineViewDelegate,NSOutlineViewDataSource,NSTableViewDelegate,NSTableViewDataSource,NSSplitViewDelegate>
 @end
 
@@ -376,6 +1102,8 @@ std::string tabScene(std::string_view tab) {
     NSWindow* _window;
     NSPanel* _preferences;
     NSPopUpButton* _fontSizePicker;
+    NSSlider* _scrollSensitivity;
+    NSTextField* _scrollSensitivityValue;
     NSView* _start;
     NSView* _editor;
     cn::ProjectCatalog _startCatalog;
@@ -398,6 +1126,7 @@ std::string tabScene(std::string_view tab) {
     CNItem* _treeRoot;
     CNMapView* _map;
     NSStackView* _inspector;
+    CNObjectDropView* _objectDropView;
     NSTextField *_nameField,*_assetField,*_layoutField,*_xField,*_yField,*_widthField,*_heightField;
     NSButton *_enabled,*_editorVisible,*_editorLocked;
     NSButton *_mapLighting,*_followPlayer,*_castShadows;
@@ -436,7 +1165,7 @@ std::string tabScene(std::string_view tab) {
     (void)notification;
     NSApp.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     [self installMenus];
-    _window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1240,805)
+    _window=[[CNStudioWindow alloc] initWithContentRect:NSMakeRect(0,0,1240,805)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
     _window.title=@"C-Novel Engine";
@@ -512,7 +1241,7 @@ std::string tabScene(std::string_view tab) {
 - (void)preferences:(id)sender {
     (void)sender;
     if (!_preferences) {
-        _preferences=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,468,150)
+        _preferences=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,512,250)
             styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
         _preferences.title=@"Настройки Studio";
         _preferences.releasedWhenClosed=NO;
@@ -525,10 +1254,22 @@ std::string tabScene(std::string_view tab) {
             [_fontSizePicker addItemWithTitle:[NSString stringWithFormat:@"%ld пт",(long)size]];
             _fontSizePicker.lastItem.tag=size;
         }
+        _scrollSensitivity=[NSSlider sliderWithValue:sceneScrollSensitivity()
+            minValue:cn::studio::minSceneScrollSensitivity maxValue:cn::studio::maxSceneScrollSensitivity
+            target:self action:@selector(setPreferredScrollSensitivity:)];
+        _scrollSensitivity.continuous=YES;
+        _scrollSensitivity.accessibilityLabel=@"Чувствительность прокрутки сцены";
+        [_scrollSensitivity.widthAnchor constraintEqualToConstant:164].active=YES;
+        _scrollSensitivityValue=label(@"",12);
+        [_scrollSensitivityValue.widthAnchor constraintGreaterThanOrEqualToConstant:52].active=YES;
         auto form=stack(@[label(@"Внешний вид",16,YES),
             stack(@[label(@"Размер шрифта"),_fontSizePicker,
                 button(@"По умолчанию",self,@selector(resetPreferredFontSize:))],NSUserInterfaceLayoutOrientationHorizontal),
-            label(@"Иерархия   ·   Ассеты   ·   Инспектор",12)]);
+            label(@"Иерархия   ·   Ассеты   ·   Инспектор",12),
+            label(@"Навигация по сцене",16,YES),
+            label(@"Чувствительность прокрутки",12),
+            stack(@[_scrollSensitivity,_scrollSensitivityValue,
+                button(@"По умолчанию",self,@selector(resetPreferredScrollSensitivity:))],NSUserInterfaceLayoutOrientationHorizontal)]);
         form.spacing=12;
         form.translatesAutoresizingMaskIntoConstraints=NO;
         [_preferences.contentView addSubview:form];
@@ -539,7 +1280,26 @@ std::string tabScene(std::string_view tab) {
         [_preferences center];
     }
     [_fontSizePicker selectItemWithTag:cn::studio::fontSize()];
+    [self showScrollSensitivity:sceneScrollSensitivity()];
     [_preferences makeKeyAndOrderFront:nil];
+}
+
+- (void)showScrollSensitivity:(NSInteger)value {
+    _scrollSensitivity.integerValue=value;
+    _scrollSensitivityValue.stringValue=[NSString stringWithFormat:@"%ld%%",(long)value];
+}
+
+- (void)setPreferredScrollSensitivity:(NSSlider*)sender {
+    const auto value=sender.integerValue;
+    [NSUserDefaults.standardUserDefaults setInteger:value forKey:sceneScrollSensitivityKey];
+    [self showScrollSensitivity:value];
+    for (CNSceneViewport* viewport in _sceneViews.allValues) viewport.map.scrollSensitivity=value;
+}
+
+- (void)resetPreferredScrollSensitivity:(id)sender {
+    (void)sender;
+    _scrollSensitivity.integerValue=cn::studio::defaultSceneScrollSensitivity;
+    [self setPreferredScrollSensitivity:_scrollSensitivity];
 }
 
 - (void)setFontSize:(NSInteger)size {
@@ -986,6 +1746,7 @@ std::string tabScene(std::string_view tab) {
     auto viewport=[CNSceneViewport new];
     viewport.map=[[CNMapView alloc] initWithFrame:NSZeroRect];
     viewport.map.dragLightingFPS=dragLightingRate();
+    viewport.map.scrollSensitivity=sceneScrollSensitivity();
     __weak CNStudio* weakSelf=self;
     viewport.map.onFocus=^{[weakSelf selectDockTab:sceneTab(cpp(key))];};
     viewport.map.onSelect=^(NSString* idValue){[weakSelf select:cpp(idValue)];};
@@ -1050,6 +1811,8 @@ std::string tabScene(std::string_view tab) {
     _assets=table(@"asset",self);
     _assets.target=self;
     _assets.doubleAction=@selector(openAsset:);
+    [_assets setDraggingSourceOperationMask:NSDragOperationCopy forLocal:YES];
+    [_assets setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
     auto files=[NSView new];
     _search=[[NSSearchField alloc] initWithFrame:NSZeroRect];
     trackFont(_search);
@@ -1211,6 +1974,15 @@ std::string tabScene(std::string_view tab) {
     field.toolTip=file;
     return field;
 }
+- (id<NSPasteboardWriting>)tableView:(NSTableView*)view pasteboardWriterForRow:(NSInteger)row {
+    if (view!=_assets || !_project || row<0 || row>=static_cast<NSInteger>(_assetEntries.count)) return nil;
+    const auto asset=_assetEntries[row];
+    if (![asset.pathExtension isEqualToString:@"furniture"]) return nil;
+    try {
+        return [NSURL fileURLWithPath:ns(_project->asset(cpp(asset)).string())];
+    } catch (const std::exception&) { return nil; }
+}
+
 - (void)tableViewSelectionDidChange:(NSNotification*)notification {
     NSTableView* tableView=notification.object;
     if (tableView==_startTable) {
@@ -1222,9 +1994,11 @@ std::string tabScene(std::string_view tab) {
         _search.stringValue=@"";
         [self filterAssets:nil];
     } else if (tableView==_assets && _assets.selectedRow>=0) {
-        [self clearInspector];
         const auto item=_assetEntries[_assets.selectedRow];
         const bool furniture=[item.pathExtension isEqualToString:@"furniture"];
+        // Keep the drop target visible when a catalog asset is selected at the start of a drag.
+        if (furniture && _objectDropView) return;
+        [self clearInspector];
         [self field:label(furniture?[self furnitureName:item]:item.lastPathComponent,15,YES)];
         [self field:label(item,11)];
         if (furniture) {
@@ -1232,20 +2006,10 @@ std::string tabScene(std::string_view tab) {
                 const auto definition=cn::readJson(_project->asset(cpp(item)));
                 const auto key=definition.value("defaultView",std::string("front"));
                 const auto& view=definition.at("views").at(key);
-                const auto& cells=view.contains("footprint")?view.at("footprint"):definition.at("footprint");
-                [self field:label([NSString stringWithFormat:@"%d × %d клеток",cells.at(0).get<int>(),cells.at(1).get<int>()],13)];
-                auto image=[[NSImage alloc] initWithContentsOfFile:ns(_project->asset(view.at("image")).string())];
-                if (image && view.contains("spriteRegion")) {
-                    const auto& region=view.at("spriteRegion");
-                    const auto bitmap=[image CGImageForProposedRect:nullptr context:nil hints:nil];
-                    if (bitmap) {
-                        auto crop=CGImageCreateWithImageInRect(bitmap,CGRectMake(region.at(0),region.at(1),region.at(2),region.at(3)));
-                        if (crop) { image=[[NSImage alloc] initWithCGImage:crop size:NSZeroSize]; CGImageRelease(crop); }
-                    }
-                }
-                auto preview=[NSImageView imageViewWithImage:image ?: [NSImage new]];
-                preview.imageScaling=NSImageScaleProportionallyDown;
-                preview.translatesAutoresizingMaskIntoConstraints=NO;
+                [self field:label(objectKindLabel(cn::furnitureKind(definition)),12,YES)];
+                [self field:label(cellDimensions(cn::furnitureCells(definition,key)),13)];
+                auto preview=objectPreview();
+                setObjectPreview(preview,{_project->asset(view.at("image")),view});
                 [self field:preview];
                 [preview.heightAnchor constraintEqualToConstant:94].active=YES;
                 if ([self document] && cn::findMap2D([self document]->data.at("objects")))
@@ -1570,6 +2334,7 @@ std::string tabScene(std::string_view tab) {
 }
 
 - (void)clearInspector {
+    _objectDropView=nil;
     for (NSView* view in [_inspector.arrangedSubviews copy]) { [_inspector removeArrangedSubview:view]; [view removeFromSuperview]; }
     _nameField=_assetField=_layoutField=_xField=_yField=_widthField=_heightField=nil;
     _enabled=_editorVisible=_editorLocked=nil;
@@ -1588,7 +2353,10 @@ std::string tabScene(std::string_view tab) {
     [view.widthAnchor constraintEqualToAnchor:_inspector.widthAnchor].active=YES;
 }
 - (NSTextField*)textEntry:(NSString*)name value:(NSString*)value {
-    auto field=[NSTextField textFieldWithString:value];
+    auto field=[[CNInspectorField alloc] initWithFrame:NSZeroRect];
+    field.stringValue=value;
+    field.bezeled=NO;
+    inspectorControl(field);
     field.lineBreakMode=NSLineBreakByTruncatingMiddle;
     field.drawsBackground=YES;
     field.backgroundColor=color(Surface::Field);
@@ -1621,9 +2389,7 @@ std::string tabScene(std::string_view tab) {
 
 - (NSPopUpButton*)choices:(NSString*)title options:(NSArray<NSString*>*)options index:(NSInteger)index {
     [self field:label(title,11)];
-    auto control = [[NSPopUpButton alloc] initWithFrame:NSZeroRect];
-    [control addItemsWithTitles:options];
-    [control selectItemAtIndex:std::max<NSInteger>(0, index)];
+    auto control=compactPopup(options,index);
     [self field:control];
     return control;
 }
@@ -1635,17 +2401,29 @@ std::string tabScene(std::string_view tab) {
     const auto* node=doc->selected=="scene"?&doc->data:cn::findNode(doc->data.at("objects"),doc->selected);
     if (!node) return;
     const auto root=doc->selected=="scene";
-    [self field:label(ns(node->value("type",std::string("Сцена"))),15,YES)];
+    if (root) [self field:label(@"Сцена",15,YES)];
     if (!root) {
         const auto type=node->at("type").get<std::string>();
-        _enabled=[NSButton checkboxWithTitle:@"" target:self action:@selector(applyIdentity:)];
+        _enabled=[[CNInspectorToggle alloc] initWithFrame:NSZeroRect];
+        [_enabled setButtonType:NSButtonTypeSwitch];
+        _enabled.title=@"";
+        _enabled.target=self;
+        _enabled.action=@selector(applyIdentity:);
+        _enabled.controlSize=NSControlSizeSmall;
         _enabled.accessibilityLabel=@"Активен в игре";
         _enabled.toolTip=_enabled.accessibilityLabel;
         _enabled.state=node->value("enabled",true)?NSControlStateValueOn:NSControlStateValueOff;
         _nameField=[self textEntry:@"Название объекта" value:ns(node->value("name",std::string{}))];
         _nameField.target=self;
         _nameField.action=@selector(applyIdentity:);
-        [self field:stack(@[_enabled,_nameField],NSUserInterfaceLayoutOrientationHorizontal)];
+        _nameField.toolTip=ns(type);
+        auto identity=stack(@[],NSUserInterfaceLayoutOrientationVertical);
+        identity.spacing=4;
+        [self field:identity];
+        auto nameRow=stack(@[_enabled,_nameField],NSUserInterfaceLayoutOrientationHorizontal);
+        nameRow.spacing=5;
+        [identity addArrangedSubview:nameRow];
+        [nameRow.widthAnchor constraintEqualToAnchor:identity.widthAnchor].active=YES;
 
         try {
             const auto metadata=cn::objectMetadata(_project->data);
@@ -1653,13 +2431,12 @@ std::string tabScene(std::string_view tab) {
             for (const auto& tag : metadata.tags) [tags addObject:ns(tag)];
             const auto selectedTag=ns(cn::objectTag(*node));
             if (![tags containsObject:selectedTag]) [tags addObject:selectedTag];
-            _tagField=[self choices:@"Тег" options:tags index:[tags indexOfObject:selectedTag]];
+            _tagField=compactPopup(tags,[tags indexOfObject:selectedTag]);
             _tagField.target=self;
             _tagField.action=@selector(applyIdentity:);
             _tagField.accessibilityLabel=@"Тег";
 
-            [self field:label(@"Слой",11)];
-            _objectLayerField=[[NSPopUpButton alloc] initWithFrame:NSZeroRect];
+            _objectLayerField=compactPopup(@[],-1);
             const auto selectedLayer=cn::objectLayer(*node);
             for (int slot=0;slot<cn::layerCount;++slot) {
                 if (metadata.layers[slot].empty() && slot!=selectedLayer) continue;
@@ -1671,13 +2448,28 @@ std::string tabScene(std::string_view tab) {
             _objectLayerField.target=self;
             _objectLayerField.action=@selector(applyIdentity:);
             _objectLayerField.accessibilityLabel=@"Слой";
-            [self field:_objectLayerField];
+            auto tagGroup=stack(@[label(@"Тег",11),_tagField],NSUserInterfaceLayoutOrientationHorizontal);
+            auto layerGroup=stack(@[label(@"Слой",11),_objectLayerField],NSUserInterfaceLayoutOrientationHorizontal);
+            tagGroup.spacing=layerGroup.spacing=4;
+            auto metadataRow=stack(@[tagGroup,layerGroup],NSUserInterfaceLayoutOrientationHorizontal);
+            metadataRow.distribution=NSStackViewDistributionFillEqually;
+            metadataRow.spacing=6;
+            [identity addArrangedSubview:metadataRow];
+            [metadataRow.widthAnchor constraintEqualToAnchor:identity.widthAnchor].active=YES;
         } catch (const std::exception& error) { [self report:ns(error.what())]; }
 
         const auto hasPosition=node->contains("x") || type=="Camera" || type=="Player" || type=="Furniture" ||
             type=="Light" || type=="Light2D" || type=="ShadowCaster2D" || type=="Trigger" || type=="Door2D" || type=="Interaction2D";
+        NSStackView* transform=nil;
+        NSTextField* positionLabel=nil;
         if (hasPosition) {
-            [self inspectorSection:@"Transform"];
+            auto separator=[NSBox new];
+            separator.boxType=NSBoxSeparator;
+            transform=stack(@[separator,label(@"Transform",13,YES)]);
+            transform.spacing=3;
+            transform.accessibilityLabel=@"Transform";
+            [self field:transform];
+            [separator.widthAnchor constraintEqualToAnchor:transform.widthAnchor].active=YES;
             const auto x=node->value("x",type=="Camera"?node->value("width",480.)/2:0.);
             const auto y=node->value("y",type=="Camera"?node->value("height",270.)/2:0.);
             _xField=[self textEntry:@"Положение X" value:[NSString stringWithFormat:@"%.12g",x]];
@@ -1686,36 +2478,49 @@ std::string tabScene(std::string_view tab) {
                 axis.target=self;
                 axis.action=@selector(apply:);
             }
-            auto position=label(@"Положение",11);
-            position.toolTip=@"Координаты в пикселях";
-            [position setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-                                                forOrientation:NSLayoutConstraintOrientationHorizontal];
-            auto row=stack(@[position,label(@"X",11),_xField,label(@"Y",11),_yField],NSUserInterfaceLayoutOrientationHorizontal);
-            row.spacing=5;
-            [self field:row];
+            positionLabel=label(@"Положение",11);
+            positionLabel.toolTip=@"Координаты в пикселях";
+            [positionLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh
+                                                      forOrientation:NSLayoutConstraintOrientationHorizontal];
+            auto row=stack(@[positionLabel,label(@"X",11),_xField,label(@"Y",11),_yField],NSUserInterfaceLayoutOrientationHorizontal);
+            row.spacing=4;
+            [transform addArrangedSubview:row];
+            auto axisWidth=[_xField.widthAnchor constraintGreaterThanOrEqualToConstant:34];
+            axisWidth.priority=NSLayoutPriorityDefaultHigh+1;
             [NSLayoutConstraint activateConstraints:@[
+                [row.widthAnchor constraintEqualToAnchor:transform.widthAnchor],
                 [_xField.widthAnchor constraintEqualToAnchor:_yField.widthAnchor],
-                [_xField.widthAnchor constraintGreaterThanOrEqualToConstant:34]]];
+                axisWidth]];
         }
         const auto isCatalogFurniture = type=="Furniture" && fs::path(node->value("asset",std::string{})).extension()==".furniture";
+        NSString* footprintLabel=nil;
+        NSString* libraryName=nil;
+        NSString* libraryType=nil;
+        ObjectSprite objectSprite;
         if (isCatalogFurniture) {
             try {
                 const auto furniture=cn::readJson(_project->asset(node->at("asset")));
                 const auto& views=furniture.at("views");
                 const auto key=node->value("orientation",furniture.value("defaultView", std::string("front")));
-                auto options=[NSMutableArray<NSString*> array];
-                const auto append=[&](const std::string& id, NSString* title) {
-                    _furnitureViews.push_back(id);
-                    [options addObject:title];
-                };
-                append("front",@"Прямо"); append("right",@"Направо"); append("left",@"Налево");
-                for (const auto& [id, value] : views.items()) {
-                    (void)value;
-                    if (std::find(_furnitureViews.begin(),_furnitureViews.end(),id)==_furnitureViews.end()) append(id,ns(id));
-                }
-                auto index=std::find(_furnitureViews.begin(),_furnitureViews.end(),key);
-                if (index!=_furnitureViews.end() && views.contains(key)) {
-                    _furnitureView=[self choices:@"Направление" options:options index:index-_furnitureViews.begin()];
+                const auto kind=cn::furnitureKind(furniture);
+                libraryType=objectKindLabel(kind);
+                libraryName=ns(furniture.value("name",fs::path(node->at("asset").get<std::string>()).stem().string()));
+                const auto cells=cn::furnitureCells(furniture,key);
+                const bool solid=node->value("enabled",true) && node->value("solid",kind==cn::FurnitureKind::FloorObject);
+                footprintLabel=solid?[cellDimensions(cells) stringByAppendingString:@" · Блокирует проход"]:cellDimensions(cells);
+                const auto& view=views.at(key);
+                objectSprite={_project->asset(view.at("image")),view};
+                if (kind==cn::FurnitureKind::FloorObject || views.size()>1) {
+                    _furnitureViews={"front","right","left"};
+                    auto options=[NSMutableArray arrayWithArray:@[@"Прямо",@"Направо",@"Налево"]];
+                    for (const auto& [id, value] : views.items()) {
+                        (void)value;
+                        if (std::find(_furnitureViews.begin(),_furnitureViews.end(),id)!=_furnitureViews.end()) continue;
+                        _furnitureViews.push_back(id);
+                        [options addObject:ns(id)];
+                    }
+                    const auto selected=std::find(_furnitureViews.begin(),_furnitureViews.end(),key);
+                    _furnitureView=compactPopup(options,selected-_furnitureViews.begin());
                     _furnitureView.target=self;
                     _furnitureView.action=@selector(apply:);
                     _furnitureView.accessibilityLabel=@"Направление";
@@ -1725,25 +2530,81 @@ std::string tabScene(std::string_view tab) {
                         option.enabled=views.contains(_furnitureViews[i]);
                         if (!option.enabled) option.toolTip=@"У ассета нет этого ракурса";
                     }
-                    const auto& view=views.at(key);
-                    const bool rotatesLegacy=!view.contains("footprint") && (key=="right" || key=="left");
-                    const auto& cells=view.contains("footprint") ? view.at("footprint") : furniture.at("footprint");
-                    [self field:label([NSString stringWithFormat:@"Площадь · %d × %d клеток",cells.at(rotatesLegacy?1:0).get<int>(),
-                                                                 cells.at(rotatesLegacy?0:1).get<int>()],13)];
-                    const auto placement=furniture.value("placement",std::string("floor"));
-                    [self field:label(placement=="floor"?@"Размещение на полу":placement=="wall"?@"Размещение на стене":@"Размещение на потолке",11)];
                 }
             } catch (const std::exception& error) { [self report:ns(error.what())]; }
         }
         if (type=="Player") {
-            [self field:label(@"Площадь на карте · 1 × 1 клетка",11)];
+            footprintLabel=@"Площадь на карте · 1 × 1 клетка";
             const auto facing=node->value("orientation",std::string{"front"});
-            _playerFacing=[self choices:@"Направление при старте" options:@[@"Прямо",@"Направо",@"Налево"]
-                                    index:facing=="right"?1:facing=="left"?2:0];
+            _playerFacing=compactPopup(@[@"Прямо",@"Направо",@"Налево"],facing=="right"?1:facing=="left"?2:0);
             _playerFacing.target=self;
             _playerFacing.action=@selector(apply:);
+            _playerFacing.accessibilityLabel=@"Направление при старте";
+        }
+        if (auto direction=_furnitureView ?: _playerFacing) {
+            auto title=label(@"Направление",11);
+            title.toolTip=direction.accessibilityLabel;
+            [direction setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                                forOrientation:NSLayoutConstraintOrientationHorizontal];
+            auto row=stack(@[title,direction],NSUserInterfaceLayoutOrientationHorizontal);
+            row.spacing=4;
+            [transform addArrangedSubview:row];
+            [NSLayoutConstraint activateConstraints:@[
+                [row.widthAnchor constraintEqualToAnchor:transform.widthAnchor],
+                [title.widthAnchor constraintEqualToAnchor:positionLabel.widthAnchor]]];
+        }
+        if (type=="Furniture" && !_project->locked()) {
+            const auto path=node->value("asset",std::string{});
+            if (!isCatalogFurniture && !path.empty()) {
+                libraryName=ns(fs::path(path).stem().string());
+                libraryType=objectKindLabel(cn::FurnitureKind::FloorObject);
+                try {
+                    objectSprite={_project->asset(path),*node};
+                    if (const auto* map=cn::findMap2D(doc->data.at("objects"))) {
+                        const auto layout=cn::readJson(_project->asset(map->at("asset")));
+                        const auto tileWidth=layout.value("tilewidth",layout.value("tileSize",16.f));
+                        const auto tileHeight=layout.value("tileheight",tileWidth);
+                        if (tileWidth>0 && tileHeight>0)
+                            footprintLabel=cellDimensions({node->value("width",32.f)/tileWidth,node->value("height",16.f)/tileHeight});
+                    }
+                } catch (const std::exception& error) { [self report:ns(error.what())]; }
+            }
+            [self inspectorSection:@"Object"];
+            _objectDropView=[[CNObjectDropView alloc] initWithFrame:NSZeroRect];
+            _objectDropView.accessibilityLabel=@"Назначенный объект";
+            _objectDropView.toolTip=@"Перетащите файл .furniture из «Ассетов» или Finder";
+            auto preview=objectPreview();
+            setObjectPreview(preview,objectSprite);
+            preview.accessibilityLabel=@"Иконка объекта";
+            [preview.widthAnchor constraintEqualToConstant:48].active=YES;
+            [preview.heightAnchor constraintEqualToConstant:48].active=YES;
+            auto assetTitle=label(libraryName ?: @"Ассет не выбран",12,YES);
+            assetTitle.toolTip=ns(path);
+            [assetTitle setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                                   forOrientation:NSLayoutConstraintOrientationHorizontal];
+            auto dimensions=label(footprintLabel ?: @"",11);
+            dimensions.toolTip=footprintLabel;
+            auto details=stack(@[assetTitle,label(libraryType ?: @"",11),dimensions]);
+            details.spacing=2;
+            auto summary=stack(@[preview,details],NSUserInterfaceLayoutOrientationHorizontal);
+            summary.spacing=6;
+            auto selection=button(libraryName ? @"Сменить…" : @"Выбрать…",self,@selector(openObjectLibrary:));
+            selection.accessibilityLabel=@"Выбрать объект из библиотеки";
+            auto form=stack(@[summary,selection]);
+            form.spacing=4;
+            for (NSView* row in form.arrangedSubviews) [row.widthAnchor constraintEqualToAnchor:form.widthAnchor].active=YES;
+            pin(_objectDropView,form,5);
+            [self field:_objectDropView];
+            const auto scene=_active;
+            const auto selected=doc->selected;
+            __weak CNStudio* weakSelf=self;
+            _objectDropView.onDrop=^BOOL(NSURL* url) {
+                CNStudio* studio=weakSelf;
+                return studio && [studio dropFurniture:url scene:scene object:selected];
+            };
         }
         if (hasPosition) [self inspectorSection:@"Свойства объекта"];
+        if (footprintLabel && type!="Furniture") [self field:label(footprintLabel,11)];
         if (node->contains("x")) {
             _editorVisible=[NSButton checkboxWithTitle:@"Виден на холсте" target:self action:@selector(editorFlags:)];
             _editorVisible.state=doc->editorHidden.contains(doc->selected)?NSControlStateValueOff:NSControlStateValueOn;
@@ -1752,7 +2613,7 @@ std::string tabScene(std::string_view tab) {
             _editorLocked.state=doc->editorLocked.contains(doc->selected)?NSControlStateValueOn:NSControlStateValueOff;
             [self field:_editorLocked];
         }
-        if (node->contains("asset") || type=="Map2D" || type=="Interface" || type=="VisualNovel" || type=="Furniture" || type=="Player" || type=="Door2D" || type=="Interaction2D")
+        if (!isCatalogFurniture && (node->contains("asset") || type=="Map2D" || type=="Interface" || type=="VisualNovel" || type=="Furniture" || type=="Player" || type=="Door2D" || type=="Interaction2D"))
             _assetField=[self entry:@"Путь к ассету" value:ns(node->value("asset",std::string{}))];
         if (_assetField && (type=="Map2D" || type=="Furniture" || type=="Player" || type=="Door2D" || type=="Interaction2D"))
             [self field:button(@"Выбрать ассет…",self,@selector(pickObjectAsset:))];
@@ -1764,6 +2625,7 @@ std::string tabScene(std::string_view tab) {
             _heightField=[self entry:@"Высота" value:ns(std::to_string(node->value("height",type=="Camera"?270:16)))];
         }
         if (type == "Map2D") {
+            if (!_project->locked()) [self field:button(@"Добавить объект из библиотеки…",self,@selector(openObjectLibrary:))];
             _mapLighting = [self check:@"Освещение 2D" value:node->value("lighting",true)];
             _ambient = [self entry:@"Фоновый свет · #RRGGBB" value:ns(node->value("ambient",std::string("#504858")))];
         }
@@ -2356,63 +3218,113 @@ std::string tabScene(std::string_view tab) {
     catch (const std::exception& error) { [self error:error]; }
 }
 
+- (void)openObjectLibrary:(id)sender {
+    (void)sender;
+    auto doc=[self document];
+    if (!doc || _project->locked()) return;
+    const auto* node=cn::findNode(doc->data.at("objects"),doc->selected);
+    const auto type=node?node->value("type",std::string{}):std::string{};
+    if (type!="Furniture" && type!="Map2D") return;
+    auto entries=objectLibrary(*_project);
+    if (entries.empty()) { [self report:@"В папке Assets нет готовых объектов .furniture"]; return; }
+    const auto scene=_active;
+    const auto selected=type=="Furniture"?doc->selected:std::string{};
+    auto picker=[[CNObjectLibrary alloc] initWithEntries:std::move(entries)
+        current:(selected.empty()?std::string{}:node->value("asset",std::string{}))];
+    auto alert=[NSAlert new];
+    alert.messageText=@"Библиотека объектов";
+    alert.accessoryView=picker.view;
+    picker.confirm=[alert addButtonWithTitle:selected.empty()?@"Добавить":@"Выбрать"];
+    [alert addButtonWithTitle:@"Отмена"];
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse response) {
+        if (response!=NSAlertFirstButtonReturn || self->_active!=scene || [self document]!=doc) return;
+        const auto file=[picker chosenAsset];
+        if (file.empty()) return;
+        try {
+            if (selected.empty()) [self placeFurniture:file];
+            else [self replaceFurniture:selected asset:file];
+        } catch (const std::exception& error) { [self error:error]; }
+    }];
+    [picker revealSelection];
+}
+
+- (BOOL)dropFurniture:(NSURL*)url scene:(const std::string&)scene object:(const std::string&)idName {
+    auto doc=[self document];
+    if (!doc || _active!=scene || doc->selected!=idName || _project->locked()) return NO;
+    const auto* map=cn::findMap2D(doc->data.at("objects"));
+    if (!map || !map->contains("children") || !cn::findNode(map->at("children"),idName)) return NO;
+    ObjectImport imported;
+    try {
+        imported=importObjectAsset(*_project,fs::path(cpp(url.path)));
+        [self replaceFurniture:idName asset:imported.asset];
+    } catch (const std::exception& error) {
+        if (!imported.newDirectory.empty()) {
+            std::error_code cleanup;
+            fs::remove_all(imported.newDirectory,cleanup);
+        }
+        [self error:error];
+        return NO;
+    }
+    if (!imported.newDirectory.empty()) {
+        [self loadAssets];
+        [self report:[NSString stringWithFormat:@"Объект импортирован · %@",ns(imported.asset)]];
+    }
+    return YES;
+}
+
+- (void)replaceFurniture:(const std::string&)idName asset:(const std::string&)file {
+    auto doc=[self document];
+    const auto asset=cn::readJson(_project->asset(file));
+    const auto orientation=libraryOrientation(*_project,asset);
+    const auto cells=cn::furnitureCells(asset,orientation);
+    const auto kind=cn::furnitureKind(asset);
+    bool moved=false;
+    doc->change([&](Json& data) {
+        auto& root=data.at("objects");
+        const auto* map=cn::findMap2D(root);
+        auto* item=cn::findNode(root,idName);
+        if (!map || !item || item->value("type",std::string{})!="Furniture") return;
+        if (item->value("asset",std::string{})==file) return;
+        auto vacant=cn::loadMap2D(*_project,*map,idName);
+        cn::studio::applyPlacementVariables(vacant,cn::variableDefaults(_project->data),cn::variableDefaults(data));
+        const SDL_FPoint anchor{item->value("x",0.f),item->value("y",0.f)};
+        const auto position=cn::studio::nearestFurniturePosition(vacant,kind,cells,anchor,true);
+        if (!position) throw std::runtime_error("Рядом с объектом нет подходящего места для этого ассета");
+        for (const char* key : {"spriteOffset","spriteRegion","overlayAsset","flipX","solid","depthOffset","overhead","castsShadows"})
+            item->erase(key);
+        (*item)["asset"]=file;
+        (*item)["orientation"]=orientation;
+        moved=position->x!=anchor.x || position->y!=anchor.y;
+        if (moved) cn::studio::setObjectPosition(*item,position->x,position->y);
+    });
+    [self refresh];
+    if (moved) [self report:@"Для нового ассета выбрана ближайшая подходящая позиция"];
+}
+
 - (void)placeFurniture:(const std::string&)file {
     auto doc=[self document];
     if (!doc || _project->locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     const auto asset=cn::readJson(_project->asset(file));
-    const auto orientation=asset.value("defaultView",std::string("front"));
-    const auto& view=asset.at("views").at(orientation);
-    const auto& cells=view.contains("footprint")?view.at("footprint"):asset.at("footprint");
-    const int width=cells.at(0), height=cells.at(1);
-    if (width<1 || height<1) throw std::runtime_error("Неверный размер мебели");
-    const auto placement=asset.value("placement",std::string("floor"));
+    const auto orientation=libraryOrientation(*_project,asset);
+    const auto cells=cn::furnitureCells(asset,orientation);
+    const auto kind=cn::furnitureKind(asset);
     const auto id=cpp(NSUUID.UUID.UUIDString.lowercaseString);
     doc->change([&](Json& data) {
         auto& root=data.at("objects");
         const auto* map=cn::findMap2D(root);
         if (!map) throw std::runtime_error("Откройте редактируемую 2D-карту");
         auto* target=cn::findNode(root,map->at("id").get<std::string>());
-        const auto world=cn::loadMap2D(*_project,*target);
-        const auto findLayer=[&](std::string_view name) {
-            return std::find_if(world.back.begin(),world.back.end(),[&](const auto& layer){return layer.name==name;});
-        };
-        const auto floor=findLayer("floor"), walls=findLayer("walls");
-        auto best=std::numeric_limits<double>::infinity();
-        std::optional<SDL_Point> position;
-        const int centerX=int(world.spawn.x/world.tileWidth), centerY=int(world.spawn.y/world.tileHeight);
-        for (int y=std::max(0,centerY-16); y<=std::min(world.rows-height,centerY+16); ++y) {
-            for (int x=std::max(0,centerX-16); x<=std::min(world.columns-width,centerX+16); ++x) {
-                const auto distance=std::hypot(x-centerX,y-centerY);
-                if (distance>=best) continue;
-                if (placement=="wall") {
-                    if (walls==world.back.end() || !walls->cells[y*world.columns+x]) continue;
-                } else {
-                    if (centerX>=x && centerX<x+width && centerY>=y && centerY<y+height) continue;
-                    bool hasFloor=true;
-                    if (floor!=world.back.end()) {
-                        for (int row=y; row<y+height; ++row)
-                            for (int col=x; col<x+width; ++col)
-                                hasFloor=hasFloor && floor->cells[row*world.columns+col]!=0;
-                    }
-                    const SDL_FRect bounds{float(x*world.tileWidth)+.25f,float(y*world.tileHeight)+.25f,
-                        float(width*world.tileWidth)-.5f,float(height*world.tileHeight)-.5f};
-                    if (!hasFloor || !cn::canWalk(world,bounds)) continue;
-                }
-                best=distance;
-                position=SDL_Point{x*world.tileWidth,y*world.tileHeight};
-            }
-        }
-        if (!position) throw std::runtime_error("Рядом с точкой появления не нашлось места для этого предмета");
+        auto world=cn::loadMap2D(*_project,*map);
+        cn::studio::applyPlacementVariables(world,cn::variableDefaults(_project->data),cn::variableDefaults(data));
+        const auto position=cn::studio::nearestFurniturePosition(world,kind,cells,world.spawn,false);
+        if (!position) throw std::runtime_error("Рядом с точкой появления нет подходящего места для этого объекта");
         auto& children=(*target)["children"];
         auto group=std::find_if(children.begin(),children.end(),[](const auto& item){
             return item.value("id",std::string{})=="furniture" && item.value("type",std::string{})=="Group";
         });
         auto& destination=group==children.end()?children:(*group)["children"];
-        auto depth=0;
-        if (placement=="wall") depth=-view.value("height",height*world.tileHeight);
-        if (file.find("/Floor-Decor/")!=std::string::npos) depth=-height*world.tileHeight-1;
         destination.push_back({{"id",id},{"name",asset.at("name")},{"type","Furniture"},{"asset",file},
-                               {"x",position->x},{"y",position->y},{"orientation",orientation},{"depthOffset",depth}});
+                               {"x",position->x},{"y",position->y},{"orientation",orientation}});
     });
     doc->selected=id;
     [self refresh];

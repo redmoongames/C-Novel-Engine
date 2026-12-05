@@ -14,12 +14,14 @@ enum class Surface : uint32_t {
     Panel = 0x383838,
     List = 0x2D2D2D,
     Field = 0x2A2A2A,
+    Dropdown = 0x464646,
     Border = 0x232323,
     Button = 0x585858,
     Selection = 0x2C5D87,
     InactiveSelection = 0x424242,
     Accent = 0x69A7DC,
     Text = 0xD2D2D2,
+    DropdownText = 0xC5C5C5,
     Caption = 0xADADAD
 };
 

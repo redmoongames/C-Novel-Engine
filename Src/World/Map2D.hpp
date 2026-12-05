@@ -22,7 +22,13 @@ struct TileLayer {
     std::vector<std::uint32_t> cells;
 };
 
+enum class FurnitureKind { WallTexture, FloorTexture, Ceiling, FloorObject };
+
+FurnitureKind furnitureKind(const Json& definition);
+SDL_FPoint furnitureCells(const Json& definition,const std::string& orientation);
+
 struct MapSprite {
+    enum class Plane { Depth, Surface, Ceiling };
     SDL_FRect bounds;
     fs::path image;
     float depth;
@@ -30,6 +36,7 @@ struct MapSprite {
     bool flipX = false;
     std::string objectId;
     int layer = 0;
+    Plane plane = Plane::Depth;
 };
 
 struct MapDoor {
@@ -63,6 +70,7 @@ struct MapObstacle {
 struct MapFurniture {
     SDL_FRect artwork, footprint;
     std::string surface;
+    FurnitureKind kind=FurnitureKind::FloorObject;
 };
 
 struct MapPlaceholder {

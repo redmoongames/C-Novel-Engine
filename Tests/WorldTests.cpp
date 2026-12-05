@@ -75,6 +75,40 @@ void importedAssets(const cn::fs::path& directory) {
     require(!cn::studio::movePosition(vacant,chair,96,16).problem.empty(),"Furniture occupies its space even without a collider");
     require(cn::studio::movePosition(vacant,chair,80,16).problem.empty(),"Adjacent footprints may touch");
     require(!cn::studio::movePosition(vacant,chair,64,64).problem.empty(),"Spawn points must stay clear");
+
+    for (const auto& [id, surface] : {std::pair{"rug","floor"},std::pair{"decal","wall"},std::pair{"lamp","ceiling"}}) {
+        const auto definition=Json{{"placement",surface},{"solid",false},{"footprint",{1,1}},
+            {"views",{{"front",{{"image","front.png"}}}}}};
+        cn::writeJson(directory/(std::string(id)+".furniture"),definition);
+        node["children"].push_back({{"type","Furniture"},{"id",id},{"asset",std::string(id)+".furniture"},
+                                   {"x",std::string_view(id)=="decal"?0:64},{"y",std::string_view(id)=="decal"?0:48}});
+    }
+    map=cn::loadMap2D(project,node);
+    using Kind=cn::FurnitureKind;
+    using Plane=cn::MapSprite::Plane;
+    require(map.furniture.at("chair").kind==Kind::FloorObject && map.furniture.at("rug").kind==Kind::FloorTexture &&
+            map.furniture.at("decal").kind==Kind::WallTexture && map.furniture.at("lamp").kind==Kind::Ceiling,
+            "The library and the map must agree on each catalog object's type");
+    require(map.sprites[1].plane==Plane::Surface && map.sprites[2].plane==Plane::Surface && map.sprites[3].plane==Plane::Ceiling &&
+            map.obstacles.size()==2,"Surface and ceiling assets must use their own drawing planes and add no collision");
+    const auto place=[&](Kind kind,SDL_FPoint anchor) {
+        const auto position=cn::studio::nearestFurniturePosition(map,kind,{1,1},anchor,true);
+        return position && position->x==anchor.x && position->y==anchor.y;
+    };
+    require(place(Kind::FloorTexture,{64,48}) && !place(Kind::FloorObject,{64,48}),
+            "A texture can sit below furniture, but two floor objects cannot occupy the same space");
+    require(place(Kind::FloorObject,{96,48}) && !place(Kind::WallTexture,{96,48}),
+            "Wall textures must stay anchored to a wall");
+    const auto exposedWall=cn::loadMap2D(project,node,"decal");
+    const auto wall=cn::studio::nearestFurniturePosition(exposedWall,Kind::WallTexture,{1,1},{64,48},true);
+    require(wall && wall->x==0 && wall->y==0,"A wall texture can find a free wall anchor");
+    const auto clear=cn::loadMap2D(project,node,"lamp");
+    const auto ceiling=cn::studio::nearestFurniturePosition(clear,Kind::Ceiling,{1,1},{64,48},true);
+    require(ceiling && ceiling->x==64 && ceiling->y==48,"A ceiling object can be placed above furniture");
+    auto legacy=cn::readJson(directory/"rug.furniture");
+    legacy["footprint"]={0.875,0.75};
+    const auto legacySize=cn::furnitureCells(legacy,"front");
+    require(legacySize.x==.875f && legacySize.y==.75f,"Imported assets retain fractional cell dimensions");
 }
 }
 

@@ -2,11 +2,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace cn::studio {
 namespace {
 
 using Rule = MoveObject::Rule;
+
+Rule furnitureRule(FurnitureKind kind) {
+    switch (kind) {
+    case FurnitureKind::FloorTexture: return Rule::FloorTexture;
+    case FurnitureKind::WallTexture: return Rule::Wall;
+    case FurnitureKind::Ceiling: return Rule::Ceiling;
+    case FurnitureKind::FloorObject: return Rule::Floor;
+    }
+    return Rule::Floor;
+}
 
 SDL_FRect translated(SDL_FRect rect, SDL_FPoint delta) {
     rect.x += delta.x;
@@ -66,12 +77,14 @@ std::string_view placementProblem(const Map2D& map, const MoveObject& object, SD
 
     if (object.rule == Rule::Wall && !wallAnchor) return "Нужна стена";
     if (object.rule == Rule::WallOpening && !anyWall) return "Для проёма нужна стена";
-    if (object.rule == Rule::Floor && (anyWall || !completeFloor)) return "Нужен свободный пол";
+    if ((object.rule==Rule::Floor || object.rule==Rule::FloorTexture) && (anyWall || !completeFloor))
+        return "Нужен свободный пол";
+    if (object.rule==Rule::FloorTexture) return {};
     if (object.rule == Rule::Ceiling && !anyFloor && !anyWall) return "Нужен пол или стена под предметом";
 
     for (const auto& [id, furniture] : map.furniture) {
         const auto surface = object.rule == Rule::Ceiling ? "ceiling" : object.rule == Rule::Wall ? "wall" : "floor";
-        if (furniture.surface == surface && overlaps(box, furniture.footprint))
+        if (furniture.surface==surface && furniture.kind!=FurnitureKind::FloorTexture && overlaps(box,furniture.footprint))
             return "Место занято мебелью";
     }
     if (object.rule == Rule::Ceiling || object.rule == Rule::Wall) return {};
@@ -103,6 +116,35 @@ SDL_FRect playerCellBounds(const Map2D& map, SDL_FPoint position) {
             float(map.tileWidth),float(map.tileHeight)};
 }
 
+std::optional<SDL_FPoint> nearestFurniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,
+                                                    SDL_FPoint anchor,bool keepExact) {
+    if (!std::isfinite(anchor.x) || !std::isfinite(anchor.y) ||
+        std::abs(anchor.x)>1e7 || std::abs(anchor.y)>1e7) return std::nullopt;
+    MoveObject object;
+    object.rule=furnitureRule(kind);
+    object.checkSpawn=kind==FurnitureKind::FloorObject;
+    const float width=cells.x*map.tileWidth,height=cells.y*map.tileHeight;
+    const auto fits=[&](SDL_FPoint point) {
+        return placementProblem(map,object,{point.x,point.y,width,height}).empty();
+    };
+    if (keepExact && fits(anchor)) return anchor;
+    const auto centerX=int(std::floor(anchor.x/map.tileWidth)),centerY=int(std::floor(anchor.y/map.tileHeight));
+    constexpr int radius=16;
+    std::optional<SDL_FPoint> best;
+    float nearest=std::numeric_limits<float>::max();
+    for (int row=std::max(0,centerY-radius);row<=std::min(map.rows-int(std::ceil(cells.y)),centerY+radius);++row) {
+        for (int col=std::max(0,centerX-radius);col<=std::min(map.columns-int(std::ceil(cells.x)),centerX+radius);++col) {
+            const SDL_FPoint point{float(col*map.tileWidth),float(row*map.tileHeight)};
+            const auto distance=std::hypot(point.x-anchor.x,point.y-anchor.y);
+            if (distance<nearest && fits(point)) {
+                nearest=distance;
+                best=point;
+            }
+        }
+    }
+    return best;
+}
+
 MoveObject movingObject(const Map2D& map, const Json& node) {
     MoveObject result;
     const auto id = node.at("id").get<std::string>();
@@ -116,7 +158,7 @@ MoveObject movingObject(const Map2D& map, const Json& node) {
     if (const auto furniture = map.furniture.find(id); furniture != map.furniture.end()) {
         const auto& item = furniture->second;
         result.footprint = item.footprint;
-        result.rule = item.surface == "wall" ? Rule::Wall : item.surface == "ceiling" ? Rule::Ceiling : Rule::Floor;
+        result.rule=furnitureRule(item.kind);
         result.snap = MoveObject::Snap::TileOrigin;
         result.checkSpawn = true;
     } else if (type == "Door2D") {
