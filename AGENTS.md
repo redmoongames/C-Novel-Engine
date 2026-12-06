@@ -1,4 +1,4 @@
-# C-Novel Engine
+# C-Novel-Studio
 
 - Редактор находится в `Src/Studio`, универсальный рантайм в `Src/Player`, модель проекта в `Src/Core`.
 - Шаблон нового проекта хранится в `Templates/Starter`. Пользовательские игры и ассеты живут вне репозитория движка. Studio предлагает `~/Documents/C-Novel-Projects` как рабочую папку проектов.

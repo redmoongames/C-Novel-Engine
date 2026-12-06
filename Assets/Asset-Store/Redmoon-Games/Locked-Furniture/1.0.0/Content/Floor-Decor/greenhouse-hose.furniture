@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Свёрнутый поливочный шланг",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": false,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/floor_objects/greenhouse_hose/front.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/floor_objects/greenhouse_hose/side.png",
+      "width": 16,
+      "height": 32,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/floor_objects/greenhouse_hose/side.png",
+      "width": 16,
+      "height": 32,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

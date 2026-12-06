@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "Стеллаж с бельём и футляром",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/med_linen_rack/front.png",
+      "width": 32,
+      "height": 44,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        -28
+      ]
+    }
+  }
+}

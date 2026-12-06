@@ -1,0 +1,735 @@
+#include "UI/ResponsiveUi.hpp"
+
+#include "stb_image.h"
+
+#include <RmlUi/Core.h>
+#include "FontEngineInterfaceHarfBuzz.h"
+
+#include <algorithm>
+#include <cctype>
+#include <limits>
+
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+
+namespace cn {
+namespace {
+
+std::string utf8(const fs::path& path) {
+    const auto value=path.generic_u8string();
+    return {value.begin(),value.end()};
+}
+
+class ProjectFiles final : public Rml::FileInterface {
+public:
+    const fs::path* root=nullptr;
+    const UiSources* overrides=nullptr;
+
+    Rml::FileHandle Open(const Rml::String& source) override {
+        if (!root || source.find("://")!=std::string::npos) return {};
+        try {
+            const auto path=fs::weakly_canonical(*root/fs::path(std::u8string(source.begin(),source.end())));
+            if (!containsPath(*root,path)) return {};
+            if (overrides) {
+                const auto match=overrides->find(path);
+                if (match!=overrides->end())
+                    return reinterpret_cast<Rml::FileHandle>(SDL_IOFromConstMem(match->second.data(),match->second.size()));
+            }
+            return reinterpret_cast<Rml::FileHandle>(SDL_IOFromFile(utf8(path).c_str(),"rb"));
+        } catch (const fs::filesystem_error&) { return {}; }
+    }
+
+    void Close(Rml::FileHandle file) override { SDL_CloseIO(reinterpret_cast<SDL_IOStream*>(file)); }
+    size_t Read(void* out,size_t size,Rml::FileHandle file) override {
+        return SDL_ReadIO(reinterpret_cast<SDL_IOStream*>(file),out,size);
+    }
+    bool Seek(Rml::FileHandle file,long offset,int origin) override {
+        const auto whence=origin==SEEK_SET?SDL_IO_SEEK_SET:origin==SEEK_CUR?SDL_IO_SEEK_CUR:SDL_IO_SEEK_END;
+        return SDL_SeekIO(reinterpret_cast<SDL_IOStream*>(file),offset,whence)>=0;
+    }
+    size_t Tell(Rml::FileHandle file) override {
+        return static_cast<size_t>(std::max<Sint64>(0,SDL_TellIO(reinterpret_cast<SDL_IOStream*>(file))));
+    }
+};
+
+class UiLog final : public Rml::SystemInterface {
+public:
+    std::vector<std::string>* messages=nullptr;
+    bool LogMessage(Rml::Log::Type type,const Rml::String& message) override {
+        if (messages && (type==Rml::Log::LT_ERROR || type==Rml::Log::LT_WARNING)) {
+            messages->push_back(message);
+            return true;
+        }
+        return Rml::SystemInterface::LogMessage(type,message);
+    }
+};
+
+class ProjectFontEngine final : public FontEngineInterfaceHarfBuzz {
+public:
+    explicit ProjectFontEngine(ProjectFiles& files):files_(files) {}
+
+    bool LoadFontFace(const Rml::String& source,int index,const Rml::String& family,Rml::Style::FontStyle style,
+                      Rml::Style::FontWeight weight,bool fallback) override {
+        if (!files_.root) return false;
+        const auto key=std::pair{*files_.root,source};
+        const auto face=std::tuple{key,index,family,style,weight,fallback};
+        if (loaded_.contains(face)) return true;
+        auto found=bytes_.find(key);
+        if (found==bytes_.end()) {
+            Rml::String data;
+            if (!files_.LoadFile(source,data)) {
+                Rml::Log::Message(Rml::Log::LT_WARNING,"Could not load UI font: %s",source.c_str());
+                return false;
+            }
+            found=bytes_.emplace(key,std::move(data)).first;
+        }
+        const auto& data=found->second;
+        if (!FontEngineInterfaceHarfBuzz::LoadFontFace(
+                {reinterpret_cast<const Rml::byte*>(data.data()),data.size()},index,family,style,weight,fallback))
+            return false;
+        loaded_.insert(face);
+        return true;
+    }
+
+private:
+    using FontFile=std::pair<fs::path,Rml::String>;
+    using FontFace=std::tuple<FontFile,int,Rml::String,Rml::Style::FontStyle,Rml::Style::FontWeight,bool>;
+    ProjectFiles& files_;
+    std::map<FontFile,Rml::String> bytes_;
+    std::set<FontFace> loaded_;
+};
+
+struct RmlSession {
+    ProjectFiles files;
+    UiLog system;
+    ProjectFontEngine fontEngine{files};
+    std::map<fs::path,std::string> fontBytes;
+    bool fontsLoaded=false;
+    unsigned nextContext=0;
+
+    RmlSession() {
+        Rml::SetFileInterface(&files);
+        Rml::SetSystemInterface(&system);
+        Rml::SetFontEngineInterface(&fontEngine);
+        for (const auto* language : {"ar","fa","ur","ps"})
+            fontEngine.RegisterLanguage(language,"Arab",TextFlowDirection::RightToLeft);
+        for (const auto* language : {"he","yi"})
+            fontEngine.RegisterLanguage(language,"Hebr",TextFlowDirection::RightToLeft);
+        for (const auto* language : {"hi","mr","ne","sa"})
+            fontEngine.RegisterLanguage(language,"Deva",TextFlowDirection::LeftToRight);
+        if (!Rml::Initialise()) throw std::runtime_error("Could not initialise RmlUi");
+    }
+    ~RmlSession() { Rml::Shutdown(); }
+
+    void loadFonts(const fs::path& assets) {
+        if (fontsLoaded) return;
+        auto directory=assets;
+        if (!fs::is_regular_file(directory/"fonts.json")) directory=bundledUiFonts();
+        if (directory.empty()) throw std::runtime_error("Built-in UI font pack is missing");
+        const auto pack=readJson(directory/"fonts.json");
+        const auto face=[&](const std::string& filename,const std::string& family,Rml::Style::FontStyle style,
+                            Rml::Style::FontWeight weight,bool fallback) {
+            const auto file=directory/filename;
+            auto entry=fontBytes.find(file);
+            if (entry==fontBytes.end()) entry=fontBytes.emplace(file,readText(file)).first;
+            const auto& data=entry->second;
+            const auto* bytes=reinterpret_cast<const Rml::byte*>(data.data());
+            if (!Rml::LoadFontFace({bytes,data.size()},family,style,weight,fallback)) {
+                throw std::runtime_error("Could not load UI font: "+utf8(file));
+            }
+        };
+        face(pack.at("regular"),"cnovel",Rml::Style::FontStyle::Normal,Rml::Style::FontWeight::Auto,false);
+        face(pack.at("italic"),"cnovel",Rml::Style::FontStyle::Italic,Rml::Style::FontWeight::Auto,false);
+        face(pack.at("regular"),"cnovel-fallback",Rml::Style::FontStyle::Normal,Rml::Style::FontWeight::Normal,true);
+        for (const auto& entry : pack.at("fallbacks")) {
+            const auto name=entry.get<std::string>();
+            face(name,fs::path(name).stem().string(),Rml::Style::FontStyle::Normal,Rml::Style::FontWeight::Normal,true);
+        }
+        fontsLoaded=true;
+    }
+};
+
+RmlSession& session() {
+    static RmlSession value;
+    return value;
+}
+
+struct FileScope {
+    RmlSession& rml=session();
+    ProjectFiles& files=rml.files;
+    const fs::path* root;
+    const UiSources* overrides;
+    std::vector<std::string>* messages;
+    FileScope(const fs::path& path,const UiSources& sources,std::vector<std::string>& diagnostics)
+        :root(std::exchange(files.root,&path)),overrides(std::exchange(files.overrides,&sources)),
+         messages(std::exchange(rml.system.messages,&diagnostics)) {}
+    ~FileScope() { files.root=root; files.overrides=overrides; rml.system.messages=messages; }
+};
+
+class SdlUiRenderer final : public Rml::RenderInterface {
+public:
+    explicit SdlUiRenderer(SDL_Renderer* renderer):renderer_(renderer) {}
+
+    Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,Rml::Span<const int> indices) override {
+        auto mesh=std::make_unique<Mesh>();
+        mesh->vertices.reserve(vertices.size());
+        for (const auto& vertex : vertices) {
+            const auto& c=vertex.colour;
+            const auto alpha=static_cast<float>(c.alpha);
+            const auto channel=[&](unsigned value) { return alpha>0.f?std::min(1.f,value/alpha):0.f; };
+            mesh->vertices.push_back({{vertex.position.x,vertex.position.y},
+                {channel(c.red),channel(c.green),channel(c.blue),alpha/255.f},{vertex.tex_coord.x,vertex.tex_coord.y}});
+        }
+        mesh->indices.assign(indices.begin(),indices.end());
+        return reinterpret_cast<Rml::CompiledGeometryHandle>(mesh.release());
+    }
+
+    void RenderGeometry(Rml::CompiledGeometryHandle handle,Rml::Vector2f offset,Rml::TextureHandle texture) override {
+        const auto& mesh=*reinterpret_cast<const Mesh*>(handle);
+        vertices_=mesh.vertices;
+        for (auto& vertex : vertices_) {
+            vertex.position.x+=offset.x;
+            vertex.position.y+=offset.y;
+            if (transform_) {
+                const auto point=*transform_*Rml::Vector4f(vertex.position.x,vertex.position.y,0.f,1.f);
+                if (point.w!=0.f) vertex.position={point.x/point.w,point.y/point.w};
+            }
+        }
+        SDL_RenderGeometry(renderer_,reinterpret_cast<SDL_Texture*>(texture),vertices_.data(),
+                           static_cast<int>(vertices_.size()),mesh.indices.data(),static_cast<int>(mesh.indices.size()));
+    }
+
+    void ReleaseGeometry(Rml::CompiledGeometryHandle handle) override { delete reinterpret_cast<Mesh*>(handle); }
+    void EnableScissorRegion(bool enable) override {
+        clipped_=enable;
+        SDL_SetRenderClipRect(renderer_,enable?&clip_:nullptr);
+    }
+    void SetScissorRegion(Rml::Rectanglei region) override {
+        clip_={region.Left(),region.Top(),region.Width(),region.Height()};
+        if (clipped_) SDL_SetRenderClipRect(renderer_,&clip_);
+    }
+    void SetTransform(const Rml::Matrix4f* transform) override {
+        transform_=transform?std::optional<Rml::Matrix4f>{*transform}:std::nullopt;
+    }
+    Rml::TextureHandle LoadTexture(Rml::Vector2i& size,const Rml::String& source) override {
+        Rml::String bytes;
+        if (!session().files.LoadFile(source,bytes) || bytes.size()>std::numeric_limits<int>::max()) return {};
+        int width=0,height=0,channels=0;
+        const std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> image(
+            stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()),static_cast<int>(bytes.size()),
+                                  &width,&height,&channels,4),stbi_image_free);
+        if (!image) return {};
+        size={width,height};
+        return texture(image.get(),size);
+    }
+    Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source,Rml::Vector2i size) override {
+        std::vector<Rml::byte> data(source.begin(),source.end());
+        for (std::size_t i=0;i+3<data.size();i+=4) {
+            const auto alpha=data[i+3];
+            if (alpha)
+                for (std::size_t channel=0;channel<3;++channel)
+                    data[i+channel]=static_cast<Rml::byte>(std::min(255,(data[i+channel]*255+alpha/2)/alpha));
+        }
+        return texture(data.data(),size);
+    }
+    void ReleaseTexture(Rml::TextureHandle handle) override { SDL_DestroyTexture(reinterpret_cast<SDL_Texture*>(handle)); }
+
+private:
+    Rml::TextureHandle texture(const unsigned char* pixels,Rml::Vector2i size) const {
+        const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
+            SDL_CreateSurfaceFrom(size.x,size.y,SDL_PIXELFORMAT_RGBA32,const_cast<unsigned char*>(pixels),size.x*4),
+            SDL_DestroySurface);
+        if (!surface) return {};
+        auto* output=SDL_CreateTextureFromSurface(renderer_,surface.get());
+        if (output) SDL_SetTextureBlendMode(output,SDL_BLENDMODE_BLEND);
+        return reinterpret_cast<Rml::TextureHandle>(output);
+    }
+
+    struct Mesh { std::vector<SDL_Vertex> vertices; std::vector<int> indices; };
+    SDL_Renderer* renderer_;
+    std::vector<SDL_Vertex> vertices_;
+    std::optional<Rml::Matrix4f> transform_;
+    SDL_Rect clip_{};
+    bool clipped_=false;
+};
+
+int modifiers(SDL_Keymod source) {
+    int result=0;
+    if (source & SDL_KMOD_SHIFT) result|=Rml::Input::KM_SHIFT;
+    if (source & SDL_KMOD_CTRL) result|=Rml::Input::KM_CTRL;
+    if (source & SDL_KMOD_ALT) result|=Rml::Input::KM_ALT;
+    if (source & SDL_KMOD_GUI) result|=Rml::Input::KM_META;
+    return result;
+}
+
+Rml::Input::KeyIdentifier keyId(SDL_Scancode code) {
+    using namespace Rml::Input;
+    if (code>=SDL_SCANCODE_A && code<=SDL_SCANCODE_Z) return KeyIdentifier(int(KI_A)+int(code)-int(SDL_SCANCODE_A));
+    if (code>=SDL_SCANCODE_1 && code<=SDL_SCANCODE_9) return KeyIdentifier(int(KI_1)+int(code)-int(SDL_SCANCODE_1));
+    switch (code) {
+        case SDL_SCANCODE_0: return KI_0;
+        case SDL_SCANCODE_TAB: return KI_TAB;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: return KI_RETURN;
+        case SDL_SCANCODE_SPACE: return KI_SPACE;
+        case SDL_SCANCODE_ESCAPE: return KI_ESCAPE;
+        case SDL_SCANCODE_LEFT: return KI_LEFT;
+        case SDL_SCANCODE_RIGHT: return KI_RIGHT;
+        case SDL_SCANCODE_UP: return KI_UP;
+        case SDL_SCANCODE_DOWN: return KI_DOWN;
+        case SDL_SCANCODE_BACKSPACE: return KI_BACK;
+        case SDL_SCANCODE_DELETE: return KI_DELETE;
+        case SDL_SCANCODE_HOME: return KI_HOME;
+        case SDL_SCANCODE_END: return KI_END;
+        default: return KI_UNKNOWN;
+    }
+}
+
+template<class Visit>
+void visitElements(Rml::Element* element,const Visit& visit) {
+    visit(element);
+    for (int i=0;i<element->GetNumChildren();++i) visitElements(element->GetChild(i),visit);
+}
+
+const char* languageFace(std::string_view language) {
+    language=language.substr(0,language.find('-'));
+    if (language=="ar" || language=="fa" || language=="ur" || language=="ps") return "NotoSansArabic";
+    if (language=="he" || language=="yi") return "NotoSansHebrew";
+    if (language=="hi" || language=="mr" || language=="ne" || language=="sa") return "NotoSansDevanagari";
+    if (language=="bn" || language=="as") return "NotoSansBengali";
+    if (language=="pa") return "NotoSansGurmukhi";
+    if (language=="gu") return "NotoSansGujarati";
+    if (language=="or") return "NotoSansOriya";
+    if (language=="ta") return "NotoSansTamil";
+    if (language=="te") return "NotoSansTelugu";
+    if (language=="kn") return "NotoSansKannada";
+    if (language=="ml") return "NotoSansMalayalam";
+    if (language=="si") return "NotoSansSinhala";
+    if (language=="th") return "NotoSansThai";
+    if (language=="lo") return "NotoSansLao";
+    if (language=="km") return "NotoSansKhmer";
+    if (language=="my") return "NotoSansMyanmar";
+    return nullptr;
+}
+
+void useLanguageFaces(Rml::Element* element,const Rml::String& inherited) {
+    const auto language=element->GetAttribute<Rml::String>("lang",inherited);
+    if (const auto* family=languageFace(language)) {
+        const auto current=element->GetProperty<Rml::String>("font-family");
+        if (current=="cnovel" || current==(languageFace(inherited)?languageFace(inherited):"cnovel")) {
+            if (current!=family) element->SetProperty("font-family",family);
+        }
+    }
+    for (int i=0;i<element->GetNumChildren();++i)
+        if (auto* child=element->GetChild(i); child->GetTagName()!="#text") useLanguageFaces(child,language);
+}
+
+bool inputControl(const Rml::Element* element) {
+    if (!element) return false;
+    const auto& tag=element->GetTagName();
+    return tag=="button" || tag=="input" || tag=="select" || tag=="textarea" || element->HasAttribute("data-action");
+}
+}
+
+struct ResponsiveUi::Impl final : Rml::EventListener {
+    fs::path root;
+    UiSources sources;
+    SDL_Renderer* renderer;
+    SdlUiRenderer backend;
+    std::string contextId;
+    Rml::Context* context=nullptr;
+    UiState state;
+    Rml::DataModelHandle model;
+    std::map<std::string,Rml::ElementDocument*> documents;
+    std::vector<std::string> actions,diagnostics;
+    std::string language,languageBadge;
+    bool languageMenu=false;
+    std::function<std::string(const std::string&)> translate;
+
+    Impl(SDL_Renderer* output,const fs::path& project,const fs::path& font)
+        :root(fs::weakly_canonical(project)),renderer(output),backend(output),
+         contextId("cnovel-"+std::to_string(++session().nextContext)) {
+        session().loadFonts(font);
+        context=Rml::CreateContext(contextId,{1,1},&backend);
+        if (!context) throw std::runtime_error("Could not create an RmlUi context");
+        context->GetRootElement()->SetProperty("font-family","cnovel");
+        auto data=context->CreateDataModel("ui");
+        auto choice=data.RegisterStruct<UiChoice>();
+        choice.RegisterMember("index",&UiChoice::index);
+        choice.RegisterMember("text",&UiChoice::text);
+        data.RegisterArray<std::vector<UiChoice>>();
+        auto slot=data.RegisterStruct<UiItemSlot>();
+        slot.RegisterMember("index",&UiItemSlot::index);
+        slot.RegisterMember("count",&UiItemSlot::count);
+        slot.RegisterMember("id",&UiItemSlot::id);
+        slot.RegisterMember("name",&UiItemSlot::name);
+        slot.RegisterMember("label",&UiItemSlot::label);
+        slot.RegisterMember("icon",&UiItemSlot::icon);
+        slot.RegisterMember("focused",&UiItemSlot::focused);
+        slot.RegisterMember("selected",&UiItemSlot::selected);
+        slot.RegisterMember("destination",&UiItemSlot::destination);
+        data.RegisterArray<std::vector<UiItemSlot>>();
+        data.Bind("carried_items",&state.carriedItems);
+        data.Bind("equipment",&state.equipment);
+        data.Bind("inventory_available",&state.inventoryAvailable);
+        data.Bind("inventory_open",&state.inventoryOpen);
+        data.Bind("inventory_can_use",&state.inventoryCanUse);
+        data.Bind("inventory_description",&state.inventoryDescription);
+        data.Bind("inventory_notice",&state.inventoryNotice);
+        data.Bind("lives",&state.lives);
+        data.Bind("orbs",&state.orbs);
+        data.Bind("has_lives",&state.hasLives);
+        data.Bind("has_orbs",&state.hasOrbs);
+        data.Bind("stars",&state.stars);
+        data.Bind("has_stars",&state.hasStars);
+        data.RegisterArray<std::vector<int>>();
+        data.Bind("life_slots",&state.lifeSlots);
+        data.Bind("encounter",&state.encounter);
+        data.Bind("in_novel",&state.inNovel);
+        data.Bind("language_badge",&languageBadge);
+        data.Bind("language_menu",&languageMenu);
+        data.Bind("title",&state.title);
+        data.Bind("speaker",&state.speaker);
+        data.Bind("text",&state.text);
+        data.Bind("portrait",&state.portrait);
+        data.Bind("choices",&state.choices);
+        data.Bind("can_continue",&state.canContinue);
+        data.Bind("can_resume",&state.canResume);
+        data.BindEventCallback("choose",[this](Rml::DataModelHandle,Rml::Event&,const Rml::VariantList& args) {
+            if (args.size()==1) actions.push_back("ui.choose "+std::to_string(args.front().Get<int>()));
+        });
+        data.BindEventCallback("inventory_slot",[this](Rml::DataModelHandle,Rml::Event&,const Rml::VariantList& args) {
+            if (args.size()==1) actions.push_back("inventory.slot "+std::to_string(args.front().Get<int>()));
+        });
+        model=data.GetModelHandle();
+        context->AddEventListener("click",this);
+    }
+    ~Impl() override {
+        Rml::RemoveContext(contextId);
+        Rml::ReleaseRenderManagers();
+    }
+
+    void ProcessEvent(Rml::Event& event) override {
+        for (auto* element=event.GetTargetElement();element;element=element->GetParentNode()) {
+            const auto action=element->GetAttribute<Rml::String>("data-action",{});
+            if (!action.empty() && element->IsVisible() && !element->HasAttribute("disabled")) {
+                actions.push_back(action);
+                break;
+            }
+        }
+    }
+
+    Rml::Element* element(const std::string& id) const {
+        for (const auto& [key,doc] : documents)
+            if (auto* element=doc->GetElementById(id)) return element;
+        return nullptr;
+    }
+};
+
+void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const std::string& encounterName) {
+    const auto value=[&](std::string_view name) -> const Json& {
+        static const Json missing;
+        if (const auto found=scene.find(name); found!=scene.end()) return *found;
+        if (const auto found=game.find(name); found!=game.end()) return *found;
+        return missing;
+    };
+    const auto& lives=value("lives");
+    const auto& orbs=value("orbs");
+    const auto& stars=value("stars");
+    const auto& capacity=value("max_lives");
+    state.hasLives=lives.is_number_integer();
+    state.hasOrbs=orbs.is_number_integer();
+    state.hasStars=stars.is_number_integer();
+    state.lives=state.hasLives?lives.get<int>():0;
+    state.orbs=state.hasOrbs?orbs.get<int>():0;
+    state.stars=state.hasStars?stars.get<int>():0;
+    if (state.hasLives) {
+        const auto count=std::clamp(capacity.is_number_integer()?capacity.get<int>():std::max(5,state.lives),0,100);
+        state.lifeSlots.assign(count,0);
+        std::fill_n(state.lifeSlots.begin(),std::clamp(state.lives,0,count),1);
+    } else state.lifeSlots.clear();
+    const auto& encounter=value("encounter");
+    state.encounter=encounter.is_string()?encounter.get<std::string>():encounterName;
+}
+
+Json uiTranslations(const fs::path& root,const std::string& language) {
+    if (language.empty()) return Json::object();
+    if (language.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-")!=std::string::npos)
+        throw std::runtime_error("Invalid locale");
+    const auto path=root/"Assets/Locales"/(language+".json");
+    return fs::is_regular_file(path) && containsPath(root,path)?readJson(path):Json::object();
+}
+
+fs::path bundledUiFonts() {
+    const auto* location=SDL_GetBasePath();
+    if (!location) return {};
+    const std::string bytes(location);
+    const auto base=fs::path(std::u8string(bytes.begin(),bytes.end()));
+    for (const auto& fonts : {base/"Fonts/UI",base/"Resources/Fonts/UI",base/"../Resources/Fonts/UI"})
+        if (fs::is_regular_file(fonts/"fonts.json")) return fs::weakly_canonical(fonts);
+    return {};
+}
+
+ResponsiveUi::ResponsiveUi(SDL_Renderer* renderer,const fs::path& root,const fs::path& font)
+    :impl_(std::make_unique<Impl>(renderer,root,font)) {}
+ResponsiveUi::~ResponsiveUi()=default;
+
+void ResponsiveUi::open(std::string id,const UiDocument& document) {
+    auto& ui=*impl_;
+    const FileScope files(ui.root,ui.sources,ui.diagnostics);
+    auto* loaded=ui.context->LoadDocumentFromMemory(renderableUiMarkup(document),utf8(fs::weakly_canonical(document.path)));
+    if (!loaded) throw std::runtime_error("RmlUi could not open "+utf8(document.path));
+    close(id);
+    const auto focusDocument=ui.documents.empty() || document.modal;
+    ui.documents.emplace(std::move(id),loaded);
+    loaded->SetProperty("z-index",std::to_string(document.order));
+    if (!ui.language.empty() && !loaded->HasAttribute("lang")) loaded->SetAttribute("lang",ui.language);
+    if (ui.translate)
+        visitElements(loaded,[&](Rml::Element* element) {
+            const auto key=element->GetAttribute<Rml::String>("data-loc",{});
+            if (key.empty()) return;
+            const auto value=ui.translate(key);
+            if (value!=key) element->SetInnerRML(Rml::StringUtilities::EncodeRml(value));
+        });
+    loaded->Show(document.modal?Rml::ModalFlag::Modal:Rml::ModalFlag::None,
+                 focusDocument?Rml::FocusFlag::Auto:Rml::FocusFlag::None);
+    useLanguageFaces(loaded,{});
+    if (!document.focus.empty())
+        if (auto* target=loaded->GetElementById(document.focus)) target->Focus();
+}
+
+void ResponsiveUi::close(const std::string& id) {
+    auto& ui=*impl_;
+    const auto found=ui.documents.find(id);
+    if (found==ui.documents.end()) return;
+    found->second->Close();
+    ui.documents.erase(found);
+}
+
+void ResponsiveUi::clear() {
+    auto& ui=*impl_;
+    ui.context->UnloadAllDocuments();
+    ui.documents.clear();
+    ui.actions.clear();
+    ui.languageMenu=false;
+    ui.model.DirtyVariable("language_menu");
+}
+bool ResponsiveUi::empty() const { return impl_->documents.empty(); }
+void ResponsiveUi::setSourceOverrides(UiSources sources) {
+    // Previews in this process may load the same stylesheet path with different in-memory contents.
+    Rml::Factory::ClearStyleSheetCache();
+    Rml::Factory::ClearTemplateCache();
+    impl_->sources=std::move(sources);
+}
+void ResponsiveUi::setLanguage(std::string language) {
+    // The shaper's language map uses primary BCP 47 tags. Explicit RML lang and dir still apply.
+    impl_->language=language.substr(0,language.find('-'));
+    impl_->languageBadge=impl_->language.empty()?"en":impl_->language;
+    std::transform(impl_->languageBadge.begin(),impl_->languageBadge.end(),impl_->languageBadge.begin(),
+                   [](unsigned char ch){ return static_cast<char>(std::toupper(ch)); });
+    impl_->model.DirtyVariable("language_badge");
+}
+
+void ResponsiveUi::setTranslations(std::function<std::string(const std::string&)> translate) {
+    impl_->translate=std::move(translate);
+}
+
+void ResponsiveUi::setState(const UiState& state) {
+    auto& ui=*impl_;
+    const auto set=[&](const char* name,auto& target,const auto& value) {
+        if (target==value) return;
+        target=value;
+        ui.model.DirtyVariable(name);
+    };
+    set("lives",ui.state.lives,state.lives);
+    set("orbs",ui.state.orbs,state.orbs);
+    set("has_lives",ui.state.hasLives,state.hasLives);
+    set("has_orbs",ui.state.hasOrbs,state.hasOrbs);
+    set("stars",ui.state.stars,state.stars);
+    set("has_stars",ui.state.hasStars,state.hasStars);
+    set("life_slots",ui.state.lifeSlots,state.lifeSlots);
+    set("encounter",ui.state.encounter,state.encounter);
+    set("in_novel",ui.state.inNovel,state.inNovel);
+    set("title",ui.state.title,state.title);
+    set("speaker",ui.state.speaker,state.speaker);
+    set("text",ui.state.text,state.text);
+    set("portrait",ui.state.portrait,state.portrait);
+    set("choices",ui.state.choices,state.choices);
+    set("can_continue",ui.state.canContinue,state.canContinue);
+    set("can_resume",ui.state.canResume,state.canResume);
+    set("carried_items",ui.state.carriedItems,state.carriedItems);
+    set("equipment",ui.state.equipment,state.equipment);
+    set("inventory_available",ui.state.inventoryAvailable,state.inventoryAvailable);
+    set("inventory_open",ui.state.inventoryOpen,state.inventoryOpen);
+    set("inventory_can_use",ui.state.inventoryCanUse,state.inventoryCanUse);
+    set("inventory_description",ui.state.inventoryDescription,state.inventoryDescription);
+    set("inventory_notice",ui.state.inventoryNotice,state.inventoryNotice);
+}
+
+void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
+                      const std::function<std::string(const std::string&)>& translate) {
+    for (int i=0;i<Inventory::slotCount;++i) {
+        const auto& item=inventory.slot(i);
+        UiItemSlot view;
+        view.index=i;
+        view.count=item.count;
+        view.id="inventory-slot-"+std::to_string(i);
+        if (i>=Inventory::carried) view.label=translate(i==Inventory::head?"Head":"Hand");
+        view.focused=i==focus;
+        view.selected=i==selected;
+        view.destination=inventory.canMove(catalog,selected,i);
+        if (item.count>0) {
+            const auto& definition=catalog.item(item.item);
+            view.name=translate(definition.name);
+            view.icon=definition.icon;
+            if (i==(selected>=0?selected:focus)) {
+                state.inventoryDescription=translate(definition.description);
+                state.inventoryCanUse=definition.effect==ItemEffect::Heal || definition.effect==ItemEffect::Speed;
+            }
+        } else view.name=translate("Empty");
+        (i<Inventory::carried?state.carriedItems:state.equipment).push_back(std::move(view));
+    }
+}
+
+void ResponsiveUi::render(int width,int height,float density) {
+    auto& ui=*impl_;
+    const FileScope files(ui.root,ui.sources,ui.diagnostics);
+    if (ui.context->GetDimensions()!=Rml::Vector2i(width,height)) ui.context->SetDimensions({width,height});
+    if (density>0.f && ui.context->GetDensityIndependentPixelRatio()!=density)
+        ui.context->SetDensityIndependentPixelRatio(density);
+    SDL_Rect previousClip{};
+    const auto wasClipped=SDL_RenderClipEnabled(ui.renderer);
+    SDL_GetRenderClipRect(ui.renderer,&previousClip);
+    SDL_BlendMode previousBlend=SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(ui.renderer,&previousBlend);
+    SDL_SetRenderDrawBlendMode(ui.renderer,SDL_BLENDMODE_BLEND);
+    ui.context->Update();
+    ui.context->Render();
+    SDL_SetRenderClipRect(ui.renderer,wasClipped?&previousClip:nullptr);
+    SDL_SetRenderDrawBlendMode(ui.renderer,previousBlend);
+}
+
+bool ResponsiveUi::pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod keys) {
+    auto& ui=*impl_;
+    const auto flags=modifiers(keys);
+    if (event.type==SDL_EVENT_WINDOW_MOUSE_LEAVE) { ui.context->ProcessMouseLeave(); return false; }
+    ui.context->ProcessMouseMove(int(position.x),int(position.y),flags);
+    auto* hit=ui.context->GetElementAtPoint({position.x,position.y});
+    auto consumed=false;
+    for (auto* element=hit;element;element=element->GetParentNode())
+        if (inputControl(element) || element->GetAttribute<Rml::String>("data-input",{})=="capture") { consumed=true; break; }
+    if (event.type==SDL_EVENT_MOUSE_WHEEL)
+        return !ui.context->ProcessMouseWheel({-event.wheel.x,-event.wheel.y},flags) || consumed;
+    if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN || event.type==SDL_EVENT_MOUSE_BUTTON_UP) {
+        const auto button=event.button.button==SDL_BUTTON_LEFT?0:event.button.button==SDL_BUTTON_RIGHT?1:2;
+        if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN) ui.context->ProcessMouseButtonDown(button,flags);
+        else ui.context->ProcessMouseButtonUp(button,flags);
+    }
+    return consumed || !ui.actions.empty();
+}
+
+bool ResponsiveUi::key(const SDL_Event& event) {
+    auto& ui=*impl_;
+    if (event.type==SDL_EVENT_TEXT_INPUT)
+        return !ui.context->ProcessTextInput(event.text.text);
+    if (event.type!=SDL_EVENT_KEY_DOWN && event.type!=SDL_EVENT_KEY_UP) return false;
+    if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+        const auto shortcut=SDL_GetScancodeName(event.key.scancode);
+        Rml::Element* target=nullptr;
+        for (int i=ui.context->GetNumDocuments()-1;i>=0 && !target;--i) {
+            auto* document=ui.context->GetDocument(i);
+            visitElements(document,[&](Rml::Element* element) {
+                if (!target && inputControl(element) && element->HasAttribute("data-key") &&
+                    element->GetAttribute<Rml::String>("data-key",{})==shortcut &&
+                    element->IsVisible(true) && !element->HasAttribute("disabled")) target=element;
+            });
+            if (document->IsModal()) break;
+        }
+        if (target) { target->DispatchEvent(Rml::EventId::Click,{}); return true; }
+    }
+    const auto id=keyId(event.key.scancode);
+    if (id==Rml::Input::KI_UNKNOWN) return false;
+    const auto flags=modifiers(event.key.mod);
+    const auto consumed=event.type==SDL_EVENT_KEY_DOWN?!ui.context->ProcessKeyDown(id,flags):!ui.context->ProcessKeyUp(id,flags);
+    const auto* focused=ui.context->GetFocusElement();
+    const auto tag=focused?focused->GetTagName():Rml::String{};
+    return (event.type==SDL_EVENT_KEY_DOWN && id==Rml::Input::KI_TAB) || consumed ||
+        tag=="input" || tag=="textarea" || tag=="select";
+}
+
+std::vector<std::string> ResponsiveUi::takeActions() { return std::exchange(impl_->actions,{}); }
+bool ResponsiveUi::activate(const std::string& elementId) {
+    auto* element=impl_->element(elementId);
+    if (!inputControl(element) || !element->IsVisible() || element->HasAttribute("disabled")) return false;
+    element->DispatchEvent(Rml::EventId::Click,{});
+    return true;
+}
+std::optional<SDL_FRect> ResponsiveUi::bounds(const std::string& elementId) const {
+    auto* element=impl_->element(elementId);
+    if (!element || !element->IsVisible(true)) return {};
+    const auto point=element->GetAbsoluteOffset(Rml::BoxArea::Border);
+    const auto size=element->GetBox().GetSize(Rml::BoxArea::Border);
+    return SDL_FRect{point.x,point.y,size.x,size.y};
+}
+std::optional<std::string> ResponsiveUi::hitId(SDL_FPoint position,bool layoutSelection) const {
+    if (layoutSelection) {
+        const auto find=[&](auto& self,Rml::Element* element)->Rml::Element* {
+            if (!element->IsVisible()) return nullptr;
+            for (int i=element->GetNumChildren()-1;i>=0;--i)
+                if (auto* hit=self(self,element->GetChild(i))) return hit;
+            if (element->GetId().empty()) return nullptr;
+            const auto offset=element->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto dimensions=element->GetBox().GetSize(Rml::BoxArea::Border);
+            const SDL_FRect rect{offset.x,offset.y,dimensions.x,dimensions.y};
+            return SDL_PointInRectFloat(&position,&rect)?element:nullptr;
+        };
+        auto& context=*impl_->context;
+        for (int i=context.GetNumDocuments()-1;i>=0;--i)
+            if (auto* hit=find(find,context.GetDocument(i))) return hit->GetId();
+        return {};
+    }
+    auto* element=impl_->context->GetElementAtPoint({position.x,position.y});
+    for (;element;element=element->GetParentNode())
+        if (!element->GetId().empty()) return element->GetId();
+    return {};
+}
+std::optional<UiProperty> ResponsiveUi::property(const std::string& elementId,const std::string& name) const {
+    auto* element=impl_->element(elementId);
+    const auto* property=element?element->GetProperty(name):nullptr;
+    if (!property) return {};
+    UiProperty info;
+    info.value=property->ToString();
+    if (property->source) {
+        info.file=property->source->path;
+        info.selector=property->source->rule_name;
+        info.line=property->source->line_number;
+    }
+    info.inlineStyle=element->GetLocalProperty(name)!=nullptr;
+    return info;
+}
+
+std::vector<std::string> ResponsiveUi::takeDiagnostics() { return std::exchange(impl_->diagnostics,{}); }
+
+void ResponsiveUi::setPreviewState(const std::string& elementId,const std::string& state) {
+    if (auto* element=impl_->element(elementId))
+        for (const auto* name : {"hover","focus","active"}) element->SetPseudoClass(name,state==name);
+}
+
+bool ResponsiveUi::append(const std::string& documentId,const std::string& parentId,const std::string& tag,
+                          const std::map<std::string,std::string>& attributes,const std::string& text) {
+    auto& ui=*impl_;
+    const auto document=ui.documents.find(documentId);
+    if (document==ui.documents.end()) return false;
+    auto* parent=parentId.empty()?document->second:document->second->GetElementById(parentId);
+    if (!parent) return false;
+    auto element=document->second->CreateElement(tag);
+    if (!element) return false;
+    for (const auto& [key,value] : attributes) element->SetAttribute(key,value);
+    if (!text.empty()) element->AppendChild(document->second->CreateTextNode(text));
+    parent->AppendChild(std::move(element));
+    return true;
+}
+
+}

@@ -13,6 +13,8 @@
     "interactions": "Assets/Scenes/interactions.scene"
   },
   "variables": {
-    "medical_door_open": false
+    "medical_door_open": false,
+    "lives": 3,
+    "orbs": 0
   }
 }

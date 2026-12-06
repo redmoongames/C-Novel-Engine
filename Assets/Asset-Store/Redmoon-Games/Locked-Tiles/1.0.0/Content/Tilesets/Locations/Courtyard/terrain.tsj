@@ -1,0 +1,11 @@
+{
+  "type": "tileset",
+  "name": "Courtyard terrain",
+  "tilewidth": 16,
+  "tileheight": 16,
+  "columns": 8,
+  "tilecount": 147,
+  "image": "terrain.png",
+  "imagewidth": 128,
+  "imageheight": 304
+}

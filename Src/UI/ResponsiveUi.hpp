@@ -1,0 +1,85 @@
+#pragma once
+
+#include "Core/Interface.hpp"
+#include "Core/Inventory.hpp"
+
+#include <SDL3/SDL.h>
+
+#include <functional>
+#include <map>
+#include <memory>
+
+namespace cn {
+
+struct UiChoice {
+    int index;
+    std::string text;
+    bool operator==(const UiChoice&) const = default;
+};
+
+struct UiProperty {
+    std::string value, selector, file;
+    int line=0;
+    bool inlineStyle=false;
+};
+
+struct UiItemSlot {
+    int index=0, count=0;
+    std::string id, name, label, icon;
+    bool focused=false, selected=false, destination=false;
+    bool operator==(const UiItemSlot&) const = default;
+};
+
+struct UiState {
+    int lives=0, orbs=0, stars=0;
+    std::vector<int> lifeSlots;
+    std::string encounter;
+    bool hasStars=false, inNovel=false;
+    std::string title, speaker, text, portrait;
+    bool canContinue=false, canResume=false, hasLives=false, hasOrbs=false;
+    std::vector<UiChoice> choices;
+    std::vector<UiItemSlot> carriedItems,equipment;
+    bool inventoryAvailable=false,inventoryOpen=false,inventoryCanUse=false;
+    std::string inventoryDescription,inventoryNotice;
+};
+
+void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const std::string& encounterName);
+void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
+                      const std::function<std::string(const std::string&)>& translate);
+Json uiTranslations(const std::filesystem::path& root,const std::string& language);
+std::filesystem::path bundledUiFonts();
+
+using UiSources=std::map<std::filesystem::path,std::string>;
+
+class ResponsiveUi {
+public:
+    ResponsiveUi(SDL_Renderer* renderer,const std::filesystem::path& root,const std::filesystem::path& fonts={});
+    ~ResponsiveUi();
+
+    void open(std::string id,const UiDocument& document);
+    void close(const std::string& id);
+    void clear();
+    bool empty() const;
+    void setSourceOverrides(UiSources sources);
+    void setState(const UiState& state);
+    void setLanguage(std::string language);
+    void setTranslations(std::function<std::string(const std::string&)> translate);
+    void render(int width,int height,float density);
+    bool pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod modifiers=SDL_KMOD_NONE);
+    bool key(const SDL_Event& event);
+    std::vector<std::string> takeActions();
+    bool activate(const std::string& elementId);
+    bool append(const std::string& documentId,const std::string& parentId,const std::string& tag,
+                const std::map<std::string,std::string>& attributes,const std::string& text={});
+    std::vector<std::string> takeDiagnostics();
+    void setPreviewState(const std::string& elementId,const std::string& state);
+    std::optional<SDL_FRect> bounds(const std::string& elementId) const;
+    std::optional<std::string> hitId(SDL_FPoint position,bool layoutSelection=false) const;
+    std::optional<UiProperty> property(const std::string& elementId,const std::string& name) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}

@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "name": "Фотографии Хоши",
+  "placement": "wall",
+  "defaultView": "window",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": false,
+  "views": {
+    "window": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/window.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "cups": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/cups.png",
+      "width": 16,
+      "height": 16,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "lamp": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/lamp.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "folds": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/folds.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "crop": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/crop.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "flash": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/flash.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "copies": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/copies.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "afterimage": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Corridor/wall_objects/afterimage.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

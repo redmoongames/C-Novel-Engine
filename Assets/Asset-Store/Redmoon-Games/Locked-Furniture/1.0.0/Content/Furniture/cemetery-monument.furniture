@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Каменный обелиск",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_monument/front.png",
+      "width": 32,
+      "height": 73,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -41
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_monument/side.png",
+      "width": 32,
+      "height": 73,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -41
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_monument/side.png",
+      "width": 32,
+      "height": 73,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -41
+      ]
+    }
+  }
+}

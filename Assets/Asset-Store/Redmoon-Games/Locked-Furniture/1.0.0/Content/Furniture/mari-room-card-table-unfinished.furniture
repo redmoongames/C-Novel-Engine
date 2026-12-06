@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Стол с незаконченной партией",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/card_table_unfinished/front.png",
+      "width": 48,
+      "height": 64,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/card_table_unfinished/side.png",
+      "width": 32,
+      "height": 80,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -32
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/card_table_unfinished/side.png",
+      "width": 32,
+      "height": 80,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    }
+  }
+}

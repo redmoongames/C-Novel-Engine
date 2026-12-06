@@ -1,0 +1,102 @@
+#pragma once
+
+#include "Studio/MapPlacement.hpp"
+
+#include <QImage>
+
+#include <QPointF>
+#include <QRectF>
+#include <QWidget>
+
+#include <functional>
+
+class QPainter;
+
+namespace cn::studio::qt {
+
+class MapCanvas final : public QWidget {
+public:
+    explicit MapCanvas(QWidget* parent = nullptr);
+
+    void setMap(std::optional<Map2D> map, const Json& nodes, bool recenter,
+                const std::set<std::string>& hidden={}, const std::set<std::string>& locked={});
+    void selectObject(const std::string& id);
+    void showCombatGuides(bool visible);
+    void setCombatPreview(const Json& combat);
+    void frameSelection();
+    void selectObjects(const std::vector<std::string>& ids);
+    bool cancelInteraction();
+    QPointF mapToCanvas(QPointF world) const;
+    const std::optional<Map2D>& world() const { return map_; }
+    std::function<bool(int,int,Qt::KeyboardModifiers)> onTile;
+
+    std::function<void(const std::string&)> onSelect, onToggleSelect;
+    std::function<void(const std::string&, double, double)> onMove;
+    std::function<std::optional<SceneObjectMove>(const std::string&)> onPrepareMove;
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
+
+private:
+    struct Marker {
+        std::string id;
+        QPointF origin;
+        QRectF artwork;
+        std::optional<QRectF> footprint;
+        bool movable = true;
+        double spawnRadius=0.;
+        std::optional<MapSprite> auxiliarySprite;
+    };
+    struct ActorRoute {
+        QPointF position;
+        std::vector<QPointF> waypoints;
+        QString name;
+        bool ranged=false;
+    };
+    struct Drag {
+        Marker marker;
+        QPointF start;
+        std::optional<SceneObjectMove> move;
+        std::optional<MovePosition> target;
+    };
+
+    void collectMarkers(const Json& nodes,const std::set<std::string>& locked,bool suppressed=false);
+    void renderMap();
+    void drawCombatGuides(QPainter& painter);
+    void drawSelection(QPainter& painter);
+    void updateMove(QPointF pointer);
+    void drawOverlay(QPainter& painter, QRectF footprint, const QColor& tint, bool invalid);
+    void drawFootprintCells(QPainter& painter,QRectF footprint,const QColor& tint);
+    bool drawGhost(QPainter& painter,const MapSprite& sprite,QPointF offset,const QColor& tint);
+    QPointF canvasToMap(QPointF position) const;
+    const Marker* selectedMarker() const;
+
+    std::optional<Map2D> map_;
+    std::vector<Marker> markers_;
+    std::vector<ActorRoute> actorRoutes_;
+    bool combatGuidesVisible_=true;
+    std::vector<std::string> selection_;
+    std::set<std::string> hidden_;
+    std::map<std::string_view,std::vector<const MapSprite*>> objectSprites_;
+    std::map<fs::path,QImage> ghostImages_;
+    std::optional<Drag> drag_;
+    std::optional<QPointF> pan_;
+    Qt::MouseButton panButton_=Qt::NoButton;
+    bool spacePan_=false;
+    QPointF center_;
+    double zoom_ = 1.;
+    bool frameDirty_ = true;
+    std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface_{nullptr, SDL_DestroySurface};
+    std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer_{nullptr, SDL_DestroyRenderer};
+    std::unique_ptr<MapRenderer> mapRenderer_;
+};
+
+}

@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "name": "Эмалированная плита с духовкой",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/stove/front.png",
+      "width": 32,
+      "height": 36,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        -20
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        32,
+        36
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/stove/side.png",
+      "width": 16,
+      "height": 52,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -20
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        52
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/stove/side.png",
+      "width": 16,
+      "height": 52,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -20
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        52
+      ]
+    }
+  }
+}

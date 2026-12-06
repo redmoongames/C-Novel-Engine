@@ -1,4 +1,0 @@
-<rml><body id="hud">
-  <p x="14" y="230" width="425">WASD / arrows to move    E to talk    R for radio</p>
-  <button id="menu" x="358" y="13" width="107" height="27" onclick="load_scene start">Menu</button>
-</body></rml>

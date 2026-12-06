@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Каменный саркофаг",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x2_sarcophagus/front.png",
+      "width": 48,
+      "height": 49,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        -17
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x2_sarcophagus/side.png",
+      "width": 32,
+      "height": 65,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -17
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x2_sarcophagus/side.png",
+      "width": 32,
+      "height": 65,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -17
+      ]
+    }
+  }
+}

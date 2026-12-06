@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Завал 3 × 3",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Rubble/rubble_3x3_front.png",
+      "width": 48,
+      "height": 97,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -49
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Rubble/rubble_3x3_side.png",
+      "width": 48,
+      "height": 97,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -49
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Rubble/rubble_3x3_side.png",
+      "width": 48,
+      "height": 97,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -49
+      ]
+    }
+  }
+}

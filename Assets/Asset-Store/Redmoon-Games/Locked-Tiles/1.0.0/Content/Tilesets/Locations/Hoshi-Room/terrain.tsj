@@ -1,0 +1,253 @@
+{
+  "type": "tileset",
+  "name": "Комната Хоши",
+  "tilewidth": 16,
+  "tileheight": 16,
+  "columns": 8,
+  "tilecount": 16,
+  "image": "terrain.png",
+  "imagewidth": 128,
+  "imageheight": 32,
+  "tiles": [
+    {
+      "id": 0,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Чистые доски"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Доски со стыками"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Сбитый лак"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Доски у порога"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Потёртость у верстака"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Пыль под коробками"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Выцветший след под стеллажом"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Царапины у фотостола"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "floor"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Верх стены"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Верх стены · трещина"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Низ стены"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Низ стены · трещина"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Боковая стена"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Боковая стена · трещина"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Верх стены · облупившиеся обои"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "properties": [
+        {
+          "name": "name",
+          "type": "string",
+          "value": "Низ стены · облупившиеся обои"
+        },
+        {
+          "name": "surface",
+          "type": "string",
+          "value": "wall"
+        }
+      ]
+    }
+  ]
+}

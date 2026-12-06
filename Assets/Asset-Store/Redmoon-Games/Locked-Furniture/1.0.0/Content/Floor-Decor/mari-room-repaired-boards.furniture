@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Залатанный участок пола",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    2
+  ],
+  "solid": false,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/floor_objects/repaired_boards/front.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/floor_objects/repaired_boards/side.png",
+      "width": 32,
+      "height": 48,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/floor_objects/repaired_boards/side.png",
+      "width": 32,
+      "height": 48,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

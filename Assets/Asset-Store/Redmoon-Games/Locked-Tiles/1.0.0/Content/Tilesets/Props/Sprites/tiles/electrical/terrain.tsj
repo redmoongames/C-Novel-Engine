@@ -1,0 +1,519 @@
+{
+  "type": "tileset",
+  "name": "Electrical rooms",
+  "version": "1.10",
+  "tiledversion": "1.11.0",
+  "tilewidth": 16,
+  "tileheight": 16,
+  "tilecount": 24,
+  "columns": 4,
+  "image": "terrain.png",
+  "imagewidth": 64,
+  "imageheight": 96,
+  "tiles": [
+    {
+      "id": 0,
+      "type": "electrical_main_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "type": "electrical_main_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "electrical_main_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "electrical_main_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "chipped"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "electrical_main_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "electrical_main_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "electrical_main_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "electrical_main_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "chipped"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "electrical_main_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "electrical_main_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "electrical_main_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "electrical_main_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_main"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "chipped"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "electrical_aux_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "electrical_aux_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "electrical_aux_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "electrical_aux_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "chipped"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "electrical_aux_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "electrical_aux_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "electrical_aux_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "electrical_aux_wall_top",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_top"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "chipped"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "electrical_aux_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "electrical_aux_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "electrical_aux_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "electrical_aux_wall_bottom",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "electrical_aux"
+        },
+        {
+          "name": "part",
+          "type": "string",
+          "value": "wall_bottom"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "chipped"
+        }
+      ]
+    }
+  ]
+}

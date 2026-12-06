@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Синий ковёр",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    4,
+    4
+  ],
+  "solid": false,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/floor_objects/blue_rug/front.png",
+      "width": 64,
+      "height": 64,
+      "footprint": [
+        4,
+        4
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/floor_objects/blue_rug/side.png",
+      "width": 64,
+      "height": 64,
+      "footprint": [
+        4,
+        4
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/floor_objects/blue_rug/side.png",
+      "width": 64,
+      "height": 64,
+      "footprint": [
+        4,
+        4
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

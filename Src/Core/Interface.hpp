@@ -5,16 +5,37 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cn {
+enum class UiRole { Rpg, VisualNovel, Radio };
+UiRole novelUiRole(std::string_view mode);
+
+struct UiDocument {
+    std::filesystem::path path;
+    std::string source;
+    UiRole role;
+    int version;
+    int order;
+    std::string focus;
+    bool modal;
+};
+
+UiDocument uiDocument(const std::filesystem::path& file,std::optional<UiRole> role={});
+UiDocument uiDocument(const std::filesystem::path& file,std::string source,std::optional<UiRole> role={});
+
+std::string renderableUiMarkup(const UiDocument& document);
+
 struct InterfaceElement {
     std::string id, tag, text, click, hover, down, up;
     std::array<float,4> bounds;
     std::optional<std::array<std::uint8_t,4>> background;
     bool editableText;
 };
-std::vector<InterfaceElement> interfaceElements(const std::filesystem::path& file);
+std::vector<InterfaceElement> interfaceElements(const std::filesystem::path& file,
+                                                std::optional<UiRole> expectedRole={});
+std::vector<InterfaceElement> interfaceElements(std::string_view source,const std::filesystem::path& file);
 void setInterfaceElement(const std::filesystem::path& file, std::size_t index, const InterfaceElement& element);
 
 struct InterfaceButton { std::string id, text; };

@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Односпальная кровать",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/single_bed/front.png",
+      "width": 32,
+      "height": 61,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -13
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/single_bed/side.png",
+      "width": 48,
+      "height": 45,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        -13
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/single_bed/side.png",
+      "width": 48,
+      "height": 45,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        -13
+      ]
+    }
+  }
+}

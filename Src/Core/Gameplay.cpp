@@ -1,6 +1,7 @@
 #include "Core/Gameplay.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace cn {
@@ -51,10 +52,30 @@ void setVariable(const VariableRef& ref, Json& game, Json& scene, const Json& va
     variables.at(ref.name) = value;
 }
 
-std::vector<InteractionAction> readInteraction(const Json& node, const Json& game, const Json& scene) {
+std::optional<AudioSource> readAudioSource(const Json& node) {
+    if (node.value("type", std::string{}) != "Object" || !node.contains("audioSource")) return std::nullopt;
+    const auto& data = node.at("audioSource");
+    AudioSource result;
+    result.asset = data.value("asset", std::string{});
+    if (!result.asset.empty() && fs::path(result.asset).extension() != ".wav" && fs::path(result.asset).extension() != ".WAV")
+        throw std::runtime_error("Audio Source requires a WAV asset");
+    result.enabled = data.value("enabled", true);
+    result.playOnAwake = data.value("playOnAwake", false);
+    result.loop = data.value("loop", false);
+    result.volume = data.value("volume", 1.f);
+    result.range = data.value("range", 0.f);
+    if (!std::isfinite(result.volume) || result.volume < 0.f || result.volume > 1.f ||
+        !std::isfinite(result.range) || result.range < 0.f)
+        throw std::runtime_error("Audio Source requires volume in [0,1] and a nonnegative range");
+    if (data.contains("enabledWhen")) result.enabledWhen = readVariableRef(data.at("enabledWhen"));
+    result.enabledWhenValue = data.value("enabledWhenValue", true);
+    return result;
+}
+
+std::vector<InteractionAction> readInteraction(const Json& node, const Json& game, const Json& scene, const char* field) {
     using Kind = InteractionAction::Kind;
-    const auto list = node.value("on_interaction", Json::array());
-    if (!list.is_array()) throw std::runtime_error("on_interaction must be a list of actions");
+    const auto list = node.value(field, Json::array());
+    if (!list.is_array()) throw std::runtime_error(std::string(field) + " must be a list of actions");
     std::vector<InteractionAction> actions;
     for (const auto& action : list) {
         const auto kind = action.at("type").get<std::string>();
@@ -70,6 +91,20 @@ std::vector<InteractionAction> readInteraction(const Json& node, const Json& gam
                 result.value = action.at("value");
                 if (!sameType(initial, result.value)) throw std::runtime_error("Variable type mismatch: " + result.variable.name);
             }
+        } else if (kind == "play_audio" || kind == "stop_audio" || kind == "set_audio_enabled") {
+            if (kind == "set_audio_enabled") {
+                result.kind = Kind::SetAudioEnabled;
+                result.value = action.at("value").get<bool>();
+            } else {
+                result.kind = kind == "play_audio" ? Kind::PlayAudio : Kind::StopAudio;
+            }
+            result.target = action.contains("target") ? action.at("target").get<std::string>() : node.at("id").get<std::string>();
+            if (result.target.empty()) throw std::runtime_error("Audio action needs an object ID");
+            if (result.target == node.value("id", std::string{})) {
+                const auto source = readAudioSource(node);
+                if (!source || (result.kind == Kind::PlayAudio && source->asset.empty()))
+                    throw std::runtime_error("Audio action requires an Audio Source on its target");
+            }
         } else {
             if (kind == "start_novel") result.kind = Kind::StartNovel;
             else if (kind == "load_scene") result.kind = Kind::LoadScene;
@@ -82,6 +117,17 @@ std::vector<InteractionAction> readInteraction(const Json& node, const Json& gam
         if (!actions.empty() && actions.back().kind == Kind::LoadScene)
             throw std::runtime_error("Scene transition must be the last action in an interaction");
         actions.push_back(std::move(result));
+    }
+    return actions;
+}
+
+std::vector<InteractionAction> readInteraction(const Project& project, const Json& node, const Json& game,
+                                               const Json& scene, const char* field) {
+    auto actions = readInteraction(node, game, scene, field);
+    for (const auto& action : actions) {
+        if (action.kind == InteractionAction::Kind::LoadScene && !project.data.at("scenes").contains(action.target))
+            throw std::runtime_error("Unknown interaction target " + action.target + " on " +
+                                     node.at("id").get<std::string>() + " (" + field + ")");
     }
     return actions;
 }

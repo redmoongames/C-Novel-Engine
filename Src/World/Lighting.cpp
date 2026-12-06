@@ -32,11 +32,13 @@ float lamp_intensity(float distance, LightZones zones) {
          width * t * (1.f - t) * ((1.f - t) * from.slope - t * to.slope);
 }
 
-float flashlight_intensity(float distance, float alignment, LightZones zones) {
+float flashlight_intensity(float distance, float alignment, LightZones zones, int edgeSoftness) {
   const float glow = .23f * (1.f - smoothstep(distance / zones.glowRadius));
   const float cone = smoothstep((alignment - .84f) / .11f);
   const float start = smoothstep(distance / zones.glowRadius);
-  const float end = 1.f - smoothstep((distance - 4.f) / (zones.farRadius - 4.f));
+  const float fade = std::min(zones.farRadius, (zones.farRadius - 4.f) * edgeSoftness / defaultLightEdgeSoftness);
+  const float end = fade > 0.f ? 1.f - smoothstep((distance - (zones.farRadius - fade)) / fade)
+                               : float(distance < zones.farRadius);
   return glow + (1.f - glow) * .96f * cone * start * end;
 }
 
@@ -55,7 +57,7 @@ SDL_Texture* create_shape(SDL_Renderer* renderer, LightShape shape, SDL_Point di
       float intensity = light_edge_intensity(distance, edgeSoftness);
       if (shape == LightShape::Flashlight) {
         const float alignment = distance > 0.f ? (x * beam.x + y * beam.y) / distance : 0.f;
-        intensity = flashlight_intensity(distance * zones.farRadius, alignment, zones);
+        intensity = flashlight_intensity(distance * zones.farRadius, alignment, zones, edgeSoftness);
       } else if (shape == LightShape::Lamp) {
         intensity = lamp_intensity(distance * zones.farRadius, zones);
       } else if (shape == LightShape::Ordinary) {
@@ -174,12 +176,23 @@ bool SceneLighting::ensure_target(SDL_Renderer* renderer, Texture& texture, int 
 }
 
 bool SceneLighting::apply(SDL_Renderer* renderer, int width, int height, SDL_Color ambient) {
-  const int fullWidth = width + 2 * padding_, fullHeight = height + 2 * padding_;
+  const bool projectWalls = !wallReceivers_.empty();
+  float floorExtent = float(height);
+  for (const auto& receiver : wallReceivers_) {
+    if (receiver.roomSide == WallSide::South)
+      floorExtent = std::max(floorExtent, receiver.floorSample.y + receiver.floorSample.h);
+  }
+  // Keep the foot of a visible wall in the light map during camera pans.
+  constexpr int paddingStep = 64, maxExtraPadding = 512;
+  const float extra = std::clamp(floorExtent - height - padding_, 0.f, float(maxExtraPadding));
+  const int fullWidth = width + 2 * padding_;
+  const int fullHeight = height + 2 * padding_ + paddingStep * int(std::ceil(extra / paddingStep));
   if (!ensure_target(renderer, lightMap_, fullWidth, fullHeight)) return false;
-  if (!wallReceivers_.empty() && !ensure_target(renderer, wallMap_, width, height)) return false;
+  if (projectWalls && !ensure_target(renderer, wallMap_, width, height)) return false;
   auto* scene = SDL_GetRenderTarget(renderer);
   if (!SDL_SetRenderTarget(renderer, lightMap_.get())) return false;
-  SDL_SetRenderDrawColor(renderer, ambient.r, ambient.g, ambient.b, 255);
+  if (projectWalls) SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+  else SDL_SetRenderDrawColor(renderer, ambient.r, ambient.g, ambient.b, 255);
   bool ok = SDL_RenderClear(renderer);
   const SDL_FRect viewport{0.f, 0.f, float(fullWidth), float(fullHeight)};
   for (const auto& light : lights_) {
@@ -189,8 +202,10 @@ bool SceneLighting::apply(SDL_Renderer* renderer, int width, int height, SDL_Col
   const SDL_FRect view{float(padding_), float(padding_), float(width), float(height)};
   SDL_Texture* composite = lightMap_.get();
   const SDL_FRect* crop = &view;
-  if (ok && !wallReceivers_.empty()) {
-    ok = SDL_SetRenderTarget(renderer, wallMap_.get()) && draw_wall_receivers(renderer, view);
+  if (ok && projectWalls) {
+    ok = SDL_SetRenderTarget(renderer, wallMap_.get()) &&
+         SDL_SetRenderDrawColor(renderer, ambient.r, ambient.g, ambient.b, 255) &&
+         SDL_RenderClear(renderer) && draw_wall_receivers(renderer, view);
     composite = wallMap_.get();
     crop = nullptr;
   }
@@ -200,10 +215,9 @@ bool SceneLighting::apply(SDL_Renderer* renderer, int width, int height, SDL_Col
 }
 
 bool SceneLighting::draw_wall_receivers(SDL_Renderer* renderer, const SDL_FRect& view) {
-  // Sample the original floor lighting so the projection cannot light a room through the wall.
-  if (!SDL_SetTextureBlendMode(lightMap_.get(), SDL_BLENDMODE_NONE) ||
-      !SDL_RenderTexture(renderer, lightMap_.get(), &view, nullptr) ||
-      !SDL_SetTextureBlendMode(lightMap_.get(), SDL_BLENDMODE_ADD)) return false;
+  // Project only direct light from the room side, with the floor's shadows already applied.
+  if (!SDL_SetTextureBlendMode(lightMap_.get(), SDL_BLENDMODE_ADD) ||
+      !SDL_RenderTexture(renderer, lightMap_.get(), &view, nullptr)) return false;
   vertices_.clear();
   indices_.clear();
   const float width = float(lightMap_->w), height = float(lightMap_->h);
@@ -217,17 +231,20 @@ bool SceneLighting::draw_wall_receivers(SDL_Renderer* renderer, const SDL_FRect&
         receiver.roomSide == WallSide::South || receiver.roomSide == WallSide::West};
     // Sample pixel centers when stretching a one-pixel strip across a wall face.
     const bool horizontal = receiver.roomSide == WallSide::North || receiver.roomSide == WallSide::South;
+    const float stripX = receiver.floorSample.x + receiver.floorSample.w / 2.f + view.x;
+    const float stripY = receiver.floorSample.y + receiver.floorSample.h / 2.f + view.y;
+    if (horizontal ? stripY < 0.f || stripY >= height : stripX < 0.f || stripX >= width) continue;
     const int first = int(vertices_.size());
     for (std::size_t i = 0; i < positions.size(); ++i) {
-      const float sx = horizontal ? sample[i].x : receiver.floorSample.x + receiver.floorSample.w / 2.f;
-      const float sy = horizontal ? receiver.floorSample.y + receiver.floorSample.h / 2.f : sample[i].y;
+      const float sx = horizontal ? sample[i].x + view.x : stripX;
+      const float sy = horizontal ? stripY : sample[i].y + view.y;
       vertices_.push_back({positions[i], {1.f, 1.f, 1.f, near[i] ? receiver.nearEdge : receiver.farEdge},
-          {std::clamp((sx + view.x) / width, 0.f, 1.f), std::clamp((sy + view.y) / height, 0.f, 1.f)}});
+          {std::clamp(sx / width, 0.f, 1.f), std::clamp(sy / height, 0.f, 1.f)}});
     }
     for (int i : {0, 1, 2, 0, 2, 3}) indices_.push_back(first + i);
   }
-  return SDL_RenderGeometry(renderer, lightMap_.get(), vertices_.data(), int(vertices_.size()),
-                            indices_.data(), int(indices_.size()));
+  return vertices_.empty() || SDL_RenderGeometry(renderer, lightMap_.get(), vertices_.data(), int(vertices_.size()),
+                                                 indices_.data(), int(indices_.size()));
 }
 
 bool SceneLighting::draw_light(SDL_Renderer* renderer, const SceneLight& light, const SDL_FRect& viewport) {
@@ -242,7 +259,23 @@ bool SceneLighting::draw_light(SDL_Renderer* renderer, const SceneLight& light, 
   const int edge = std::clamp(light.edgeSoftness, 0, 100);
   auto* texture = &shapes_[static_cast<std::size_t>(light.shape)];
   if (light.shape == LightShape::Flashlight) {
-    texture = &flashlightDirections_[(direction.y + 1) * 3 + direction.x + 1];
+    const int heading = (direction.y + 1) * 3 + direction.x + 1;
+    if (edge == defaultLightEdgeSoftness) {
+      texture = &flashlightDirections_[heading];
+    } else {
+      auto entry = std::find_if(spotFalloffs_.begin(), spotFalloffs_.end(), [&](const auto& candidate) {
+        return candidate.direction == heading && candidate.edge == edge;
+      });
+      if (entry == spotFalloffs_.end()) {
+        entry = std::min_element(spotFalloffs_.begin(), spotFalloffs_.end(),
+            [](const auto& a, const auto& b) { return a.used < b.used; });
+        entry->texture.reset();
+        entry->direction = heading;
+        entry->edge = edge;
+      }
+      entry->used = ++spotTextureFrame_;
+      texture = &entry->texture;
+    }
   } else if (edge != defaultLightEdgeSoftness && (light.shape == LightShape::Radial || light.shape == LightShape::Window)) {
     texture = &customEdges_[light.shape == LightShape::Window][edge];
   }

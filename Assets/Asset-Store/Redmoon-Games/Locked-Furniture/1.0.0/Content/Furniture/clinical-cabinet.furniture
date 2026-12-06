@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Шкаф для стерильных материалов",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/clinical_cabinet/front.png",
+      "width": 32,
+      "height": 56,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        -40
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/clinical_cabinet/side.png",
+      "width": 16,
+      "height": 72,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -40
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/clinical_cabinet/side.png",
+      "width": 16,
+      "height": 72,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -40
+      ]
+    }
+  }
+}

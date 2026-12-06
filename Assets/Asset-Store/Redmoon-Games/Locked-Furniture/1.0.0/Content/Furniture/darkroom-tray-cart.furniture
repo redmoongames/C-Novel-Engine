@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Тележка с фотокюветами",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/darkroom_tray_cart/front.png",
+      "width": 16,
+      "height": 32,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -16
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/darkroom_tray_cart/side.png",
+      "width": 16,
+      "height": 32,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -16
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/darkroom_tray_cart/side.png",
+      "width": 16,
+      "height": 32,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -16
+      ]
+    }
+  }
+}

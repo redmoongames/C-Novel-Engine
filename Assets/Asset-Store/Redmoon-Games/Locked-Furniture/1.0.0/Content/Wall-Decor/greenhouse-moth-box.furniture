@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "Витрина с ночной бабочкой",
+  "placement": "wall",
+  "defaultView": "1x1",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": false,
+  "views": {
+    "1x1": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/greenhouse_moth_box/1x1.png",
+      "width": 16,
+      "height": 16,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

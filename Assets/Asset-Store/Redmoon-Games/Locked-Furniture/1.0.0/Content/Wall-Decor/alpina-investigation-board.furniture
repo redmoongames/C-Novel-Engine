@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "Доска с двумя версиями особняка",
+  "placement": "wall",
+  "defaultView": "5x2",
+  "footprint": [
+    5,
+    2
+  ],
+  "solid": false,
+  "views": {
+    "5x2": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/alpina_investigation_board/5x2.png",
+      "width": 80,
+      "height": 32,
+      "footprint": [
+        5,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

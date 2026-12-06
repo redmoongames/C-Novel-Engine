@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Надгробие с тремя арками",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x2_arcade/front.png",
+      "width": 48,
+      "height": 62,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        -30
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x2_arcade/side.png",
+      "width": 32,
+      "height": 78,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -30
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x2_arcade/side.png",
+      "width": 32,
+      "height": 78,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -30
+      ]
+    }
+  }
+}

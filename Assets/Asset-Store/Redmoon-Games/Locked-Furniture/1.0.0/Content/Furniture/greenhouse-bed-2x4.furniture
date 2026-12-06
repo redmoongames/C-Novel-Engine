@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Открытая грядка 2 × 4",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    4
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_bed_2x4/front.png",
+      "width": 32,
+      "height": 76,
+      "footprint": [
+        2,
+        4
+      ],
+      "offset": [
+        0,
+        -12
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_bed_2x4/side.png",
+      "width": 64,
+      "height": 44,
+      "footprint": [
+        4,
+        2
+      ],
+      "offset": [
+        0,
+        -12
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_bed_2x4/side.png",
+      "width": 64,
+      "height": 44,
+      "footprint": [
+        4,
+        2
+      ],
+      "offset": [
+        0,
+        -12
+      ]
+    }
+  }
+}

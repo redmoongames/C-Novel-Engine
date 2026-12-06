@@ -6,6 +6,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -27,6 +28,66 @@ std::string value(xmlChar* raw) {
 }
 
 std::string attr(xmlNode* node,const char* key) { return value(xmlGetProp(node,BAD_CAST key)); }
+
+const char* roleName(UiRole role) {
+    switch (role) {
+        case UiRole::Rpg: return "rpg";
+        case UiRole::VisualNovel: return "visual-novel";
+        case UiRole::Radio: return "radio";
+    }
+    throw std::runtime_error("Unknown UI role");
+}
+
+XmlDocument readMarkup(std::string_view source,const fs::path& file) {
+    if (source.size()>std::numeric_limits<int>::max()) throw std::runtime_error("UI document is too large");
+    const auto name=file.string();
+    const std::unique_ptr<xmlParserCtxt,decltype(&xmlFreeParserCtxt)> parser(xmlNewParserCtxt(),xmlFreeParserCtxt);
+    if (!parser) throw std::bad_alloc();
+    XmlDocument doc(xmlCtxtReadMemory(parser.get(),source.data(),static_cast<int>(source.size()),
+                                            name.c_str(),nullptr,XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING),xmlFreeDoc);
+    if (!doc) {
+        const auto* error=xmlCtxtGetLastError(parser.get());
+        throw std::runtime_error(name+":"+std::to_string(error?error->line:1)+":"+std::to_string(error?error->int2:1)+
+            ": "+(error && error->message?std::string(error->message):"Invalid XML"));
+    }
+    return doc;
+}
+
+UiDocument readUi(const XmlDocument& doc,const fs::path& file,std::string source,std::optional<UiRole> expectedRole) {
+    auto* root=xmlDocGetRootElement(doc.get());
+    const auto version=root?attr(root,"version"):std::string{};
+    const auto prefix=file.string()+": ";
+    if (!root || !xmlStrEqual(root->name,BAD_CAST "rml") || (version!="1" && version!="2"))
+        throw std::runtime_error(prefix+".ui requires an <rml> root with version 1 or 2");
+    const auto role=attr(root,"role");
+    auto actual=UiRole::Rpg;
+    if (role==roleName(UiRole::Radio)) actual=UiRole::Radio;
+    else if (role==roleName(UiRole::VisualNovel)) actual=UiRole::VisualNovel;
+    else if (role!=roleName(UiRole::Rpg)) throw std::runtime_error(prefix+"unknown UI role: "+role);
+    if (expectedRole && *expectedRole!=actual)
+        throw std::runtime_error(prefix+"expected UI role "+roleName(*expectedRole)+", found "+role);
+    const auto order=attr(root,"order");
+    int sort=0;
+    if (!order.empty()) {
+        const auto end=order.data()+order.size();
+        const auto parsed=std::from_chars(order.data(),end,sort);
+        if (parsed.ec!=std::errc{} || parsed.ptr!=end) throw std::runtime_error(prefix+"invalid UI order");
+    }
+    const auto input=attr(root,"input");
+    if (!input.empty() && input!="modal" && input!="overlay")
+        throw std::runtime_error(prefix+"UI input must be modal or overlay");
+    if (version=="2") {
+        if (doc->intSubset || doc->extSubset) throw std::runtime_error(prefix+"UI XML cannot declare a DTD");
+        const auto body=[](xmlNode* head) {
+            for (auto* child=head;child;child=child->next)
+                if (child->type==XML_ELEMENT_NODE && xmlStrEqual(child->name,BAD_CAST "body")) return true;
+            return false;
+        };
+        if (!body(root->children)) throw std::runtime_error(prefix+"UI document requires a <body>");
+    }
+    return {file,std::move(source),actual,version[0]-'0',sort,attr(root,"focus"),
+            input.empty()?actual==UiRole::VisualNovel:input=="modal"};
+}
 
 float coordinate(xmlNode* node,const char* key,float fallback) {
     const auto text=attr(node,key);
@@ -90,10 +151,8 @@ xmlNode* byId(const XmlDocument& document,const std::string& key) {
     if (!result) throw std::runtime_error("Unknown button: "+key);
     return result;
 }
-}
 
-std::vector<InterfaceElement> interfaceElements(const fs::path& file) {
-    const auto doc=read(file);
+std::vector<InterfaceElement> readElements(const XmlDocument& doc) {
     std::vector<InterfaceElement> result;
     forElements(xmlDocGetRootElement(doc.get()),[&](xmlNode* node,std::string_view tag){
         InterfaceElement element{attr(node,"id"),std::string(tag),
@@ -114,6 +173,66 @@ std::vector<InterfaceElement> interfaceElements(const fs::path& file) {
         result.push_back(std::move(element));
     });
     return result;
+}
+}
+
+UiRole novelUiRole(std::string_view mode) {
+    return mode=="overlay"?UiRole::Radio:UiRole::VisualNovel;
+}
+
+UiDocument uiDocument(const fs::path& file,std::optional<UiRole> role) {
+    return uiDocument(file,readText(file),role);
+}
+
+UiDocument uiDocument(const fs::path& file,std::string source,std::optional<UiRole> role) {
+    const auto doc=readMarkup(source,file);
+    return readUi(doc,file,std::move(source),role);
+}
+
+std::string renderableUiMarkup(const UiDocument& document) {
+    if (document.source.find("data-cn-enabled")==std::string::npos) return document.source;
+    const auto xml=readMarkup(document.source,document.path);
+    const auto removeDisabled=[&](auto& self,xmlNode* item)->void {
+        for (auto* child=item->children;child;) {
+            auto* next=child->next;
+            if (child->type==XML_ELEMENT_NODE) {
+                if (attr(child,"data-cn-enabled")=="false") {
+                    xmlUnlinkNode(child);
+                    xmlFreeNode(child);
+                } else self(self,child);
+            }
+            child=next;
+        }
+    };
+    auto* root=xmlDocGetRootElement(xml.get());
+    for (auto* child=root->children;child;child=child->next)
+        if (child->type==XML_ELEMENT_NODE && xmlStrEqual(child->name,BAD_CAST "body")) {
+            if (attr(child,"data-cn-enabled")=="false") {
+                xmlFreeNodeList(child->children);
+                child->children=nullptr;
+                child->last=nullptr;
+                xmlSetProp(child,BAD_CAST "style",BAD_CAST "display: none;");
+            } else removeDisabled(removeDisabled,child);
+        }
+    xmlChar* markup=nullptr;
+    int length=0;
+    xmlDocDumpMemoryEnc(xml.get(),&markup,&length,"UTF-8");
+    if (!markup) throw std::runtime_error("Could not prepare UI markup");
+    std::string result(reinterpret_cast<const char*>(markup),length);
+    xmlFree(markup);
+    return result;
+}
+
+std::vector<InterfaceElement> interfaceElements(const fs::path& file,std::optional<UiRole> expectedRole) {
+    const auto doc=read(file);
+    if (file.extension()==".ui" && readUi(doc,file,{},expectedRole).version==2) return {};
+    return readElements(doc);
+}
+
+std::vector<InterfaceElement> interfaceElements(std::string_view source,const fs::path& file) {
+    const auto doc=readMarkup(source,file);
+    if (file.extension()==".ui" && readUi(doc,file,{},{}).version==2) return {};
+    return readElements(doc);
 }
 
 void setInterfaceElement(const fs::path& file,std::size_t index,const InterfaceElement& element) {

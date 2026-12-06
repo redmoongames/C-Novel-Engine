@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Каменная ваза с цветами",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_flower_urn/front.png",
+      "width": 16,
+      "height": 31,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -15
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_flower_urn/side.png",
+      "width": 16,
+      "height": 31,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -15
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_flower_urn/side.png",
+      "width": 16,
+      "height": 31,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -15
+      ]
+    }
+  }
+}

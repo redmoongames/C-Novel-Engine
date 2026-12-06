@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Могила за оградой",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x3_fenced/front.png",
+      "width": 48,
+      "height": 76,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -28
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x3_fenced/side.png",
+      "width": 48,
+      "height": 76,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -28
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/cemetery_grave_3x3_fenced/side.png",
+      "width": 48,
+      "height": 76,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -28
+      ]
+    }
+  }
+}

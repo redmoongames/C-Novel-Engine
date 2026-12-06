@@ -30,26 +30,51 @@ struct SceneMarker {
     std::string id, type;
     NSRect rect;
     int layer;
+    bool light;
 };
 
 struct SelectionVisual {
+    std::string id;
     studio::MoveObject object;
     SDL_FRect footprint;
     int layer;
     bool player;
 };
 
+enum class LightHandle { RadiusX, RadiusY, Intensity, Falloff };
+
+struct LightGizmo {
+    NSRect bounds;
+    NSPoint xHandle, yHandle;
+    NSRect panel;
+    NSRect track(CGFloat y) const { return NSMakeRect(panel.origin.x+8,panel.origin.y+y,panel.size.width-16,3); }
+};
+struct LightHandleDrag {
+    std::size_t index;
+    LightHandle handle;
+    cn::SceneLight original, value;
+    LightGizmo controls;
+    NSPoint pointer;
+    bool inside=true;
+};
+
+bool sameLightControls(const cn::SceneLight& a,const cn::SceneLight& b) {
+    return a.radius.x==b.radius.x && a.radius.y==b.radius.y &&
+        a.color.a==b.color.a && a.edgeSoftness==b.edgeSoftness;
+}
+
 void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<SceneMarker>& output) {
     for (const auto& node : nodes) {
         if (!node.value("enabled",true) || hidden.contains(node.at("id").get<std::string>())) continue;
         if (node.contains("x") && node.contains("y")) {
-            const auto type=node.at("type").get<std::string>();
+            const auto type=cn::sceneObjectType(node);
             const CGFloat side=type=="Furniture"?24:12;
             const auto x=node.at("x").get<double>(), y=node.at("y").get<double>();
             const auto width=type=="Camera"?side:node.value("width",side);
             const auto height=type=="Camera"?side:node.value("height",side);
-            const auto light = type=="Light" || type=="Light2D";
-            output.push_back({node.at("id"),type,NSMakeRect(light ? x-width/2 : x,light ? y-height/2 : y,width,height),cn::objectLayer(node)});
+            const bool light = type=="Light" || type=="Light2D" || (type=="Object" && node.contains("lightSource") && !node.contains("sprite"));
+            output.push_back({node.at("id"),type,NSMakeRect(light ? x-width/2 : x,light ? y-height/2 : y,width,height),
+                              cn::objectLayer(node),light});
         }
         if (node.contains("children")) markers(node.at("children"),hidden,output);
     }
@@ -66,7 +91,8 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     std::set<std::string> _locked;
     std::vector<NSRect> _hiddenFurniture;
     std::vector<SceneMarker> _markers;
-    std::optional<SelectionVisual> _selectionVisual;
+    std::vector<SelectionVisual> _selectionVisuals;
+    std::set<std::string,std::less<>> _selection;
     NSMutableDictionary<NSString*,NSImage*>* _images;
     NSString* _playerMaskPath;
     NSBitmapImageRep* _playerMask;
@@ -88,6 +114,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     std::optional<studio::MovePosition> _destination;
     std::optional<cn::Map2D> _moveBackdrop, _moveCollisions;
     std::optional<std::size_t> _dragLightIndex;
+    std::optional<LightHandleDrag> _lightDrag;
     cn::SceneLight _dragLightOriginal;
     SDL_FPoint _dragLightPosition;
     NSTimeInterval _lastDragLightUpdate;
@@ -144,8 +171,11 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     [super viewWillMoveToWindow:window];
 }
 - (void)showProject:(const cn::Project&)project document:(const cn::Document&)document {
+    if (_lightDrag) [self cancelMove];
     _selected=str(document.selected);
-    _selectionVisual.reset();
+    _selection.clear();
+    for (const auto& id : document.selection()) _selection.insert(id);
+    _selectionVisuals.clear();
     _locked=document.editorLocked;
     const auto* node=cn::findMap2D(document.data.at("objects"));
     _cameraFrame.reset();
@@ -173,7 +203,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
         _world=cn::loadMap2D(project,_visibleMap);
         studio::applyPlacementVariables(*_world,game,local);
         if (const auto* camera = cn::findNode(document.data.at("objects"), document.selected);
-            camera && camera->value("type", std::string{}) == "Camera") {
+            camera && cn::sceneObjectType(*camera) == "Camera") {
             const auto width = camera->value("width",480.f), height = camera->value("height",270.f);
             const auto center = camera->value("follow", true)
                 ? _world->spawn : SDL_FPoint{camera->value("x", width / 2), camera->value("y", height / 2)};
@@ -244,13 +274,13 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
                 const auto door=std::find_if(_world->doors.begin(),_world->doors.end(),[&](const auto& entry){return entry.id==marker.id;});
                 if (door!=_world->doors.end()) marker.rect=NSMakeRect(door->bounds.x,door->bounds.y,door->bounds.w,door->bounds.h);
             }
-            if (marker.id==document.selected && (marker.type=="Furniture" || marker.type=="Player" ||
+            if (_selection.contains(marker.id) && (marker.type=="Furniture" || marker.type=="Object" || marker.type=="Player" ||
                 marker.type=="Door2D" || marker.type=="Interaction2D")) {
                 if (const auto* selected=cn::findNode(node->at("children"),marker.id)) {
                     auto object=studio::movingObject(*_world,*selected);
                     const bool player=marker.type=="Player";
                     const auto footprint=player?studio::playerCellBounds(*_world,_world->spawn):object.footprint;
-                    _selectionVisual=SelectionVisual{std::move(object),footprint,marker.layer,player};
+                    _selectionVisuals.push_back({marker.id,std::move(object),footprint,marker.layer,player});
                 }
             }
         }
@@ -273,7 +303,21 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     const auto bounds=self.bounds;
     if (!width || !height || bounds.size.width<20 || bounds.size.height<20) return;
     const auto found=std::find_if(_markers.begin(),_markers.end(),[&](const auto& marker){return [str(marker.id) isEqualToString:_selected];});
-    if (found != _markers.end()) {
+    NSRect groupBounds=NSZeroRect;
+    if (_selection.size()>1) for (const auto& marker : _markers) {
+        if (_selection.contains(marker.id) && (self.visibleLayers&cn::layerBit(marker.layer)))
+            groupBounds=NSUnionRect(groupBounds,marker.rect);
+    }
+    if (!NSIsEmptyRect(groupBounds)) {
+        _zoom=std::clamp<CGFloat>(std::min((NSWidth(bounds)-36)/(NSWidth(groupBounds)+48),
+                                         (NSHeight(bounds)-36)/(NSHeight(groupBounds)+48)),.025,4.);
+        _offset=NSMakePoint(NSMidX(bounds)-NSMidX(groupBounds)*_zoom,NSMidY(bounds)-NSMidY(groupBounds)*_zoom);
+    } else if (const auto index=[self selectedLightIndex]) {
+        const auto& light=_world->lights[*index].emitter;
+        _zoom=std::clamp<CGFloat>(std::min((NSWidth(bounds)-36)/(2*light.radius.x),
+                                         (NSHeight(bounds)-36)/(2*light.radius.y)),.025,4.);
+        _offset=NSMakePoint(NSMidX(bounds)-light.center.x*_zoom,NSMidY(bounds)-light.center.y*_zoom);
+    } else if (found != _markers.end()) {
         _zoom=std::min<CGFloat>(4,std::max<CGFloat>(0.5,bounds.size.width/(found->rect.size.width+160)));
         _offset=NSMakePoint(NSMidX(bounds)-NSMidX(found->rect)*_zoom,NSMidY(bounds)-NSMidY(found->rect)*_zoom);
     } else if (_tiled && width>960) {
@@ -350,8 +394,8 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     }
 }
 
-- (BOOL)showsObjectSelection {
-    return !_moving && _selectionVisual && (self.visibleLayers&cn::layerBit(_selectionVisual->layer));
+- (BOOL)showsObjectSelection:(const SelectionVisual&)visual {
+    return !_moving && (self.visibleLayers&cn::layerBit(visual.layer))!=0;
 }
 
 - (void)drawWorld:(NSRect)visible {
@@ -375,9 +419,12 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     SDL_SetRenderDrawColor(_worldRenderer.get(), 42, 42, 42, 255);
     SDL_RenderClear(_worldRenderer.get());
     const auto& world=_moveBackdrop?*_moveBackdrop:*_world;
-    const std::string_view suppressed=[self showsObjectSelection]?_selected.UTF8String:std::string_view{};
+    std::vector<std::string_view> suppressed;
+    for (const auto& visual : _selectionVisuals)
+        if ([self showsObjectSelection:visual]) suppressed.push_back(visual.id);
+    std::sort(suppressed.begin(),suppressed.end());
     _worldDraw->draw(_worldRenderer.get(), world,
-                     {{float(visible.origin.x), float(visible.origin.y)}, width, height, float(_zoom), self.visibleLayers, suppressed},
+                     {{float(visible.origin.x), float(visible.origin.y)}, width, height, float(_zoom), self.visibleLayers, {}, suppressed},
                      world.spawn, world.playerFacing, self.previewLighting);
     SDL_RenderPresent(_worldRenderer.get());
     auto bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height
@@ -391,7 +438,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     const NSRect frame{visible.origin, {width / _zoom, height / _zoom}};
     auto image = [[NSImage alloc] initWithSize:NSMakeSize(width, height)];
     [image addRepresentation:bitmap];
-    if (_moving) {
+    if (_moving || _lightDrag) {
         _moveBackground=image;
         _moveBackgroundFrame=visible;
         _moveBackgroundZoom=_zoom;
@@ -450,24 +497,32 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     for (const auto& marker : _markers) {
         if (!(self.visibleLayers & cn::layerBit(marker.layer))) continue;
         if (_moving && [str(marker.id) isEqualToString:_moveID]) continue;
-        if (_world && (marker.type == "Light2D" || marker.type == "Light")) {
+        if (_world && marker.light) {
             [rgb(255,209,139) setStroke];
             [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(marker.rect, 2, 2)] stroke];
+        } else if (_world && marker.type=="Object" && !_world->furniture.contains(marker.id)) {
+            [rgb(238,186,122) setStroke];
+            [NSBezierPath strokeRect:NSInsetRect(marker.rect,3,3)];
         } else if (!_world && (marker.type!="Furniture" || !_tiled)) {
             [(marker.type=="Player"?rgb(111,199,177):marker.type=="Furniture"?rgb(159,112,71):rgb(238,186,122)) setFill];
             NSRectFill(marker.rect);
         }
-        if (![self showsObjectSelection] && [str(marker.id) isEqualToString:_selected]) {
+        if (_selection.contains(marker.id) &&
+            std::none_of(_selectionVisuals.begin(),_selectionVisuals.end(),[&](const auto& visual) {
+                return visual.id==marker.id && [self showsObjectSelection:visual];
+            })) {
             [cn::studio::color(cn::studio::Surface::Accent) setStroke];
             NSBezierPath* outline=[NSBezierPath bezierPathWithRect:NSInsetRect(marker.rect,-2,-2)];
             outline.lineWidth=2/_zoom;
             [outline stroke];
         }
     }
-    if ([self showsObjectSelection]) [self drawObjectSelection];
+    for (const auto& visual : _selectionVisuals)
+        if ([self showsObjectSelection:visual]) [self drawObjectSelection:visual];
     if (_moving && _destination && _pointerOnCanvas) [self drawMove];
     [NSGraphicsContext restoreGraphicsState];
     if (_moving) [self drawMoveHint];
+    [self drawLightGizmo];
 }
 
 - (void)drawGhostSprites:(const studio::MoveObject&)object offset:(NSPoint)offset tint:(NSColor*)tint {
@@ -513,8 +568,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     }
 }
 
-- (void)drawObjectSelection {
-    const auto& selection=*_selectionVisual;
+- (void)drawObjectSelection:(const SelectionVisual&)selection {
     const auto& object=selection.object;
     const auto tint=cn::studio::color(cn::studio::Surface::Accent);
     const auto footprint=cocoaRect(selection.footprint);
@@ -634,6 +688,161 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     return [_playerMask colorAtX:x y:y].alphaComponent>=.5;
 }
 
+- (std::optional<std::size_t>)selectedLightIndex {
+    if (!_world || _selection.size()!=1 || !_selected.length || _locked.contains(_selected.UTF8String) || self.tileBrushLayer.length || self.paintMode) return std::nullopt;
+    const auto selected=std::string_view(_selected.UTF8String);
+    const auto marker=std::find_if(_markers.begin(),_markers.end(),[&](const auto& entry) {
+        return entry.id==selected;
+    });
+    if (marker==_markers.end()) return std::nullopt;
+    const auto light=std::find_if(_world->lights.begin(),_world->lights.end(),[&](const auto& entry) { return entry.id==selected; });
+    if (light==_world->lights.end() || !(self.visibleLayers&cn::layerBit(light->layer))) return std::nullopt;
+    return std::size_t(light-_world->lights.begin());
+}
+
+- (LightGizmo)lightGizmo:(const cn::SceneLight&)light {
+    const auto center=NSMakePoint(light.center.x*_zoom+_offset.x,light.center.y*_zoom+_offset.y);
+    const auto rx=light.radius.x*_zoom,ry=light.radius.y*_zoom;
+    constexpr CGFloat panelWidth=158,panelHeight=58;
+    const auto range=NSIntersectionRect(self.bounds,self.visibleRect);
+    const auto insetX=std::max(NSMinX(range)+6,NSMaxX(range)-panelWidth-6);
+    const auto insetY=std::max(NSMinY(range)+6,NSMaxY(range)-panelHeight-6);
+    const auto x=std::clamp(center.x+15,NSMinX(range)+6,insetX);
+    const auto y=std::clamp(center.y-panelHeight-12,NSMinY(range)+6,insetY);
+    return {NSMakeRect(center.x-rx,center.y-ry,rx*2,ry*2),
+            NSMakePoint(center.x+std::max<CGFloat>(rx,12),center.y),
+            NSMakePoint(center.x,center.y+std::max<CGFloat>(ry,12)),
+            NSMakeRect(x,y,panelWidth,panelHeight)};
+}
+
+- (void)drawLightGizmo {
+    const auto index=[self selectedLightIndex];
+    if (!index || _moving || _space) return;
+    const auto& light=_lightDrag?_lightDrag->value:_world->lights[*index].emitter;
+    const auto gizmo=_lightDrag?_lightDrag->controls:[self lightGizmo:light];
+    const auto live=[self lightGizmo:light];
+    auto outline=[NSBezierPath bezierPathWithOvalInRect:live.bounds];
+    outline.lineWidth=1;
+    const CGFloat dash[]{5,4};
+    [outline setLineDash:dash count:2 phase:0];
+    [rgb(12,12,12,.75) setStroke];
+    outline.lineWidth=3;
+    [outline stroke];
+    [rgb(255,215,145,.9) setStroke];
+    outline.lineWidth=1;
+    [outline stroke];
+
+    for (const auto& [point,title] : {std::pair{live.xHandle,@"X"},std::pair{live.yHandle,@"Y"}}) {
+        [rgb(22,22,22) setFill];
+        NSRectFill(NSMakeRect(point.x-5,point.y-5,10,10));
+        [rgb(255,213,147) setFill];
+        NSRectFill(NSMakeRect(point.x-3,point.y-3,6,6));
+        [title drawAtPoint:NSMakePoint(point.x+8,point.y-7)
+            withAttributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:11],NSForegroundColorAttributeName:rgb(255,227,181)}];
+    }
+    [rgb(33,33,33,.98) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:gizmo.panel xRadius:4 yRadius:4] fill];
+    auto text=@{NSFontAttributeName:[NSFont systemFontOfSize:11],NSForegroundColorAttributeName:rgb(224,224,224)};
+    const auto track=[&](CGFloat base,NSString* title,double value) {
+        const auto row=gizmo.track(base);
+        [title drawAtPoint:NSMakePoint(NSMinX(row),NSMinY(row)-13) withAttributes:text];
+        auto percent=[NSString stringWithFormat:@"%d%%",int(std::lround(100*value))];
+        [percent drawAtPoint:NSMakePoint(NSMaxX(row)-[percent sizeWithAttributes:text].width,NSMinY(row)-13) withAttributes:text];
+        [rgb(80,80,80) setFill];
+        NSRectFill(row);
+        [rgb(225,166,96) setFill];
+        NSRectFill(NSMakeRect(row.origin.x,row.origin.y,row.size.width*value,row.size.height));
+        NSRectFill(NSMakeRect(row.origin.x+row.size.width*value-2,row.origin.y-2,4,row.size.height+4));
+    };
+    track(20,@"Интенсивность",light.color.a);
+    track(46,@"Рассеивание",light.edgeSoftness/100.);
+}
+
+- (BOOL)beginLightHandle:(NSEvent*)event {
+    const auto index=[self selectedLightIndex];
+    if (!index) return NO;
+    const auto point=[self convertPoint:event.locationInWindow fromView:nil];
+    const auto original=_world->lights[*index].emitter;
+    const auto controls=[self lightGizmo:original];
+    std::optional<LightHandle> handle;
+    if (NSPointInRect(point,NSInsetRect(controls.track(20),-4,-6))) handle=LightHandle::Intensity;
+    else if (NSPointInRect(point,NSInsetRect(controls.track(46),-4,-6))) handle=LightHandle::Falloff;
+    else if (!NSPointInRect(point,controls.panel)) {
+        if (std::hypot(point.x-controls.xHandle.x,point.y-controls.xHandle.y)<=9) handle=LightHandle::RadiusX;
+        else if (std::hypot(point.x-controls.yHandle.x,point.y-controls.yHandle.y)<=9) handle=LightHandle::RadiusY;
+    }
+    if (!handle) return NO;
+    _lightDrag=LightHandleDrag{*index,*handle,original,original,controls,point};
+    _lastDragLightUpdate=0;
+    [self observeMoveInterruptions];
+    [self dragLightHandle:event];
+    return YES;
+}
+
+- (void)dragLightHandle:(NSEvent*)event {
+    auto& drag=*_lightDrag;
+    const auto point=[self convertPoint:event.locationInWindow fromView:nil];
+    drag.inside=NSPointInRect(point,NSIntersectionRect(self.bounds,self.visibleRect));
+    if (!drag.inside) return;
+    const auto prev=drag.value;
+    switch (drag.handle) {
+    case LightHandle::RadiusX:
+    case LightHandle::RadiusY: {
+        const auto axis=drag.handle==LightHandle::RadiusX;
+        const auto initial=axis?drag.original.radius.x:drag.original.radius.y;
+        const auto delta=axis?point.x-drag.pointer.x:point.y-drag.pointer.y;
+        auto& current=axis?drag.value.radius.x:drag.value.radius.y;
+        auto& paired=axis?drag.value.radius.y:drag.value.radius.x;
+        const auto other=axis?drag.original.radius.y:drag.original.radius.x;
+        const auto shift=!axis && drag.original.shape==cn::LightShape::Window?1.36:1.;
+        current=std::clamp(initial+float(std::round(delta/(_zoom*shift))),1.f,4096.f);
+        paired=(event.modifierFlags&NSEventModifierFlagShift)?std::clamp(other*current/initial,1.f,4096.f):other;
+        if (drag.original.shape==cn::LightShape::Window)
+            drag.value.center.y=drag.original.center.y+(drag.value.radius.y-drag.original.radius.y)*.36f;
+        break;
+    }
+    case LightHandle::Intensity:
+    case LightHandle::Falloff: {
+        const auto intensity=drag.handle==LightHandle::Intensity;
+        const auto rect=drag.controls.track(intensity?20:46);
+        const auto percent=std::clamp(int(std::lround(100*(point.x-NSMinX(rect))/NSWidth(rect))),0,100);
+        if (intensity) drag.value.color.a=percent/100.f;
+        else drag.value.edgeSoftness=percent;
+        break;
+    }
+    }
+    if (!sameLightControls(prev,drag.value)) {
+        [self updateLightHandlePreview];
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)updateLightHandlePreview {
+    if (!_lightDrag || !_lightDrag->inside || !self.dragLightingFPS || !self.previewLighting || !_world->lighting) return;
+    auto& drag=*_lightDrag;
+    auto& light=_world->lights[drag.index];
+    if (!light.enabled || sameLightControls(light.emitter,drag.value) || ![self takeDragLightingFrame]) return;
+    light.emitter=drag.value;
+    _moveBackground=nil;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)finishLightHandle:(NSEvent*)event {
+    [self dragLightHandle:event];
+    const auto drag=*_lightDrag;
+    NSString* idValue=str(_world->lights[drag.index].id);
+    [self cancelMove];
+    if (!drag.inside || !self.onLightEdit || sameLightControls(drag.value,drag.original)) return;
+    Json patch=Json::object();
+    if (drag.value.radius.x!=drag.original.radius.x || drag.value.radius.y!=drag.original.radius.y) {
+        patch["radius"]=drag.value.radius.x;
+        patch["radius_y"]=drag.value.radius.y;
+    }
+    if (drag.value.color.a!=drag.original.color.a) patch["intensity"]=std::round(drag.value.color.a*100)/100.;
+    if (drag.value.edgeSoftness!=drag.original.edgeSoftness) patch["edge_softness"]=drag.value.edgeSoftness;
+    self.onLightEdit(idValue,patch);
+}
+
 - (void)mouseDown:(NSEvent*)event {
     if (self.onFocus) self.onFocus();
     [self.window makeFirstResponder:self];
@@ -644,6 +853,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
         return;
     }
     [self cancelMove];
+    if ([self beginLightHandle:event]) return;
     const auto point=[self mapPoint:event];
     if (_world && self.tileBrushLayer.length) {
         const auto x = NSInteger(std::floor(point.x / _world->tileWidth));
@@ -679,8 +889,16 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
         return entry.id==selected && hit(entry);
     });
     if (marker==_markers.rend()) marker=std::find_if(_markers.rbegin(),_markers.rend(),hit);
-    if (marker==_markers.rend()) return;
+    const bool extend=(event.modifierFlags&NSEventModifierFlagShift)!=0;
+    if (marker==_markers.rend()) {
+        if (!extend && self.onClearSelection) self.onClearSelection();
+        return;
+    }
     NSString* key=str(marker->id);
+    if (extend) {
+        if (self.onToggleSelect) self.onToggleSelect(key);
+        return;
+    }
     const bool movable=_world && marker->type!="Camera";
     if (self.onSelect) self.onSelect(key);
     if (movable) {
@@ -690,6 +908,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
 }
 
 - (void)otherMouseDown:(NSEvent*)event {
+    if (_lightDrag) [self cancelMove];
     if (self.onFocus) self.onFocus();
     _drag=event.locationInWindow;
 }
@@ -715,8 +934,17 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
             _moveCollisions=cn::loadMap2D(*_moveProject,_sourceMap,id);
             studio::applyPlacementVariables(*_moveCollisions,_gameVariables,_sceneVariables);
         }
-        __weak CNMapView* weakSelf=self;
-        _moveMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|
+        [self observeMoveInterruptions];
+    } catch (const std::exception& error) {
+        NSLog(@"Не удалось начать перемещение: %@",str(error.what()));
+        [self cancelMove];
+    }
+}
+
+- (void)observeMoveInterruptions {
+    if (_moveMonitor) return;
+    __weak CNMapView* weakSelf=self;
+    _moveMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|
                 NSEventMaskOtherMouseDown|NSEventMaskScrollWheel handler:^NSEvent*(NSEvent* event) {
             CNMapView* view=weakSelf;
             if (view) {
@@ -727,17 +955,15 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
             }
             return event;
         }];
-        auto center=NSNotificationCenter.defaultCenter;
-        [center addObserver:self selector:@selector(moveInterrupted:) name:NSWindowDidResignKeyNotification object:self.window];
-        [center addObserver:self selector:@selector(moveInterrupted:) name:NSMenuDidBeginTrackingNotification object:nil];
-    } catch (const std::exception& error) {
-        NSLog(@"Не удалось начать перемещение: %@",str(error.what()));
-        [self cancelMove];
-    }
+    auto center=NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(moveInterrupted:) name:NSWindowDidResignKeyNotification object:self.window];
+    [center addObserver:self selector:@selector(moveInterrupted:) name:NSMenuDidBeginTrackingNotification object:nil];
 }
 
 - (void)cancelMove {
-    const bool redraw=_moving.has_value();
+    const bool redraw=_moving.has_value() || _lightDrag.has_value();
+    if (_lightDrag && _world) _world->lights[_lightDrag->index].emitter=_lightDrag->original;
+    _lightDrag.reset();
     _moveID=nil;
     _moving.reset();
     _destination.reset();
@@ -783,6 +1009,17 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     if (!light.enabled || !(self.visibleLayers&cn::layerBit(light.layer))) return;
     const auto position=_destination->position;
     if (position.x==_dragLightPosition.x && position.y==_dragLightPosition.y) return;
+    if (![self takeDragLightingFrame]) return;
+    const auto origin=_moving->origin;
+    const float dx=position.x-origin.x,dy=position.y-origin.y;
+    light.emitter.center={_dragLightOriginal.center.x+dx,_dragLightOriginal.center.y+dy};
+    light.emitter.shadowOrigin={_dragLightOriginal.shadowOrigin.x+dx,_dragLightOriginal.shadowOrigin.y+dy};
+    _dragLightPosition=position;
+    _moveBackground=nil;
+    [self setNeedsDisplay:YES];
+}
+
+- (BOOL)takeDragLightingFrame {
     const auto now=NSProcessInfo.processInfo.systemUptime;
     const auto delay=1./self.dragLightingFPS-(now-_lastDragLightUpdate);
     if (delay>0) {
@@ -791,22 +1028,20 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
             _dragLightTimer=[NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer* timer) {
                 (void)timer;
                 CNMapView* view=weakSelf;
-                if (view) { view->_dragLightTimer=nil; [view updateDraggedLighting]; }
+                if (view) {
+                    view->_dragLightTimer=nil;
+                    if (view->_lightDrag) [view updateLightHandlePreview];
+                    else [view updateDraggedLighting];
+                }
             }];
             [NSRunLoop.mainRunLoop addTimer:_dragLightTimer forMode:NSRunLoopCommonModes];
         }
-        return;
+        return NO;
     }
     [_dragLightTimer invalidate];
     _dragLightTimer=nil;
-    const auto origin=_moving->origin;
-    const float dx=position.x-origin.x,dy=position.y-origin.y;
-    light.emitter.center={_dragLightOriginal.center.x+dx,_dragLightOriginal.center.y+dy};
-    light.emitter.shadowOrigin={_dragLightOriginal.shadowOrigin.x+dx,_dragLightOriginal.shadowOrigin.y+dy};
-    _dragLightPosition=position;
     _lastDragLightUpdate=now;
-    _moveBackground=nil;
-    [self setNeedsDisplay:YES];
+    return YES;
 }
 
 - (void)setDragLightingFPS:(NSInteger)fps {
@@ -814,12 +1049,18 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     if (!_dragLightingFPS) {
         [_dragLightTimer invalidate];
         _dragLightTimer=nil;
-        if (_dragLightIndex) {
+        if (_lightDrag) {
+            _world->lights[_lightDrag->index].emitter=_lightDrag->original;
+            _moveBackground=nil;
+            [self setNeedsDisplay:YES];
+        } else if (_dragLightIndex) {
             _moveBackdrop->lights[*_dragLightIndex].emitter=_dragLightOriginal;
             _dragLightPosition=_moving->origin;
             _moveBackground=nil;
             [self setNeedsDisplay:YES];
         }
+    } else if (_lightDrag) {
+        [self updateLightHandlePreview];
     } else {
         [self updateDraggedLighting];
     }
@@ -830,6 +1071,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
 }
 
 - (void)mouseDragged:(NSEvent*)event {
+    if (_lightDrag) { [self dragLightHandle:event]; return; }
     if (_space) {
         if (_spacePanDrag) [self pan:event];
         return;
@@ -841,6 +1083,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     [self trackMove:event];
 }
 - (void)mouseUp:(NSEvent*)event {
+    if (_lightDrag) { [self finishLightHandle:event]; return; }
     if (_spacePanDrag) {
         _spacePanDrag=NO;
         [self updatePanCursor];
@@ -858,7 +1101,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     if (self.onMove && (chosen.x!=origin.x || chosen.y!=origin.y)) self.onMove(key,chosen.x,chosen.y);
 }
 - (void)rightMouseDown:(NSEvent*)event {
-    if (_moveID) [self cancelMove];
+    if (_moveID || _lightDrag) [self cancelMove];
     else [super rightMouseDown:event];
 }
 - (void)setVisibleLayers:(cn::LayerMask)layers {
@@ -880,19 +1123,21 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     [self setNeedsDisplay:YES];
 }
 - (void)scrollWheel:(NSEvent*)event {
+    if (_lightDrag) [self cancelMove];
     if (self.onFocus) self.onFocus();
     const auto point=[self mapPoint:event];
     const auto view=[self convertPoint:event.locationInWindow fromView:nil];
     constexpr CGFloat baseZoomRate=.035;
     const auto rate=baseZoomRate*self.scrollSensitivity/100.;
-    _zoom=std::clamp<CGFloat>(_zoom*std::exp(event.scrollingDeltaY*rate),.12,8);
+    _zoom=std::clamp<CGFloat>(_zoom*std::exp(event.scrollingDeltaY*rate),.025,8);
     _offset=NSMakePoint(view.x-point.x*_zoom,view.y-point.y*_zoom);
     [self trackMove:event];
     [self setNeedsDisplay:YES];
 }
 - (void)keyDown:(NSEvent*)event {
-    if (event.keyCode==53 && _moveID) { [self cancelMove]; return; }
+    if (event.keyCode==53 && (_moveID || _lightDrag)) { [self cancelMove]; return; }
     if ([event.charactersIgnoringModifiers isEqualToString:@"f"]) {
+        if (_lightDrag) [self cancelMove];
         [self frameSelection];
         if (_moving && _pointerOnCanvas) [self updateMoveAt:_lastMovePointer];
         return;
@@ -920,6 +1165,8 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     if (_moving && _destination) state["move"]={{"id",_moveID.UTF8String},
         {"position",{_destination->position.x,_destination->position.y}},{"visible",bool(_pointerOnCanvas)},
         {"valid",bool(_pointerOnCanvas) && _destination->problem.empty()},{"problem",std::string(_destination->problem)}};
+    if (_lightDrag) state["lightPreview"]={{"radius",_lightDrag->value.radius.x},{"radius_y",_lightDrag->value.radius.y},
+        {"intensity",_lightDrag->value.color.a},{"edge_softness",_lightDrag->value.edgeSoftness}};
     if (_dragLightIndex) state["move"]["lightPreviewPosition"]={_dragLightPosition.x,_dragLightPosition.y};
     return state;
 }
@@ -948,6 +1195,7 @@ void markers(const Json& nodes,const std::set<std::string>& hidden,std::vector<S
     _spacePanDrag=NO;
     if (pressed) [self cancelMove];
     [self updatePanCursor];
+    if ([self selectedLightIndex]) [self setNeedsDisplay:YES];
 }
 
 - (void)resetCursorRects {

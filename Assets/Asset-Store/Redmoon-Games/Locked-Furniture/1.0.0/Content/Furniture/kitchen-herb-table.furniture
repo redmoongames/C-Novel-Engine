@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Стол для разбора трав",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/kitchen_herb_table/front.png",
+      "width": 32,
+      "height": 64,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/kitchen_herb_table/side.png",
+      "width": 32,
+      "height": 64,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/kitchen_herb_table/side.png",
+      "width": 32,
+      "height": 64,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    }
+  }
+}

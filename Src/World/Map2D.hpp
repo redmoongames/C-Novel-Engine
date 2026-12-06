@@ -7,6 +7,7 @@
 
 #include <map>
 #include <optional>
+#include <span>
 
 namespace cn {
 
@@ -25,6 +26,8 @@ struct TileLayer {
 enum class FurnitureKind { WallTexture, FloorTexture, Ceiling, FloorObject };
 
 FurnitureKind furnitureKind(const Json& definition);
+std::optional<FurnitureKind> spritePlacement(const Json& sprite);
+std::string_view spritePlacementName(FurnitureKind kind);
 SDL_FPoint furnitureCells(const Json& definition,const std::string& orientation);
 
 struct MapSprite {
@@ -37,6 +40,9 @@ struct MapSprite {
     std::string objectId;
     int layer = 0;
     Plane plane = Plane::Depth;
+    std::optional<SDL_FRect> cover;
+    float coveredOpacity = .5f;
+    float opacity = 1.f;
 };
 
 struct MapDoor {
@@ -58,6 +64,10 @@ struct MapLight {
     std::optional<VariableRef> enabledWhen;
     bool enabledWhenValue = true;
     int layer = 0;
+    bool conditionMet = true;
+    std::optional<SDL_FRect> combatSafeArea;
+
+    bool active() const { return enabled && conditionMet; }
 };
 
 struct MapObstacle {
@@ -114,6 +124,9 @@ struct Map2D {
 const Json* findMap2D(const Json& nodes);
 Map2D loadMap2D(const Project& project, const Json& mapNode, std::string_view omittedObject = {});
 MapLight readMapLight(const Json& node);
+MapLight readObjectLight(const Json& object);
+void applyLightConditions(Map2D& map, const Json& game, const Json& scene);
+bool combatSafeAt(const Map2D& map,SDL_FPoint position);
 SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
 MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);
 bool canWalk(const Map2D& map, SDL_FRect body);
@@ -125,12 +138,14 @@ struct MapViewport {
     float scale = 1.f;
     LayerMask layers = allLayers;
     std::string_view suppressedObject{};
+    std::span<const std::string_view> suppressedSelection{}; // Sorted object IDs.
 };
 
 class MapRenderer {
 public:
     void draw(SDL_Renderer* renderer, const Map2D& map, MapViewport view, SDL_FPoint player,
-              SDL_Point facing, bool lighting = true, float walkTime = 0.f);
+              SDL_Point facing, bool lighting = true, float walkTime = 0.f,
+              std::span<const MapSprite> dynamicSprites = {},std::span<const SceneLight> playerLights = {});
     SDL_Texture* image(SDL_Renderer* renderer, const fs::path& path);
 
 private:

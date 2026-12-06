@@ -1,0 +1,1025 @@
+{
+  "type": "tileset",
+  "name": "Комната Мари · второй этаж",
+  "version": "1.10",
+  "tiledversion": "1.11.0",
+  "tilewidth": 16,
+  "tileheight": 16,
+  "tilecount": 48,
+  "columns": 8,
+  "spacing": 0,
+  "margin": 0,
+  "image": "terrain.png",
+  "imagewidth": 128,
+  "imageheight": 96,
+  "tiles": [
+    {
+      "id": 0,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "repaired_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "repaired_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stained_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "repaired_a"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "mari_floor",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "floor"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "repaired_b"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "damp"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "split"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "damp"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "mari_wallpaper",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "wallpaper"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "split"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "damp"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "split"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "plain"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "worn"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "damp"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "type": "mari_panelling",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "panelling"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "split"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "cornice"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "cornice"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "base"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "base"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "threshold"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 37,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "threshold"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 38,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stair_edge"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "front"
+        }
+      ]
+    },
+    {
+      "id": 39,
+      "type": "mari_trim",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "trim"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "stair_edge"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "side"
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "wine_centre"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 41,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "wine_edge"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "wine_corner"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "wine_tassels"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 44,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "blue_centre"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 45,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "blue_edge"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 46,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "blue_corner"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    },
+    {
+      "id": 47,
+      "type": "mari_carpet",
+      "properties": [
+        {
+          "name": "material",
+          "type": "string",
+          "value": "carpet"
+        },
+        {
+          "name": "variant",
+          "type": "string",
+          "value": "blue_tassels"
+        },
+        {
+          "name": "facing",
+          "type": "string",
+          "value": "rotatable"
+        }
+      ]
+    }
+  ]
+}

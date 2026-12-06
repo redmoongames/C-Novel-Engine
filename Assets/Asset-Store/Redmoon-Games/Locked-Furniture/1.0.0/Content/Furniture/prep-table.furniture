@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Разделочный стол",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/prep_table/front.png",
+      "width": 48,
+      "height": 50,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        -18
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/prep_table/side.png",
+      "width": 32,
+      "height": 66,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -18
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/prep_table/side.png",
+      "width": 32,
+      "height": 66,
+      "footprint": [
+        2,
+        3
+      ],
+      "offset": [
+        0,
+        -18
+      ]
+    }
+  }
+}

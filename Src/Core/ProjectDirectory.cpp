@@ -55,6 +55,10 @@ fs::path userDocumentsDirectory() {
 }
 #endif
 
+#ifndef __APPLE__
+std::vector<fs::path> appKitRecentProjects() { return {}; }
+#endif
+
 fs::path defaultProjectsDirectory() {
     const auto documents = userDocumentsDirectory();
     if (!documents.is_absolute()) {

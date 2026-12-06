@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "name": "Фрамуга",
+  "placement": "wall",
+  "defaultView": "2x2_closed",
+  "footprint": [
+    2,
+    2
+  ],
+  "solid": false,
+  "views": {
+    "2x2_closed": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/greenhouse_vent/2x2_closed.png",
+      "width": 32,
+      "height": 32,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "2x2_open": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/greenhouse_vent/2x2_open.png",
+      "width": 32,
+      "height": 32,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

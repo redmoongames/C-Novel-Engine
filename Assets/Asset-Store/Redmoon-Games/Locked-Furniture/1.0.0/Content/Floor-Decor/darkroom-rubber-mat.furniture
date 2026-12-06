@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Резиновая дорожка",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    1,
+    2
+  ],
+  "solid": false,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/floor_objects/darkroom_rubber_mat/front.png",
+      "width": 16,
+      "height": 32,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/floor_objects/darkroom_rubber_mat/side.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/floor_objects/darkroom_rubber_mat/side.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

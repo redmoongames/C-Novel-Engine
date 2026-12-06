@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace cn::studio {
 namespace {
@@ -55,7 +56,7 @@ std::string_view placementProblem(const Map2D& map, const MoveObject& object, SD
     if (box.w<=0 || box.h<=0) return "Некорректный размер объекта";
     if (box.x < 0 || box.y < 0 || box.x + box.w > map.columns * map.tileWidth || box.y + box.h > map.rows * map.tileHeight)
         return "За пределами карты";
-    if (object.rule == Rule::Bounds) return {};
+    if (object.rule==Rule::Bounds || object.rule==Rule::Ceiling) return {};
 
     const auto floor = layer(map, "floor");
     const auto walls = layer(map, "walls");
@@ -63,7 +64,6 @@ std::string_view placementProblem(const Map2D& map, const MoveObject& object, SD
     const int lastX = int(std::ceil((box.x + box.w) / map.tileWidth));
     const int lastY = int(std::ceil((box.y + box.h) / map.tileHeight));
     bool anyWall = intersects(box, map.walls) || intersects(box, map.wallCollision);
-    bool anyFloor = !floor;
     bool completeFloor = true;
     bool wallAnchor = hasTile(walls, firstX, firstY);
     const SDL_FRect anchorCell{float(firstX * map.tileWidth), float(firstY * map.tileHeight),
@@ -71,7 +71,6 @@ std::string_view placementProblem(const Map2D& map, const MoveObject& object, SD
     wallAnchor = wallAnchor || intersects(anchorCell, map.walls) || intersects(anchorCell, map.wallCollision);
     for (int row = firstY; row < lastY; ++row) for (int col = firstX; col < lastX; ++col) {
         anyWall = anyWall || hasTile(walls, col, row);
-        anyFloor = anyFloor || hasTile(floor, col, row);
         completeFloor = completeFloor && (!floor || hasTile(floor, col, row));
     }
 
@@ -80,14 +79,13 @@ std::string_view placementProblem(const Map2D& map, const MoveObject& object, SD
     if ((object.rule==Rule::Floor || object.rule==Rule::FloorTexture) && (anyWall || !completeFloor))
         return "Нужен свободный пол";
     if (object.rule==Rule::FloorTexture) return {};
-    if (object.rule == Rule::Ceiling && !anyFloor && !anyWall) return "Нужен пол или стена под предметом";
 
     for (const auto& [id, furniture] : map.furniture) {
-        const auto surface = object.rule == Rule::Ceiling ? "ceiling" : object.rule == Rule::Wall ? "wall" : "floor";
+        const auto surface = object.rule == Rule::Wall ? "wall" : "floor";
         if (furniture.surface==surface && furniture.kind!=FurnitureKind::FloorTexture && overlaps(box,furniture.footprint))
             return "Место занято мебелью";
     }
-    if (object.rule == Rule::Ceiling || object.rule == Rule::Wall) return {};
+    if (object.rule == Rule::Wall) return {};
     for (const auto& door : map.doors)
         if (overlaps(box, door.bounds)) return "Место занято дверью";
     const auto staticCount = map.obstacles.size() - std::min(map.obstacles.size(), map.wallCollision.size());
@@ -145,17 +143,40 @@ std::optional<SDL_FPoint> nearestFurniturePosition(const Map2D& map,FurnitureKin
     return best;
 }
 
-MoveObject movingObject(const Map2D& map, const Json& node) {
+bool snapsToGrid(const Json& node) {
+    const auto type=sceneObjectType(node);
+    return node.value("snapToGrid", node.contains("sprite") || type=="Furniture" || type=="Door2D" || type=="Player");
+}
+
+namespace {
+float snapAxis(double value, int tile, MoveObject::Snap mode) {
+    switch (mode) {
+    case MoveObject::Snap::TileCenter: return float((std::floor(value/tile)+.5)*tile);
+    case MoveObject::Snap::TileOrigin: return float(std::round(value/tile)*tile);
+    case MoveObject::Snap::Pixel: return float(std::round(value));
+    case MoveObject::Snap::Free: return float(value);
+    }
+    return float(value);
+}
+}
+
+SDL_FPoint snapToGrid(const Map2D& map, const Json& node, double x, double y) {
+    const auto mode=sceneObjectType(node)=="Player"?MoveObject::Snap::TileCenter:MoveObject::Snap::TileOrigin;
+    return {snapAxis(x,map.tileWidth,mode),snapAxis(y,map.tileHeight,mode)};
+}
+
+MoveObject movingObject(const Map2D& map, const Json& node, bool includeSprites) {
     MoveObject result;
     const auto id = node.at("id").get<std::string>();
-    const auto type = node.at("type").get<std::string>();
+    const auto type = sceneObjectType(node);
     const auto x = node.at("x").get<float>(), y = node.at("y").get<float>();
     result.origin = {x, y};
     result.footprint = {x, y, node.value("width", 12.f), node.value("height", 12.f)};
-    for (const auto& sprite : map.sprites)
-        if (sprite.objectId == id) result.sprites.push_back(sprite);
+    if (includeSprites)
+        for (const auto& sprite : map.sprites)
+            if (sprite.objectId == id) result.sprites.push_back(sprite);
 
-    if (const auto furniture = map.furniture.find(id); furniture != map.furniture.end()) {
+    if (const auto furniture = map.furniture.find(id); furniture != map.furniture.end() && type != "Door2D" && type != "Player") {
         const auto& item = furniture->second;
         result.footprint = item.footprint;
         result.rule=furnitureRule(item.kind);
@@ -171,14 +192,14 @@ MoveObject movingObject(const Map2D& map, const Json& node) {
         result.checkSpawn = true;
         result.vertical = door->vertical;
         const auto& sprite = door->open ? door->openSprite : door->closedSprite;
-        if (!sprite.image.empty()) result.sprites.push_back(sprite);
+        if (includeSprites && !sprite.image.empty()) result.sprites.push_back(sprite);
     } else if (type == "Player") {
         result.footprint = {x-map.tileWidth/2.f,y-map.tileHeight/2.f,float(map.tileWidth),float(map.tileHeight)};
         result.rule = Rule::Floor;
         result.snap = MoveObject::Snap::TileCenter;
-        if (!map.playerImage.empty())
+        if (includeSprites && !map.playerImage.empty())
             result.sprites.push_back(playerSprite(map,result.origin,map.playerFacing));
-    } else if (type == "Light2D" || type == "Light") {
+    } else if (type == "Light2D" || type == "Light" || (type == "Object" && node.contains("lightSource"))) {
         result.footprint = {x, y, 1, 1};
     } else if (type == "Interaction2D" && node.contains("footprint")) {
         const auto& body = node.at("footprint");
@@ -186,21 +207,17 @@ MoveObject movingObject(const Map2D& map, const Json& node) {
         result.rule = Rule::Floor;
         result.checkSpawn = true;
     }
+    if (node.contains("snapToGrid") || node.at("type")=="Object") {
+        if (!snapsToGrid(node)) result.snap=MoveObject::Snap::Free;
+        else if (result.snap!=MoveObject::Snap::TileCenter) result.snap=MoveObject::Snap::TileOrigin;
+    }
     return result;
 }
 
 MovePosition movePosition(const Map2D& map, const MoveObject& object, double x, double y) {
     if (!std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 1e7 || std::abs(y) > 1e7)
         return {object.origin, object.footprint, "Некорректная позиция"};
-    const auto snap=[&](double value,int tile) {
-        switch (object.snap) {
-        case MoveObject::Snap::TileCenter: return float((std::floor(value/tile)+.5)*tile);
-        case MoveObject::Snap::TileOrigin: return float(std::round(value/tile)*tile);
-        case MoveObject::Snap::Pixel: return float(std::round(value));
-        }
-        return float(value);
-    };
-    SDL_FPoint position{snap(x,map.tileWidth),snap(y,map.tileHeight)};
+    const SDL_FPoint position{snapAxis(x,map.tileWidth,object.snap),snapAxis(y,map.tileHeight,object.snap)};
     auto footprint=translated(object.footprint,{position.x-object.origin.x,position.y-object.origin.y});
     if (object.snap==MoveObject::Snap::TileCenter) {
         footprint=playerCellBounds(map,position);
@@ -208,6 +225,38 @@ MovePosition movePosition(const Map2D& map, const MoveObject& object, double x, 
         if (footprint.x==current.x && footprint.y==current.y) return {object.origin,footprint,{}};
     }
     return {position, footprint, placementProblem(map, object, footprint)};
+}
+
+SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& document,
+                                       const Map2D& visible, const std::string& id) {
+    if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
+    const auto* map=findMap2D(document.data.at("objects"));
+    const auto* node=map && map->contains("children")?findNode(map->at("children"),id):nullptr;
+    if (!node || !node->contains("x") || !node->contains("y"))
+        throw std::runtime_error("Укажите объект на карте");
+    if (document.editorLocked.contains(id) || !node->value("enabled",true))
+        throw std::runtime_error("Объект заблокирован или отключён");
+    auto backdrop=loadMap2D(project,*map,id);
+    applyPlacementVariables(backdrop,variableDefaults(project.data),variableDefaults(document.data));
+    return {movingObject(visible,*node),std::move(backdrop)};
+}
+
+bool moveSceneObject(const Project& project, Document& document, const std::string& idName, double x, double y) {
+    const auto* map=findMap2D(document.data.at("objects"));
+    if (!map) throw std::runtime_error("Откройте редактируемую 2D-карту");
+    auto world=loadMap2D(project,*map);
+    applyPlacementVariables(world,variableDefaults(project.data),variableDefaults(document.data));
+    const auto prepared=prepareSceneObjectMove(project,document,world,idName);
+    const auto& object=prepared.object;
+    const auto target=movePosition(prepared.backdrop,object,x,y);
+    if (target.position.x==object.origin.x && target.position.y==object.origin.y &&
+        std::isfinite(x) && std::isfinite(y) && std::abs(x)<1e7 && std::abs(y)<1e7) return false;
+    if (!target.problem.empty()) throw std::runtime_error(std::string(target.problem));
+    document.change([&](Json& data) {
+        auto& current=*cn::findNode(data.at("objects"),idName);
+        cn::studio::setObjectPosition(current,target.position.x,target.position.y);
+    });
+    return true;
 }
 
 void setObjectPosition(Json& node,std::optional<double> x,std::optional<double> y) {
@@ -223,9 +272,7 @@ void setObjectPosition(Json& node,std::optional<double> x,std::optional<double> 
 void applyPlacementVariables(Map2D& map, const Json& game, const Json& scene) {
     for (auto& door : map.doors)
         if (door.openWhen) door.open = variable(*door.openWhen, game, scene).get<bool>() == door.openWhenValue;
-    for (auto& light : map.lights)
-        if (light.enabled && light.enabledWhen)
-            light.enabled = variable(*light.enabledWhen, game, scene).get<bool>() == light.enabledWhenValue;
+    applyLightConditions(map,game,scene);
     for (auto& obstacle : map.conditionalObstacles)
         obstacle.active = variable(obstacle.activeWhen, game, scene).get<bool>() == obstacle.activeWhenValue;
 }

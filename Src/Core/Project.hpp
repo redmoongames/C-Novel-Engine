@@ -21,6 +21,7 @@ void writeJson(const fs::path& path, const Json& value);
 bool containsPath(const fs::path& base, const fs::path& candidate);
 Json* findNode(Json& nodes, std::string_view id);
 const Json* findNode(const Json& nodes, std::string_view id);
+std::string sceneObjectType(const Json& node);
 std::vector<std::uint8_t> wallCells(const Json& map, const Json& edits);
 
 struct Project {
@@ -43,6 +44,11 @@ struct Document {
     fs::path path;
     Json data;
     std::string selected = "scene";
+    std::vector<std::string> additionalSelected;
+    bool isSelected(std::string_view id) const;
+    std::vector<std::string> selection() const;
+    void selectObject(std::string id);
+    void retainExistingSelection();
     std::set<std::string> editorHidden, editorLocked;
     const std::string& baseRevision() const { return disk_; }
 

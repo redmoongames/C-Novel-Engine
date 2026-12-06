@@ -1,0 +1,31 @@
+#pragma once
+
+#include "World/Map2D.hpp"
+
+namespace cn {
+
+using ScriptSources=std::map<fs::path,std::string>;
+
+class CombatWorld {
+public:
+    CombatWorld(const Project& project,Map2D& map,const Json& nodes,Json& progress,
+                const ScriptSources& sources={},int playerHealth=5);
+    ~CombatWorld();
+
+    bool active() const;
+    bool engaged() const;
+    int lives() const;
+    void heal(int hearts);
+    bool playerCanMove(SDL_FPoint from,SDL_FPoint to) const;
+    bool step(float dt,SDL_FPoint player,Json& variables);
+    bool strike(SDL_FPoint player,SDL_Point facing);
+    void submitSprites(std::vector<MapSprite>& output) const;
+    void drawEffects(SDL_Renderer* renderer,SDL_FPoint origin) const;
+    Json state() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> world_;
+};
+
+}

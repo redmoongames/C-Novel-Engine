@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "name": "Окно Мари",
+  "placement": "wall",
+  "defaultView": "3x2",
+  "footprint": [
+    3,
+    2
+  ],
+  "solid": false,
+  "views": {
+    "3x2": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/mari_window/3x2.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        48,
+        32
+      ]
+    }
+  }
+}

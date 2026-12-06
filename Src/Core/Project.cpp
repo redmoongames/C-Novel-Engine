@@ -1,4 +1,8 @@
+#include "Core/Combat.hpp"
+#include "Core/Inventory.hpp"
 #include "Core/Project.hpp"
+#include "Core/Gameplay.hpp"
+#include "Core/Interface.hpp"
 #include "Core/ObjectMetadata.hpp"
 
 #include <algorithm>
@@ -33,11 +37,12 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     return nullptr;
 }
 
-void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata) {
+void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata,
+                   const ItemCatalog& items,const Json& game,const Json& scene,bool parentEnabled) {
     if (!nodes.is_array()) throw std::runtime_error("objects must be an array");
     for (const auto& node : nodes) {
         const auto id = node.at("id").get<std::string>();
-        const auto type = node.at("type").get<std::string>();
+        const auto type = sceneObjectType(node);
         if (id.empty() || !ids.insert(id).second) throw std::runtime_error("Duplicate or empty object ID: " + id);
         if (node.contains("enabled") && !node.at("enabled").is_boolean()) throw std::runtime_error("Invalid enabled field: " + id);
         const auto tag=objectTag(node);
@@ -49,10 +54,32 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
         for (const auto key : {"asset", "layout", "style"}) {
             if (!node.contains(key)) continue;
             const auto file = node.at(key).get<std::string>();
-            if (!file.empty() && !fs::is_regular_file(project.asset(file)))
-                throw std::runtime_error(id + " references missing " + file);
+            if (file.empty()) continue;
+            const auto path=project.asset(file);
+            if (!fs::is_regular_file(path)) throw std::runtime_error(id + " references missing " + file);
+            if (path.extension()==".ui") {
+                if (type=="Interface" && std::string_view(key)=="asset")
+                    interfaceElements(path,UiRole::Rpg);
+                else if (type=="VisualNovel" && std::string_view(key)=="layout")
+                    interfaceElements(path,novelUiRole(node.value("mode",std::string{"modal"})));
+            }
         }
-        if (node.contains("children")) validateNodes(project, node.at("children"), ids, metadata);
+        if (node.at("type")=="Object" && node.contains("sprite")) {
+            const auto file=node.at("sprite").value("asset",std::string{});
+            if (!file.empty() && !fs::is_regular_file(project.asset(file)))
+                throw std::runtime_error(id + " references missing Sprite asset");
+        }
+        validateCombatComponents(project,node);
+        if (node.contains("itemPickup")) readItemPickup(node,items);
+        if (node.contains("spawner")) {
+            const auto prefab=node.at("spawner").value("asset",std::string{});
+            if (!prefab.empty()) combatPrefab(project,prefab);
+        }
+        const bool enabled = parentEnabled && node.value("enabled", true);
+        if (enabled)
+            for (const auto* field : {"on_interaction", "on_enter"})
+                if (node.contains(field)) readInteraction(project, node, game, scene, field);
+        if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,enabled);
     }
 }
 }
@@ -100,6 +127,17 @@ bool containsPath(const fs::path& base, const fs::path& candidate) {
 
 Json* findNode(Json& nodes, std::string_view id) { return findIn(nodes, id); }
 const Json* findNode(const Json& nodes, std::string_view id) { return findIn(nodes, id); }
+
+std::string sceneObjectType(const Json& node) {
+    auto type=node.value("type",std::string{});
+    if (type!="Object") return type;
+    if (node.contains("camera")) return "Camera";
+    if (node.contains("player")) return "Player";
+    if (node.contains("door")) return "Door2D";
+    if (node.contains("shadowCaster")) return "ShadowCaster2D";
+    if (node.contains("trigger")) return "Trigger";
+    return type;
+}
 
 std::vector<std::uint8_t> wallCells(const Json& map, const Json& edits) {
     const auto columns = map.at("width").get<int>();
@@ -176,8 +214,10 @@ Json Project::validate() const {
         issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
     }
     ObjectMetadata metadata;
+    ItemCatalog items;
     try {
         metadata=objectMetadata(data);
+        items=readItemCatalog(*this);
     } catch (const std::exception& error) {
         issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
         return issues;
@@ -187,7 +227,7 @@ Json Project::validate() const {
             const auto scene = readJson(scenePath(id));
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
             std::set<std::string> ids{"scene"};
-            validateNodes(*this, scene.at("objects"), ids, metadata);
+            validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),true);
         } catch (const std::exception& error) {
             issues.push_back({{"path", file}, {"message", error.what()}});
         }
@@ -197,6 +237,32 @@ Json Project::validate() const {
 
 Document::Document(fs::path file) : path(std::move(file)), disk_(readText(path)), saved_(Json::parse(disk_)) {
     data = saved_;
+}
+
+bool Document::isSelected(std::string_view id) const {
+    return selected == id || std::find(additionalSelected.begin(), additionalSelected.end(), id) != additionalSelected.end();
+}
+
+std::vector<std::string> Document::selection() const {
+    std::vector<std::string> result{selected};
+    result.insert(result.end(), additionalSelected.begin(), additionalSelected.end());
+    return result;
+}
+
+void Document::selectObject(std::string id) {
+    selected = std::move(id);
+    additionalSelected.clear();
+}
+
+void Document::retainExistingSelection() {
+    const auto& nodes = data.at("objects");
+    std::erase_if(additionalSelected, [&](const auto& id) { return !findNode(nodes, id); });
+    if (selected == "scene" || findNode(nodes, selected)) return;
+    if (additionalSelected.empty()) selected = "scene";
+    else {
+        selected = std::move(additionalSelected.back());
+        additionalSelected.pop_back();
+    }
 }
 
 bool Document::dirty() const { return data != saved_; }

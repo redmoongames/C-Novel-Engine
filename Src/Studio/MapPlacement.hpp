@@ -7,7 +7,7 @@ namespace cn::studio {
 struct MoveObject {
     enum class Rule { Bounds, Floor, FloorTexture, Wall, Ceiling, Door, WallOpening };
 
-    enum class Snap { Pixel, TileOrigin, TileCenter };
+    enum class Snap { Free, Pixel, TileOrigin, TileCenter };
 
     Rule rule = Rule::Bounds;
     SDL_FPoint origin;
@@ -24,11 +24,22 @@ struct MovePosition {
     std::string_view problem;
 };
 
+struct SceneObjectMove {
+    MoveObject object;
+    Map2D backdrop;
+};
+
+SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& document,
+                                       const Map2D& visible, const std::string& id);
+
 SDL_FRect playerCellBounds(const Map2D& map, SDL_FPoint position);
 std::optional<SDL_FPoint> nearestFurniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,
                                                     SDL_FPoint anchor,bool keepExact);
-MoveObject movingObject(const Map2D& map, const Json& node);
+MoveObject movingObject(const Map2D& map, const Json& node, bool includeSprites = true);
 MovePosition movePosition(const Map2D& mapWithoutObject, const MoveObject& object, double x, double y);
+bool snapsToGrid(const Json& node);
+SDL_FPoint snapToGrid(const Map2D& map, const Json& node, double x, double y);
+bool moveSceneObject(const Project& project, Document& document, const std::string& id, double x, double y);
 void setObjectPosition(Json& node, std::optional<double> x, std::optional<double> y);
 void applyPlacementVariables(Map2D& map, const Json& game, const Json& scene);
 

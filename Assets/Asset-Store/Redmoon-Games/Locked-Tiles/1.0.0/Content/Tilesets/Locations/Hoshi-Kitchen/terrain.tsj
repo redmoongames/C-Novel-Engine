@@ -1,0 +1,11 @@
+{
+  "type": "tileset",
+  "name": "Hoshi kitchen",
+  "tilewidth": 16,
+  "tileheight": 16,
+  "columns": 8,
+  "tilecount": 24,
+  "image": "terrain.png",
+  "imagewidth": 128,
+  "imageheight": 48
+}

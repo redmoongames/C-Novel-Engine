@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a C-Novels project or interact with a running Studio."""
+"""Build a game project or interact with C-Novel-Studio."""
 import argparse
 import json
 import os
@@ -13,10 +13,13 @@ import sys
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
 
 ENGINE = Path(__file__).resolve().parent.parent
 NATIVE = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(platform.system())
-APP = "C-Novel Engine.app"
+STUDIO_NAME = "C-Novel-Studio"
+APP = f"{STUDIO_NAME}.app"
+STUDIO_VERSION = (ENGINE / "VERSION").read_text(encoding="ascii").strip()
 
 
 def read(path):
@@ -108,7 +111,35 @@ def validate(root, manifest):
             for item in read(path)["tilesets"]:
                 tileset(item["asset"])
 
-    def visit(nodes, ids, scene):
+    def interface(location, expected_role, scene):
+        if not location or Path(location).suffix != ".ui":
+            return
+        path = within(root, location)
+        if not path.is_file():
+            return
+        try:
+            ui = ET.parse(path).getroot()
+            if ui.tag != "rml" or ui.get("version") not in {"1", "2"}:
+                raise ValueError(".ui requires an <rml> root with version 1 or 2")
+            if ui.get("version") == "2":
+                if ui.find("body") is None:
+                    raise ValueError("UI document requires a <body>")
+                if ui.get("input") not in {None, "", "modal", "overlay"}:
+                    raise ValueError("UI input must be modal or overlay")
+                if ui.get("order"):
+                    order = ui.get("order")
+                    if not re.fullmatch(r"-?[0-9]+", order) or not -(2 ** 31) <= int(order) < 2 ** 31:
+                        raise ValueError("invalid UI order")
+                for sheet in ui.findall("./head/link"):
+                    if sheet.get("type") == "text/rcss" and sheet.get("href"):
+                        href = sheet.get("href")
+                        check(str((path.parent / href).relative_to(root)))
+            if ui.get("role") != expected_role:
+                raise ValueError(f'expected UI role {expected_role}, found {ui.get("role", "")}')
+        except (ET.ParseError, ValueError) as error:
+            issues.append({"path": scene, "message": f"{location}: {error}"})
+
+    def visit(nodes, ids, scene, parent_enabled=True):
         for node in nodes:
             key = node["id"]
             if key in ids or not key:
@@ -120,17 +151,57 @@ def validate(root, manifest):
                 issues.append({"path": scene, "message": f"{key} references an unknown tag"})
             if type(layer) is not int or str(layer) not in layers:
                 issues.append({"path": scene, "message": f"{key} references an unnamed layer"})
-            if node.get("type") == "Camera":
+            if node.get("type") == "Camera" or (node.get("type") == "Object" and "camera" in node):
                 mask = node.get("cullingMask", 0xFFFFFFFF)
                 if type(mask) is not int or not 0 <= mask <= 0xFFFFFFFF:
                     issues.append({"path": scene, "message": f"{key} has an invalid 32-bit culling mask"})
             for field in ("asset", "layout", "style", "openAsset", "overlayAsset"):
                 if node.get(field):
                     check(node[field])
-            asset = node.get("asset", "")
+            if node.get("type") == "Interface":
+                interface(node.get("asset"), "rpg", scene)
+            if node.get("type") == "VisualNovel":
+                role = "radio" if node.get("mode") == "overlay" else "visual-novel"
+                interface(node.get("layout"), role, scene)
+            for component, extension in (("script", ".lua"), ("spawner", ".prefab")):
+                definition = node.get(component)
+                if definition is None:
+                    continue
+                asset = definition.get("asset", "") if isinstance(definition, dict) else ""
+                if node.get("type") != "Object" or not isinstance(definition, dict):
+                    issues.append({"path": scene, "message": f"{key}: invalid {component} component"})
+                elif asset:
+                    check(asset)
+                    if Path(asset).suffix != extension:
+                        issues.append({"path": scene, "message": f"{key}: {component} requires {extension}"})
+                    elif component == "spawner" and within(root, asset).is_file():
+                        prefab = read(within(root, asset)).get("object", {})
+                        for dependency in (prefab.get("sprite", {}).get("asset"), prefab.get("script", {}).get("asset")):
+                            if dependency:
+                                check(dependency)
+            artwork = node.get("sprite", {}) if node.get("type") == "Object" else node
+            if node.get("type") == "Object":
+                source = node.get("audioSource", {})
+                audio = source.get("asset", "")
+                if audio:
+                    if Path(audio).suffix not in (".wav", ".WAV"):
+                        issues.append({"path": scene, "message": f"{key} requires a WAV for Audio Source"})
+                    check(audio)
+                for field in ("enabled", "playOnAwake", "loop", "enabledWhenValue"):
+                    if field in source and type(source[field]) is not bool:
+                        issues.append({"path": scene, "message": f"{key}: Audio Source {field} must be a boolean"})
+                for field, default, upper in (("volume", 1, 1), ("range", 0, float("inf"))):
+                    value = source.get(field, default)
+                    if type(value) not in (int, float) or not 0 <= value <= upper or value == float("inf"):
+                        issues.append({"path": scene, "message": f"{key}: invalid Audio Source {field}"})
+            if artwork is not node:
+                for field in ("asset", "overlayAsset"):
+                    if artwork.get(field):
+                        check(artwork[field])
+            asset = artwork.get("asset", "")
             if asset.endswith(".furniture") and within(root, asset).is_file():
                 definition = furniture(asset)
-                view = node.get("orientation", definition.get("defaultView", "front"))
+                view = artwork.get("orientation", definition.get("defaultView", "front"))
                 if view not in definition["views"]:
                     issues.append({"path": scene, "message": f"Unavailable furniture view: {view} on {key}"})
             if asset.endswith(".tmj") and within(root, asset).is_file():
@@ -142,7 +213,20 @@ def validate(root, manifest):
                         check(str((map_file.parent / atlas["image"]).relative_to(root)))
                 for atlas in node.get("extraTilesets", []):
                     tileset(atlas["source"])
-            visit(node.get("children", []), ids, scene)
+            enabled = parent_enabled and node.get("enabled", True)
+            if enabled:
+                for field in ("on_interaction", "on_enter"):
+                    actions = node.get(field, [])
+                    if not isinstance(actions, list):
+                        continue
+                    for action in actions:
+                        if not isinstance(action, dict) or action.get("type") != "load_scene":
+                            continue
+                        target = action.get("target")
+                        if not isinstance(target, str) or not target or target not in manifest["scenes"]:
+                            issues.append({"path": scene,
+                                           "message": f"Unknown interaction target {target!r} on {key} ({field})"})
+            visit(node.get("children", []), ids, scene, enabled)
     check(manifest["startup"]["source"])
     if manifest["startup"]["scene"] not in manifest["scenes"]:
         issues.append({"path": "project.cnproj", "message": "Unknown start scene"})
@@ -217,10 +301,22 @@ def copy_tree(source, destination):
     shutil.copytree(source, destination, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".DS_Store", ".cnovels"))
 
 
-def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False):
+def package_legacy_font(destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    for name in ("Montserrat-Regular.ttf", "Montserrat-OFL.txt"):
+        if not (destination/name).is_file():
+            shutil.copy2(ENGINE/"Assets/Fonts"/name, destination/name)
+
+
+def package_ui_fonts(resources):
+    copy_tree(ENGINE/"Assets/Fonts/UI", resources/"Fonts/UI")
+
+
+def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False, qt_studio_enabled=False):
     args = ["cmake","-S",ENGINE,"-B",build_dir,"-G","Ninja",f"-DCMAKE_BUILD_TYPE={config}",
             f"-DCNE_LOCKED_PROJECT={locked_project}",f"-DCNE_ENTRY={entry}",
-            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}"]
+            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}",
+            f"-DCNE_QT_STUDIO={'ON' if qt_studio_enabled else 'OFF'}"]
     if arch and NATIVE == "macos":
         args += [f"-DCMAKE_OSX_ARCHITECTURES={arch}"]
     run(args,log)
@@ -290,10 +386,15 @@ def build_project(args):
                 shutil.copy2(binary,executable)
                 shutil.copy2(root/"project.cnproj",resources/"project.cnproj")
                 copy_tree(root/"Assets",resources/"Assets")
-                if not locked and not (resources/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
-                    copy_tree(ENGINE/"Assets"/"Fonts",resources/"Assets"/"Fonts")
+                if not locked:
+                    if not (resources/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
+                        package_legacy_font(resources/"Assets/Fonts")
+                    package_ui_fonts(resources)
                 for license in root.glob("LICENSE*"):
                     shutil.copy2(license,resources/license.name)
+                if not locked:
+                    shutil.copy2(build_dir/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+                    shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",resources/"Lua-LICENSE.txt")
                 info = {"CFBundleExecutable":name,"CFBundleName":manifest["name"],"CFBundleDisplayName":manifest["name"],
                     "CFBundleIdentifier":"com.cnovels."+re.sub(r"[^a-z0-9-]","-",name.lower()).strip("-") or "com.cnovels.game",
                     "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":version,"NSHighResolutionCapable":True}
@@ -320,9 +421,13 @@ def build_project(args):
                 distribution.mkdir()
                 shutil.copy2(binary,distribution/(name+binary.suffix))
                 copy_tree(root/"Assets",distribution/"Assets")
-                if not locked and not (distribution/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
-                    copy_tree(ENGINE/"Assets"/"Fonts",distribution/"Assets"/"Fonts")
+                if not locked:
+                    if not (distribution/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
+                        package_legacy_font(distribution/"Assets/Fonts")
+                    package_ui_fonts(distribution/"Resources")
                 shutil.copy2(root/"project.cnproj",distribution/"project.cnproj")
+                if not locked:
+                    shutil.copy2(build_dir/"RmlUi-LICENSE.txt",distribution/"RmlUi-LICENSE.txt")
                 if NATIVE=="windows":
                     for library in build_dir.glob("**/*.dll"):
                         shutil.copy2(library,distribution/library.name)
@@ -362,25 +467,120 @@ def studio(args):
         source = build_dir/"Bin"/APP
         bundle = Path(folder)/APP
         copy_tree(source,bundle)
+        shutil.copy2(build_dir/"RmlUi-LICENSE.txt",bundle/"Contents"/"Resources"/"RmlUi-LICENSE.txt")
         copy_tree(ENGINE/"Templates"/"Starter",bundle/"Contents"/"Resources"/"Starter")
-        copy_tree(ENGINE/"Assets"/"Fonts",bundle/"Contents"/"Resources"/"Starter"/"Assets"/"Fonts")
-        executables = [(source/"Contents"/"MacOS"/"C-Novel Engine",bundle/"Contents"/"MacOS"/"C-Novel Engine")]
+        package_legacy_font(bundle/"Contents/Resources/Starter/Assets/Fonts")
+        package_ui_fonts(bundle/"Contents/Resources")
+        executables = [(source/"Contents"/"MacOS"/STUDIO_NAME,bundle/"Contents"/"MacOS"/STUDIO_NAME)]
         player = build_dir/"Bin"/"cnovels_player"
         bundled_player = bundle/"Contents"/"MacOS"/"cnovels_player"
         shutil.copy2(player,bundled_player)
         executables.append((player,bundled_player))
         mac_libraries(bundle,executables,log)
         artifact=publish(bundle,out/APP)
-    return {"ok":True,"artifact":str(artifact),"log":str(log)}
+    return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
+
+
+def verify_qt_bundle(bundle, log):
+    contents = bundle/"Contents"
+    resources = contents/"Resources"
+    with (contents/"Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    if info.get("CFBundleIconName") != "AppIcon" or info.get("CFBundleIconFile") not in {"AppIcon", "AppIcon.icns"}:
+        raise RuntimeError("The Qt Studio bundle is missing its AppIcon declaration")
+    for asset in ("AppIcon.icns", "Assets.car"):
+        if not (resources/asset).is_file() or (resources/asset).stat().st_size == 0:
+            raise RuntimeError(f"The Qt Studio bundle is missing its icon resource: {asset}")
+    frameworks = contents/"Frameworks"
+    def developer_path(path):
+        return path.startswith(("/opt/", "/usr/local/"))
+    mach_o = {
+        bytes.fromhex(value) for value in ("feedface", "cefaedfe", "feedfacf", "cffaedfe",
+                                            "cafebabe", "bebafeca", "cafebabf", "bfbafeca")
+    }
+    for binary in contents.rglob("*"):
+        if binary.is_symlink() or not binary.is_file():
+            continue
+        with binary.open("rb") as stream:
+            if stream.read(4) not in mach_o:
+                continue
+        load = subprocess.run(["otool","-l",binary],capture_output=True,text=True,check=False)
+        if load.returncode:
+            continue
+        for path in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset",load.stdout):
+            if developer_path(path):
+                run(["install_name_tool","-delete_rpath",path,binary],log)
+        identity = []
+        if binary.is_relative_to(frameworks):
+            identity = subprocess.check_output(["otool","-D",binary],text=True).splitlines()[1:]
+            if any(developer_path(line.strip()) for line in identity):
+                identifier="@rpath/"+binary.relative_to(frameworks).as_posix()
+                run(["install_name_tool","-id",identifier,binary],log)
+                identity=[identifier]
+        for dep in dependencies(binary):
+            if dep in identity or dep.startswith(("/usr/lib/","/System/Library/")):
+                continue
+            if dep.startswith("@rpath/"):
+                target=frameworks/dep.removeprefix("@rpath/")
+                if not target.is_file():
+                    raise RuntimeError(f"Unbundled dependency of {binary.name}: {dep}")
+                if target.suffix==".dylib":
+                    # Homebrew dylibs may use their own rpaths, which do not apply inside the bundle.
+                    relative=os.path.relpath(target,binary.parent)
+                    run(["install_name_tool","-change",dep,"@loader_path/"+relative,binary],log)
+            elif dep.startswith("@loader_path/"):
+                target=binary.parent/dep.removeprefix("@loader_path/")
+                if not target.is_file() or not target.resolve().is_relative_to(contents.resolve()):
+                    raise RuntimeError(f"Unbundled dependency of {binary.name}: {dep}")
+            elif dep.startswith("@executable_path/"):
+                target=contents/"MacOS"/dep.removeprefix("@executable_path/")
+                if not target.is_file() or not target.resolve().is_relative_to(contents.resolve()):
+                    raise RuntimeError(f"Unbundled dependency of {binary.name}: {dep}")
+            else:
+                raise RuntimeError(f"Unbundled dependency of {binary.name}: {dep}")
+
+
+def studio_qt(args):
+    tool = args.macdeployqt or shutil.which("macdeployqt")
+    if not tool:
+        raise ValueError("Install Qt 6 or pass the Qt SDK macdeployqt path via --macdeployqt")
+    build_dir = Path(args.build_dir).resolve() if args.build_dir else ENGINE/"Output"/"Build"/("Qt-"+args.config)
+    out = Path(args.output).resolve() if args.output else ENGINE/"Output"/"Dist"
+    out.mkdir(parents=True,exist_ok=True)
+    log = out/"studio-qt-build.log"
+    configure(build_dir,args.config,log,qt_studio_enabled=True)
+    run(["cmake","--build",build_dir,"--target","cnovels_studio_qt","-j",str(args.jobs)],log)
+    app = STUDIO_NAME+"-Qt.app"
+    with tempfile.TemporaryDirectory(prefix=".cn-qt-studio-",dir=out) as folder:
+        source = build_dir/"Bin"/app
+        bundle = Path(folder)/app
+        copy_tree(source,bundle)
+        shutil.copy2(build_dir/"RmlUi-LICENSE.txt",bundle/"Contents"/"Resources"/"RmlUi-LICENSE.txt")
+        shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",bundle/"Contents"/"Resources"/"Lua-LICENSE.txt")
+        player = bundle/"Contents"/"MacOS"/"cnovels_player"
+        run([tool,bundle,f"-executable={player}","-no-codesign"],log)
+        verify_qt_bundle(bundle,log)
+        run(["codesign","--force","--deep","--sign","-",bundle],log)
+        run(["codesign","--verify","--deep","--strict",bundle],log)
+        starter=bundle/"Contents"/"Resources"/"Starter"
+        env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
+        run([player,"--project",starter,"--scene","prologue","--activate","next","--expect-scene","mansion","--frames","1"],
+            log,env=env)
+        artifact=publish(bundle,out/app)
+    return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
 
 
 def agent(args):
     root,_=project(args.project)
     directory=root/".cnovels"
+    project_state=directory
+    if args.studio=="qt":
+        directory=directory/"QtAgent"
     if args.action=="status":
+        player=project_state/("QtPlaytest/player.json" if args.studio=="qt" else "player.json")
         return {"ok":True,"studio":read(directory/"studio.json") if (directory/"studio.json").exists() else None,
-                "build":read(directory/"build.json") if (directory/"build.json").exists() else None,
-                "player":read(directory/"player.json") if (directory/"player.json").exists() else None}
+                "build":read(project_state/"build.json") if (project_state/"build.json").exists() else None,
+                "player":read(player) if player.exists() else None}
     state = read(directory/"studio.json")
     if not state.get("running"):
         raise ValueError("Open the project in Studio first")
@@ -401,6 +601,7 @@ def agent(args):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
     for name in ("inspect","validate","build","agent"):
         sub=commands.add_parser(name)
@@ -411,19 +612,24 @@ def main():
         sub.add_argument("--build-dir")
         sub.add_argument("--output")
         sub.add_argument("--jobs",default=6,type=int)
+    commands.choices["studio"].add_argument("--qt",action="store_true")
+    commands.choices["studio"].add_argument("--macdeployqt")
     build=commands.choices["build"]
     build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
     build.add_argument("--arch")
     build.add_argument("--version")
     live=commands.choices["agent"]
-    live.add_argument("action",choices=["status","open","document","select","add","move","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
+    live.add_argument("action",choices=["status","open","document","select","add","move","convert-object","set-snap-to-grid","set-object-component","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
+    live.add_argument("--studio",choices=["appkit","qt"],default="appkit")
     live.add_argument("--scene",default="")
     live.add_argument("--node",default="")
     live.add_argument("--type",default="Group")
     live.add_argument("--value",default="")
     live.add_argument("--timeout",type=float,default=10)
     args=parser.parse_args()
-    if args.command=="studio": return studio(args)
+    if args.command=="studio":
+        if NATIVE!="macos": raise ValueError("Studio packaging is currently available on macOS")
+        return studio_qt(args) if args.qt else studio(args)
     if args.command=="build": return build_project(args)
     if args.command=="agent": return agent(args)
     root,manifest=project(args.project)

@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Резная двуспальная кровать",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/blue_bed/front.png",
+      "width": 48,
+      "height": 64,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -16
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/blue_bed/side.png",
+      "width": 48,
+      "height": 64,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -16
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/blue_bed/side.png",
+      "width": 48,
+      "height": 64,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -16
+      ]
+    }
+  }
+}

@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <vector>
@@ -68,6 +69,14 @@ class SceneLighting {
   Texture lightMap_, wallMap_;
   std::array<Texture, static_cast<std::size_t>(LightShape::Count)> shapes_;
   std::array<std::array<Texture, 101>, 2> customEdges_;  // Radial and window falloff by percentage.
+  struct SpotTexture {
+    int direction = -1;
+    int edge = -1;
+    std::uint64_t used = 0;
+    Texture texture;
+  };
+  std::array<SpotTexture, 16> spotFalloffs_;
+  std::uint64_t spotTextureFrame_ = 0;
   std::array<Texture, 9> flashlightDirections_;  // One slot per combination of x and y in [-1, 1].
   std::vector<SceneLight> lights_;
   std::vector<SDL_FRect> occluders_;

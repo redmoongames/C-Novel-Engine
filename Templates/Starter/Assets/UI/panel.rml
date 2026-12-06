@@ -1,0 +1,8 @@
+<template name="panel" content="panel-content">
+  <head>
+    <link type="text/rcss" href="game-ui.rcss" />
+  </head>
+  <body>
+    <div class="counters" id="panel-content"></div>
+  </body>
+</template>

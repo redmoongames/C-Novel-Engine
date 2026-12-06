@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Консоль с гостевой книгой",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/guest_book/front.png",
+      "width": 32,
+      "height": 33,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        -17
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/guest_book/side.png",
+      "width": 16,
+      "height": 49,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -17
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/guest_book/side.png",
+      "width": 16,
+      "height": 49,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -17
+      ]
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "name": "Панель для рентгеновских снимков",
+  "placement": "wall",
+  "defaultView": "2x1",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": false,
+  "views": {
+    "2x1": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/clinical_xray_viewer/2x1.png",
+      "width": 32,
+      "height": 16,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "3x2": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/clinical_xray_viewer/3x2.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

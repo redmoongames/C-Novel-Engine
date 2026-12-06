@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "name": "Столешница на ребре",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/loose_top/front.png",
+      "width": 32,
+      "height": 28,
+      "footprint": [
+        2,
+        1
+      ],
+      "offset": [
+        0,
+        -12
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        32,
+        28
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/loose_top/side.png",
+      "width": 16,
+      "height": 44,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -12
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        44
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/loose_top/side.png",
+      "width": 16,
+      "height": 44,
+      "footprint": [
+        1,
+        2
+      ],
+      "offset": [
+        0,
+        -12
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        44
+      ]
+    }
+  }
+}

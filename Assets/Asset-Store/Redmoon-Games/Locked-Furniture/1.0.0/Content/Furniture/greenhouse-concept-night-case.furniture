@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Большая витрина с папоротником",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_concept_night_case/front.png",
+      "width": 48,
+      "height": 80,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_concept_night_case/side.png",
+      "width": 48,
+      "height": 80,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -32
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_concept_night_case/side.png",
+      "width": 48,
+      "height": 80,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    }
+  }
+}

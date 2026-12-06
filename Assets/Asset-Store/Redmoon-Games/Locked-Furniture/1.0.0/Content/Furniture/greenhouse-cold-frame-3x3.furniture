@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Мини-парник 3 × 3",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_cold_frame_3x3/front.png",
+      "width": 48,
+      "height": 72,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -24
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_cold_frame_3x3/side.png",
+      "width": 48,
+      "height": 72,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -24
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/greenhouse_cold_frame_3x3/side.png",
+      "width": 48,
+      "height": 72,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -24
+      ]
+    }
+  }
+}

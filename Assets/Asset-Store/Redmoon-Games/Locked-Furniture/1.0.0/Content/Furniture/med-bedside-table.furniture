@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "Прикроватная тумба",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/med_bedside_table/front.png",
+      "width": 16,
+      "height": 35,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -19
+      ]
+    }
+  }
+}

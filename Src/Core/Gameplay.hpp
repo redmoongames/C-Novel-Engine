@@ -2,6 +2,8 @@
 
 #include "Core/Project.hpp"
 
+#include <optional>
+
 namespace cn {
 
 struct VariableRef {
@@ -11,7 +13,7 @@ struct VariableRef {
 };
 
 struct InteractionAction {
-    enum class Kind { SetVariable, ToggleVariable, StartNovel, LoadScene, ToggleLight };
+    enum class Kind { SetVariable, ToggleVariable, StartNovel, LoadScene, ToggleLight, PlayAudio, StopAudio, SetAudioEnabled };
     Kind kind;
     VariableRef variable{VariableRef::Scope::Game, {}};
     Json value;
@@ -22,6 +24,18 @@ Json variableDefaults(const Json& document);
 VariableRef readVariableRef(const Json& item);
 const Json& variable(const VariableRef& ref, const Json& game, const Json& scene);
 void setVariable(const VariableRef& ref, Json& game, Json& scene, const Json& value);
-std::vector<InteractionAction> readInteraction(const Json& node, const Json& game, const Json& scene);
+struct AudioSource {
+    std::string asset;
+    bool enabled = true, playOnAwake = false, loop = false;
+    float volume = 1.f, range = 0.f;
+    std::optional<VariableRef> enabledWhen;
+    bool enabledWhenValue = true;
+};
+
+std::optional<AudioSource> readAudioSource(const Json& node);
+std::vector<InteractionAction> readInteraction(const Json& node, const Json& game, const Json& scene,
+                                               const char* field = "on_interaction");
+std::vector<InteractionAction> readInteraction(const Project& project, const Json& node, const Json& game,
+                                               const Json& scene, const char* field = "on_interaction");
 
 }

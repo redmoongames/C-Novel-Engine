@@ -12,8 +12,11 @@ inline constexpr NSInteger maxSceneScrollSensitivity=200;
 @interface CNMapView : NSView
 @property(copy) void (^onFocus)(void);
 @property(copy) void (^onSelect)(NSString*);
+@property(copy) void (^onToggleSelect)(NSString*);
+@property(copy) void (^onClearSelection)(void);
 @property(copy) void (^onPaint)(NSInteger, NSInteger, BOOL);
 @property(copy) void (^onMove)(NSString*, double, double);
+@property(copy) void (^onLightEdit)(NSString*, const cn::Json&);
 @property(nonatomic,copy) NSString* tileBrushLayer;
 @property(copy) void (^onTile)(NSString*, NSInteger, NSInteger, std::uint32_t);
 @property BOOL paintMode;

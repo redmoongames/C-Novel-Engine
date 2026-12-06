@@ -1,0 +1,13 @@
+{
+  "type": "tileset",
+  "name": "terrain",
+  "tilewidth": 16,
+  "tileheight": 16,
+  "columns": 32,
+  "tilecount": 428,
+  "spacing": 0,
+  "margin": 0,
+  "image": "terrain.png",
+  "imagewidth": 512,
+  "imageheight": 224
+}

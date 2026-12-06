@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "publisher": "Redmoon-Games",
+  "id": "Locked-Tiles",
+  "version": "1.0.0",
+  "title": "Взаперти · Тайлы",
+  "description": "Атласы Tiled для полов, стен, комнат, сада и особняка.",
+  "license": "CC0-1.0",
+  "itemCount": 22,
+  "preview": "Tilesets/Props/Mansion-Props/terrain.png"
+}

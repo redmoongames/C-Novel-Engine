@@ -1,0 +1,441 @@
+#include "Studio/Qt/MapCanvas.hpp"
+
+#include <QApplication>
+#include <QImage>
+#include <QKeyEvent>
+#include <QPainter>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace cn::studio::qt {
+namespace {
+QRectF rectangle(SDL_FRect area) { return {area.x, area.y, area.w, area.h}; }
+}
+
+MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
+    setObjectName("mapCanvas");
+    setFocusPolicy(Qt::StrongFocus);
+    setMinimumSize(320,180);
+}
+
+void MapCanvas::setMap(std::optional<Map2D> map,const Json& nodes,bool recenter,
+                       const std::set<std::string>& hidden,const std::set<std::string>& locked) {
+    objectSprites_.clear();
+    map_ = std::move(map);
+    cancelInteraction();
+    ghostImages_.clear();
+    markers_.clear();
+    hidden_=hidden;
+    if (map_) {
+        if (recenter) {
+            center_ = {map_->spawn.x,map_->spawn.y};
+            zoom_ = 1.;
+        }
+        for (const auto& sprite : map_->sprites)
+            if (!sprite.objectId.empty()) objectSprites_[sprite.objectId].push_back(&sprite);
+        collectMarkers(nodes,locked);
+        std::erase_if(map_->lights,[this](const auto& light){ return hidden_.contains(light.id); });
+    }
+    frameDirty_ = true;
+    update();
+}
+
+void MapCanvas::collectMarkers(const Json& nodes,const std::set<std::string>& locked,bool suppressed) {
+    for (const auto& node : nodes) {
+        const auto id=node.at("id").get<std::string>();
+        const bool hide=suppressed || hidden_.contains(id);
+        if (hide) hidden_.insert(id);
+        if (!node.value("enabled",true)) continue;
+        if (!hide && node.contains("x") && node.contains("y")) {
+            const auto type=sceneObjectType(node);
+            const QPointF origin{node.at("x").get<double>(),node.at("y").get<double>()};
+            QRectF artwork{origin,QSizeF{node.value("width",12.),node.value("height",12.)}};
+            std::optional<QRectF> footprint;
+            std::optional<MapSprite> auxiliarySprite;
+            const auto item=map_->furniture.find(id);
+            if (item!=map_->furniture.end()) {
+                artwork=rectangle(item->second.artwork);
+            } else if (type=="Player") {
+                artwork=rectangle(playerCellBounds(*map_,map_->spawn));
+                if (!map_->playerImage.empty())
+                    auxiliarySprite=playerSprite(*map_,map_->spawn,map_->playerFacing);
+            } else if (type=="Door2D") {
+                artwork=rectangle(doorBounds(node,map_->tileWidth,map_->tileHeight));
+                const auto door=std::ranges::find(map_->doors,id,&MapDoor::id);
+                if (door!=map_->doors.end()) auxiliarySprite=door->open?door->openSprite:door->closedSprite;
+            } else if (type=="Light" || type=="Light2D" || node.contains("lightSource")) {
+                artwork.moveCenter(origin);
+            }
+            if (item!=map_->furniture.end() || objectSprites_.contains(id) || type=="Player" ||
+                type=="Door2D" || (type=="Interaction2D" && node.contains("footprint"))) {
+                const auto placement=movingObject(*map_,node,false);
+                footprint=rectangle(placement.snap==MoveObject::Snap::TileCenter?
+                    playerCellBounds(*map_,placement.origin):placement.footprint);
+            }
+            double radius=0.;
+            if (const auto spawn=node.find("spawner");spawn!=node.end() && spawn->is_object() &&
+                spawn->value("enabled",true) && !spawn->value("asset",std::string{}).empty())
+                radius=std::clamp(spawn->value("radius",96.),8.,4096.);
+            markers_.push_back({id,origin,artwork,footprint,type!="Camera" && !locked.contains(id),radius,std::move(auxiliarySprite)});
+        }
+        if (node.contains("children")) collectMarkers(node.at("children"),locked,hide);
+    }
+}
+
+const MapCanvas::Marker* MapCanvas::selectedMarker() const {
+    const auto selected=std::find_if(markers_.begin(),markers_.end(),[&](const auto& marker){return !selection_.empty() && marker.id==selection_.front();});
+    return selected==markers_.end()?nullptr:&*selected;
+}
+
+void MapCanvas::selectObject(const std::string& id) {
+    selectObjects({id});
+}
+
+void MapCanvas::selectObjects(const std::vector<std::string>& ids) {
+    selection_=ids;
+    update();
+}
+
+void MapCanvas::showCombatGuides(bool visible) {
+    combatGuidesVisible_=visible;
+    update();
+}
+
+void MapCanvas::setCombatPreview(const Json& combat) {
+    if (combat.is_null() && actorRoutes_.empty()) return;
+    actorRoutes_.clear();
+    if (combat.is_object() && combat.contains("actors")) {
+        const auto point=[](const Json& value) {
+            return QPointF{value.at(0).get<double>(),value.at(1).get<double>()};
+        };
+        for (const auto& actor : combat.at("actors")) {
+            if (actor.value("health",0)<=0 || actor.value("opacity",1.f)<=0.f) continue;
+            ActorRoute route;
+            route.position=point(actor.at("position"));
+            route.name=QString::fromStdString(actor.value("name",std::string{}));
+            route.ranged=actor.value("mode",std::string{"melee"})!="melee";
+            if (actor.contains("route"))
+                for (const auto& waypoint : actor.at("route")) route.waypoints.push_back(point(waypoint));
+            actorRoutes_.push_back(std::move(route));
+        }
+    }
+    update();
+}
+
+void MapCanvas::frameSelection() {
+    if (const auto* marker=selectedMarker()) {
+        center_=marker->artwork.center();
+        frameDirty_=true;
+        update();
+    }
+}
+
+QPointF MapCanvas::canvasToMap(QPointF position) const {
+    return center_+(position-QPointF{width()/2.,height()/2.})/zoom_;
+}
+
+QPointF MapCanvas::mapToCanvas(QPointF world) const {
+    return (world-center_)*zoom_+QPointF{width()/2.,height()/2.};
+}
+
+void MapCanvas::renderMap() {
+    if (!surface_ || surface_->w!=width() || surface_->h!=height()) {
+        mapRenderer_.reset();
+        renderer_.reset();
+        surface_.reset(SDL_CreateSurface(width(),height(),SDL_PIXELFORMAT_RGBA32));
+        if (!surface_) throw std::runtime_error(SDL_GetError());
+        renderer_.reset(SDL_CreateSoftwareRenderer(surface_.get()));
+        if (!renderer_) throw std::runtime_error(SDL_GetError());
+        mapRenderer_=std::make_unique<MapRenderer>();
+        frameDirty_=true;
+    }
+    if (!frameDirty_) return;
+    auto* renderer=renderer_.get();
+    const auto origin=canvasToMap({0.,0.});
+    SDL_SetRenderDrawColor(renderer,30,30,30,255);
+    SDL_RenderClear(renderer);
+    const auto& frame=drag_ && drag_->move && drag_->target?drag_->move->backdrop:*map_;
+    std::vector<std::string_view> hidden(hidden_.begin(),hidden_.end());
+    mapRenderer_->draw(renderer,frame,{{float(origin.x()),float(origin.y())},width(),height(),float(zoom_),allLayers,{},hidden},
+                       frame.spawn,frame.playerFacing);
+    SDL_RenderPresent(renderer);
+    frameDirty_=false;
+}
+
+void MapCanvas::paintEvent(QPaintEvent*) {
+    QPainter painter(this);
+    painter.fillRect(rect(),palette().window());
+    painter.setPen(palette().windowText().color());
+    if (!map_ || width()==0 || height()==0) {
+        painter.drawText(rect(),Qt::AlignCenter,tr("В сцене нет 2D-карты"));
+        return;
+    }
+    try {
+        renderMap();
+        const QImage frame(static_cast<const uchar*>(surface_->pixels),surface_->w,surface_->h,
+                           surface_->pitch,QImage::Format_RGBA8888);
+        painter.drawImage(QPoint{0,0},frame);
+        if (combatGuidesVisible_) drawCombatGuides(painter);
+        if (drag_ && drag_->move && drag_->target) {
+            const auto& target=*drag_->target;
+            const auto tint=target.problem.empty()?QColor(82,229,146):QColor(252,103,109);
+            const auto& object=drag_->move->object;
+            const QPointF delta(target.position.x-object.origin.x,target.position.y-object.origin.y);
+            for (const auto& sprite : object.sprites) drawGhost(painter,sprite,delta,tint);
+            drawOverlay(painter,rectangle(target.footprint),tint,!target.problem.empty());
+        } else {
+            drawSelection(painter);
+        }
+    } catch (const std::exception& error) {
+        painter.drawText(rect(),Qt::AlignCenter,QString::fromUtf8(error.what()));
+    }
+}
+
+void MapCanvas::drawSelection(QPainter& painter) {
+    const QColor tint(70,157,251);
+    for (const auto& marker : markers_) {
+        if (std::ranges::find(selection_,marker.id)==selection_.end()) continue;
+        bool drawn=marker.auxiliarySprite && drawGhost(painter,*marker.auxiliarySprite,{},tint);
+        if (const auto it=objectSprites_.find(marker.id);it!=objectSprites_.end())
+            for (const auto* sprite : it->second) drawn|=drawGhost(painter,*sprite,{},tint);
+        if (marker.footprint) {
+            drawOverlay(painter,*marker.footprint,tint,false);
+            drawFootprintCells(painter,*marker.footprint,tint);
+        }
+        if (drawn || marker.footprint) continue;
+        const auto center=mapToCanvas(marker.artwork.center());
+        painter.setPen(QPen(tint,1.5));
+        painter.setBrush(QColor(70,157,251,70));
+        painter.drawPolygon(QPolygonF{center+QPointF{0,-5},center+QPointF{5,0},
+                                      center+QPointF{0,5},center+QPointF{-5,0}});
+    }
+}
+
+void MapCanvas::drawCombatGuides(QPainter& painter) {
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    for (const auto& marker : markers_) {
+        if (marker.spawnRadius<=0.) continue;
+        const auto selected=std::ranges::find(selection_,marker.id)!=selection_.end();
+        const auto origin=drag_ && drag_->marker.id==marker.id && drag_->target?
+            drag_->target->position:SDL_FPoint{float(marker.origin.x()),float(marker.origin.y())};
+        const auto center=mapToCanvas({origin.x,origin.y});
+        const auto radius=marker.spawnRadius*zoom_;
+        painter.setPen(QPen(QColor(246,192,103,selected?255:145),selected?2.:1.25,Qt::DashLine));
+        painter.setBrush(selected?QBrush(QColor(246,192,103,28)):QBrush(Qt::NoBrush));
+        painter.drawEllipse(center,radius,radius);
+        painter.setBrush(QColor(246,192,103));
+        painter.setPen(Qt::NoPen);
+        painter.drawEllipse(center,3.5,3.5);
+    }
+    for (const auto& actor : actorRoutes_) {
+        const auto color=actor.ranged?QColor(99,222,239):QColor(247,153,99);
+        const auto start=mapToCanvas(actor.position);
+        QPolygonF points{start};
+        for (const auto& waypoint : actor.waypoints) points.append(mapToCanvas(waypoint));
+        painter.setBrush(Qt::NoBrush);
+        if (points.size()>1) {
+            painter.setPen(QPen(QColor(12,12,16,215),4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            painter.drawPolyline(points);
+            painter.setPen(QPen(color,2,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+            painter.drawPolyline(points);
+            for (qsizetype i=1;i<points.size();++i) painter.drawEllipse(points.at(i),2.5,2.5);
+        }
+        painter.setPen(QPen(QColor(12,12,16),2));
+        painter.setBrush(color);
+        painter.drawEllipse(start,4.,4.);
+        if (actor.name.isEmpty()) continue;
+        auto label=QRectF(painter.fontMetrics().boundingRect(actor.name)).adjusted(-4,-2,4,2);
+        label.moveBottomLeft(start+QPointF{7.,-4.});
+        painter.fillRect(label,QColor(19,18,24,235));
+        painter.setPen(color);
+        painter.drawText(label,Qt::AlignCenter,actor.name);
+    }
+    painter.restore();
+}
+
+void MapCanvas::drawOverlay(QPainter& painter,QRectF footprint,const QColor& tint,bool invalid) {
+    auto bounds=QRectF(mapToCanvas(footprint.topLeft()),mapToCanvas(footprint.bottomRight()));
+    if (bounds.width()<5 && bounds.height()<5) bounds.adjust(-5,-5,5,5);
+    auto fill=tint;
+    fill.setAlpha(60);
+    auto outline=QPen(tint,2);
+    if (invalid) outline.setStyle(Qt::DashLine);
+    painter.setPen(outline);
+    painter.setBrush(fill);
+    painter.drawRect(bounds);
+}
+
+void MapCanvas::drawFootprintCells(QPainter& painter,QRectF footprint,const QColor& tint) {
+    auto grid=tint;
+    grid.setAlpha(165);
+    painter.setPen(QPen(grid,1));
+    for (int col=1;col<map_->columns;++col) {
+        const auto x=footprint.left()+double(col)*map_->tileWidth;
+        if (x>=footprint.right()) break;
+        painter.drawLine(mapToCanvas({x,footprint.top()}),mapToCanvas({x,footprint.bottom()}));
+    }
+    for (int row=1;row<map_->rows;++row) {
+        const auto y=footprint.top()+double(row)*map_->tileHeight;
+        if (y>=footprint.bottom()) break;
+        painter.drawLine(mapToCanvas({footprint.left(),y}),mapToCanvas({footprint.right(),y}));
+    }
+}
+
+bool MapCanvas::drawGhost(QPainter& painter,const MapSprite& sprite,QPointF offset,const QColor& tint) {
+    if (sprite.image.empty()) return false;
+    auto [entry,inserted]=ghostImages_.try_emplace(sprite.image);
+    if (inserted) entry->second.load(QString::fromStdU16String(sprite.image.u16string()));
+    if (entry->second.isNull()) return false;
+    QImage ghost=sprite.source?entry->second.copy(rectangle(*sprite.source).toRect()):entry->second;
+    ghost=ghost.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    {
+        QPainter ink(&ghost);
+        ink.setCompositionMode(QPainter::CompositionMode_SourceAtop);
+        auto color=tint;
+        color.setAlpha(168);
+        ink.fillRect(ghost.rect(),color);
+    }
+    const auto bounds=rectangle(sprite.bounds).translated(offset);
+    const auto target=QRectF(mapToCanvas(bounds.topLeft()),mapToCanvas(bounds.bottomRight()));
+    painter.save();
+    painter.setOpacity(.70);
+    if (sprite.flipX) {
+        painter.translate(target.left()+target.right(),0);
+        painter.scale(-1,1);
+    }
+    painter.drawImage(target,ghost);
+    painter.restore();
+    return true;
+}
+
+bool MapCanvas::cancelInteraction() {
+    const bool active=drag_ || pan_ || spacePan_;
+    if (drag_ && drag_->move) frameDirty_=true;
+    drag_.reset();
+    pan_.reset();
+    panButton_=Qt::NoButton;
+    spacePan_=false;
+    if (active) update();
+    return active;
+}
+
+void MapCanvas::updateMove(QPointF pointer) {
+    if (!drag_) return;
+    const auto delta=pointer-drag_->start;
+    if (!drag_->move) {
+        if (std::hypot(delta.x(),delta.y())<=3 || !onPrepareMove) return;
+        auto move=onPrepareMove(drag_->marker.id);
+        if (!move) { cancelInteraction(); return; }
+        std::erase_if(move->backdrop.lights,[this](const auto& light){ return hidden_.contains(light.id); });
+        drag_->move=std::move(move);
+        frameDirty_=true;
+    }
+    const auto& move=*drag_->move;
+    if (!rect().contains(pointer.toPoint())) {
+        if (drag_->target) frameDirty_=true;
+        drag_->target.reset();
+        update();
+        return;
+    }
+    if (!drag_->target) frameDirty_=true;
+    auto target=movePosition(move.backdrop,move.object,move.object.origin.x+delta.x()/zoom_,move.object.origin.y+delta.y()/zoom_);
+    const auto world=canvasToMap(pointer);
+    if (world.x()<0 || world.y()<0 || world.x()>=move.backdrop.columns*move.backdrop.tileWidth ||
+        world.y()>=move.backdrop.rows*move.backdrop.tileHeight)
+        target.problem="За пределами карты";
+    drag_->target=target;
+    update();
+}
+
+void MapCanvas::mousePressEvent(QMouseEvent* event) {
+    if (event->button()==Qt::RightButton && cancelInteraction()) return;
+    if (event->button()==Qt::MiddleButton || (spacePan_ && event->button()==Qt::LeftButton)) {
+        const auto space=spacePan_;
+        cancelInteraction();
+        setFocus();
+        spacePan_=space;
+        pan_=event->position();
+        panButton_=event->button();
+        return;
+    }
+    if (!map_ || event->button()!=Qt::LeftButton) return;
+    const auto point=canvasToMap(event->position());
+    if (onTile && onTile(static_cast<int>(std::floor(point.x()/map_->tileWidth)),
+                         static_cast<int>(std::floor(point.y()/map_->tileHeight)),event->modifiers())) {
+        setFocus();
+        return;
+    }
+    const auto* marker=selectedMarker();
+    if (!marker || !marker->artwork.contains(point)) {
+        const auto hit=std::find_if(markers_.rbegin(),markers_.rend(),[&](const auto& entry){return entry.artwork.contains(point);});
+        marker=hit==markers_.rend()?nullptr:&*hit;
+    }
+    setFocus();
+    if (event->modifiers() & Qt::ShiftModifier) {
+        if (marker && onToggleSelect) onToggleSelect(marker->id);
+        return;
+    }
+    if (!marker) { if (onSelect) onSelect("scene"); return; }
+    if (marker->movable) drag_=Drag{*marker,event->position(),{},{}};
+    if (onSelect) onSelect(marker->id);
+}
+
+void MapCanvas::mouseMoveEvent(QMouseEvent* event) {
+    if (pan_) {
+        center_-=(event->position()-*pan_)/zoom_;
+        pan_=event->position();
+        frameDirty_=true;
+        update();
+        return;
+    }
+    updateMove(event->position());
+}
+
+void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
+    if (pan_ && event->button()==panButton_) { pan_.reset(); panButton_=Qt::NoButton; return; }
+    if (!drag_ || event->button()!=Qt::LeftButton) return;
+    updateMove(event->position());
+    if (!drag_) return;
+    const auto id=drag_->marker.id;
+    const auto target=drag_->target;
+    cancelInteraction();
+    if (onMove && target && target->problem.empty())
+        onMove(id,target->position.x,target->position.y);
+}
+
+void MapCanvas::keyPressEvent(QKeyEvent* event) {
+    if (event->key()==Qt::Key_Escape && cancelInteraction()) { event->accept(); return; }
+    if (event->key()==Qt::Key_Space && !event->isAutoRepeat()) { spacePan_=true; event->accept(); return; }
+    if (event->key()==Qt::Key_F && event->modifiers()==Qt::NoModifier) { frameSelection(); event->accept(); return; }
+    QWidget::keyPressEvent(event);
+}
+
+void MapCanvas::keyReleaseEvent(QKeyEvent* event) {
+    if (event->key()==Qt::Key_Space && !event->isAutoRepeat()) { spacePan_=false; event->accept(); return; }
+    QWidget::keyReleaseEvent(event);
+}
+
+void MapCanvas::focusOutEvent(QFocusEvent* event) {
+    cancelInteraction();
+    QWidget::focusOutEvent(event);
+}
+
+void MapCanvas::hideEvent(QHideEvent* event) {
+    cancelInteraction();
+    QWidget::hideEvent(event);
+}
+
+void MapCanvas::wheelEvent(QWheelEvent* event) {
+    if (!map_ || drag_) return;
+    const auto anchor=canvasToMap(event->position());
+    zoom_=std::clamp(zoom_*std::pow(1.15,event->angleDelta().y()/120.),.35,6.);
+    center_+=anchor-canvasToMap(event->position());
+    frameDirty_=true;
+    update();
+}
+
+}

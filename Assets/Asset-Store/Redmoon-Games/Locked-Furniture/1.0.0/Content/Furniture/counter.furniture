@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Разделочный стол у стены",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/counter/front.png",
+      "width": 48,
+      "height": 35,
+      "footprint": [
+        3,
+        1
+      ],
+      "offset": [
+        0,
+        -19
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/counter/side.png",
+      "width": 16,
+      "height": 67,
+      "footprint": [
+        1,
+        3
+      ],
+      "offset": [
+        0,
+        -19
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/counter/side.png",
+      "width": 16,
+      "height": 67,
+      "footprint": [
+        1,
+        3
+      ],
+      "offset": [
+        0,
+        -19
+      ]
+    }
+  }
+}

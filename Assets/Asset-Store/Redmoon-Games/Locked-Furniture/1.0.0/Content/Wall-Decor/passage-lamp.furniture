@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "name": "Настенная лампа",
+  "placement": "wall",
+  "defaultView": "lit",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": false,
+  "views": {
+    "lit": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/wall_objects/passage_lamp/lit.png",
+      "width": 16,
+      "height": 16,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

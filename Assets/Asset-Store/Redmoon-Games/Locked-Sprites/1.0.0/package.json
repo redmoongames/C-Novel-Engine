@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "publisher": "Redmoon-Games",
+  "id": "Locked-Sprites",
+  "version": "1.0.0",
+  "title": "Взаперти · Спрайты",
+  "description": "Диалоговые позы и портреты персонажей, спрайт Редмуна для 2D-карты.",
+  "license": "CC0-1.0",
+  "itemCount": 87,
+  "preview": "Dialogues/hoshi/poses/thigh-up-n01-neutral.png"
+}

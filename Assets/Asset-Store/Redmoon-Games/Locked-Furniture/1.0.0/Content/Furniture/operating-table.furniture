@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Операционный стол",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    3,
+    3
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/operating_table/front.png",
+      "width": 48,
+      "height": 68,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -20
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/operating_table/side.png",
+      "width": 48,
+      "height": 62,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -14
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/operating_table/side.png",
+      "width": 48,
+      "height": 62,
+      "footprint": [
+        3,
+        3
+      ],
+      "offset": [
+        0,
+        -14
+      ]
+    }
+  }
+}

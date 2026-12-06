@@ -117,7 +117,7 @@
       "name": "Ответ по рации",
       "type": "VisualNovel",
       "asset": "Assets/Novels/radio-door.novel",
-      "layout": "Assets/UI/radio.rml",
+      "layout": "Assets/UI/radio.ui",
       "mode": "overlay"
     },
     {

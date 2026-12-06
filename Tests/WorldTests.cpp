@@ -15,6 +15,45 @@ SDL_Color sample(SDL_Surface* surface, int x, int y) {
     require(SDL_ReadSurfacePixel(surface, x, y, &result.r, &result.g, &result.b, &result.a), SDL_GetError());
     return result;
 }
+
+void wallReceivers(const cn::fs::path& directory) {
+    using cn::Json;
+    std::vector<std::uint32_t> wall(32);
+    wall[1]=0x80000002u;
+    for (int row=2; row<=4; ++row) wall[row*4+1]=1;
+    wall[4*4+2]=1;
+    wall[2*4+2]=1;
+    cn::writeJson(directory/"wall-test.tmj",{
+        {"width",4},{"height",8},{"tilewidth",16},{"tileheight",16},
+        {"tilesets",Json::array({{{"firstgid",1},{"source","wall-test.tsj"}}})},
+        {"layers",Json::array({
+            {{"name","floor"},{"type","tilelayer"},{"width",4},{"height",8},{"data",std::vector<int>(32,1)}},
+            {{"name","walls"},{"type","tilelayer"},{"width",4},{"height",8},{"data",wall}}
+        })}
+    });
+    cn::writeJson(directory/"wall-test.tsj",{
+        {"columns",2},{"tilecount",2},{"tilewidth",16},{"tileheight",16},{"image","atlas.png"},
+        {"tiles",Json::array({{{"id",1},{"properties",Json::array({{{"name","receivesWallLight"},{"type","bool"},{"value",false}}})}}})}
+    });
+    const auto map=cn::loadMap2D(cn::Project::open(directory),{{"asset","wall-test.tmj"}});
+    const auto receiver=[&](float x,float y) -> const cn::WallLightReceiver* {
+        for (const auto& face : map.wallReceivers)
+            if (face.surface.x==x && face.surface.y==y) return &face;
+        return nullptr;
+    };
+    const auto* base=receiver(16,64);
+    const auto* middle=receiver(16,48);
+    const auto* top=receiver(16,32);
+    require(base && middle && top && base->floorSample.y==81 &&
+            middle->floorSample.y==81 && top->floorSample.y==81,
+            "All wall courses must sample the floor at the foot of the facade");
+    require(base->farEdge==middle->nearEdge && middle->farEdge==top->nearEdge && top->farEdge>0,
+            "Wall projection must fade continuously across tile seams");
+    require(!receiver(16,0),"A flipped cutaway tile must stop the wall projection");
+    require(receiver(32,32) && receiver(32,32)->floorSample.y==49,
+            "An empty cell must separate the facades above and below it");
+}
+
 void importedAssets(const cn::fs::path& directory) {
     using cn::Json;
     cn::writeJson(directory/"project.cnproj",{{"name","Asset fixture"},{"schema",1},
@@ -76,6 +115,83 @@ void importedAssets(const cn::fs::path& directory) {
     require(cn::studio::movePosition(vacant,chair,80,16).problem.empty(),"Adjacent footprints may touch");
     require(!cn::studio::movePosition(vacant,chair,64,64).problem.empty(),"Spawn points must stay clear");
 
+    auto spriteScene=node;
+    auto& sprite=spriteScene["children"][0];
+    sprite["type"]="Object";
+    sprite["sprite"]={{"asset",sprite.at("asset")},{"orientation",sprite.at("orientation")}};
+    sprite.erase("asset");
+    sprite.erase("orientation");
+    sprite["collider"]=true;
+    sprite["lightSource"]={{"offsetX",8},{"offsetY",-12},{"radius",40},{"intensity",.7}};
+    const auto withSprite=cn::loadMap2D(project,spriteScene);
+    require(withSprite.sprites.front().bounds.y==36 && !cn::canWalk(withSprite,{70,69,5,5}),
+            "Converting furniture to Sprite must preserve the art offset and the rotated collider");
+    require(withSprite.lights.size()==1 && withSprite.lights.front().id=="chair" &&
+            withSprite.lights.front().emitter.center.x==72 && withSprite.lights.front().emitter.center.y==36,
+            "A Sprite light must use local offsets and the owning object ID");
+    auto safeLightTest=spriteScene;
+    safeLightTest["children"][0]["lightSource"].update(Json{
+        {"combatSafe",true},{"safeWidth",20},{"safeHeight",8},{"safeOffsetX",30},
+        {"enabledWhen",{{"scope","game"},{"name","restored"}}}
+    });
+    auto safeWorld=cn::loadMap2D(project,safeLightTest);
+    cn::applyLightConditions(safeWorld,{{"restored",false}},Json::object());
+    require(!cn::combatSafeAt(safeWorld,{102,36}),"A dark restoration area must provide no protection");
+    cn::applyLightConditions(safeWorld,{{"restored",true}},Json::object());
+    require(cn::combatSafeAt(safeWorld,{102,36}) && !cn::combatSafeAt(safeWorld,{72,36}) &&
+            safeWorld.lights.front().emitter.center.x==72,
+            "A restored area must use its own bounds and leave the emitter position intact");
+    const auto withoutSprite=cn::loadMap2D(project,spriteScene,"chair");
+    require(withoutSprite.lights.empty() && withoutSprite.sprites.empty() && cn::canWalk(withoutSprite,{70,69,5,5}),
+            "The drag backdrop must omit the Sprite, light and collision together");
+    const auto spritePath=directory/"sprite-test.scene";
+    cn::writeJson(spritePath,spriteScene);
+    cn::Document doc(spritePath);
+    doc.change([](Json& scene){ cn::studio::setObjectPosition(scene["children"][0],80.,48.); });
+    const auto movedSprite=cn::loadMap2D(project,doc.data);
+    require(movedSprite.sprites.front().bounds.x==80 && movedSprite.lights.front().emitter.center.x==88 &&
+            cn::canWalk(movedSprite,{70,69,5,5}) && !cn::canWalk(movedSprite,{86,69,5,5}),
+            "A move must update the Sprite position, light and collider consistently");
+    require(doc.undo() && doc.data==spriteScene && doc.redo(),"Sprite moves must support undo and redo");
+    doc.save();
+    const auto savedSprite=cn::loadMap2D(project,cn::readJson(spritePath));
+    require(savedSprite.lights.front().emitter.center.x==88 && !cn::canWalk(savedSprite,{86,69,5,5}),
+            "Player's disk loader must reconstruct the same light and collision as Studio");
+    sprite["health"]={{"max",2}};
+    require(cn::canWalk(cn::loadMap2D(project,spriteScene),{70,69,5,5}),
+            "A live actor's collision is owned by CombatWorld, not left at its authored spawn point");
+    sprite["health"]["enabled"]=false;
+    require(!cn::canWalk(cn::loadMap2D(project,spriteScene),{70,69,5,5}),
+            "A disabled Health component must preserve static furniture collision");
+    sprite.erase("health");
+    sprite["collider"]=false;
+    const auto noCollider=cn::loadMap2D(project,spriteScene);
+    require(cn::canWalk(noCollider,{70,69,5,5}) && noCollider.lights.size()==1,
+            "Removing collision must preserve other Object components");
+    const auto movingWithSnap=cn::studio::movingObject(withSprite,sprite);
+    require(cn::studio::snapsToGrid(sprite) && movingWithSnap.snap==cn::studio::MoveObject::Snap::TileOrigin,
+            "An Object with Sprite must snap to tiles by default");
+    const auto tile=cn::studio::movePosition(withoutSprite,movingWithSnap,81.25,49.5);
+    require(tile.problem.empty() && tile.position.x==80 && tile.position.y==48,"Snap uses the tile grid");
+    sprite["snapToGrid"]=false;
+    const auto free=cn::studio::movePosition(withoutSprite,cn::studio::movingObject(withSprite,sprite),81.25,49.5);
+    require(free.problem.empty() && free.position.x==81.25f && free.position.y==49.5f,
+            "Disabled snap preserves subpixel Sprite coordinates");
+    sprite.erase("sprite");
+    const auto plainObject=cn::loadMap2D(project,spriteScene);
+    require(plainObject.sprites.empty() && plainObject.lights.size()==1 &&
+            plainObject.lights.front().emitter.center.x==72,
+            "An Object without a Sprite can still emit light");
+    sprite.erase("snapToGrid");
+    sprite["x"]=64.375;
+    sprite["y"]=48.75;
+    sprite["lightSource"]["shadow_origin_y"]=-5.5;
+    const auto lightMap=cn::loadMap2D(project,spriteScene);
+    const auto& source=lightMap.lights.front().emitter;
+    require(!cn::studio::snapsToGrid(sprite) && source.center.x==72.375f &&
+            source.center.y==36.75f && source.shadowOrigin.y==43.25f,
+            "A Light Source keeps fractional world placement and its local shadow origin");
+
     for (const auto& [id, surface] : {std::pair{"rug","floor"},std::pair{"decal","wall"},std::pair{"lamp","ceiling"}}) {
         const auto definition=Json{{"placement",surface},{"solid",false},{"footprint",{1,1}},
             {"views",{{"front",{{"image","front.png"}}}}}};
@@ -105,6 +221,31 @@ void importedAssets(const cn::fs::path& directory) {
     const auto clear=cn::loadMap2D(project,node,"lamp");
     const auto ceiling=cn::studio::nearestFurniturePosition(clear,Kind::Ceiling,{1,1},{64,48},true);
     require(ceiling && ceiling->x==64 && ceiling->y==48,"A ceiling object can be placed above furniture");
+    auto open=clear;
+    open.back.front().cells[12]=0;
+    require(cn::studio::nearestFurniturePosition(open,Kind::Ceiling,{1,1},{64,16},true)->y==16,
+            "Ceiling overlays may cover an empty cell");
+    const auto typed=Json{{"type","Object"},{"id","typed"},{"x",96},{"y",48},{"collider",true},
+                          {"sprite",{{"asset","front.png"},{"placement","ceiling-overlay"}}}};
+    node["children"].push_back(typed);
+    const auto typedMap=cn::loadMap2D(project,node);
+    const auto& overlay=typedMap.sprites.back();
+    require(overlay.cover && overlay.plane==Plane::Ceiling && overlay.coveredOpacity==.5f &&
+            cn::canWalk(typedMap,{100,51,4,4}),"Ceiling sprites must cover the actor without blocking walking");
+    auto& role=node["children"].back()["sprite"]["placement"];
+    role="floor-decor";
+    const auto decor=cn::loadMap2D(project,node);
+    require(cn::canWalk(decor,{100,51,4,4}) && decor.sprites.back().plane==Plane::Surface,
+            "Typed Floor Decor must ignore a pre-existing collider and draw below actors");
+    role="wall-decor";
+    const auto wallDecor=cn::loadMap2D(project,node);
+    require(wallDecor.furniture.at("typed").surface=="wall" && cn::canWalk(wallDecor,{100,51,4,4}),
+            "Typed Wall Decor must use a wall anchor and remain walkable");
+    role="furniture";
+    node["children"].back()["collider"]=false;
+    require(!cn::canWalk(cn::loadMap2D(project,node),{100,51,4,4}),
+            "Typed Furniture must block walking even if the old collider flag was off");
+
     auto legacy=cn::readJson(directory/"rug.furniture");
     legacy["footprint"]={0.875,0.75};
     const auto legacySize=cn::furnitureCells(legacy,"front");
@@ -161,7 +302,38 @@ int main(int argc, char** argv) {
         map.lights.front().enabled = false;
         frame();
         require(sample(surface.get(),56,48).r <= 26, "Disabling a light should leave only the ambient value");
+        auto& lamp=map.lights.front();
+        lamp.enabledWhen=cn::VariableRef{cn::VariableRef::Scope::Game,"power"};
+        cn::studio::applyPlacementVariables(map,{{"power",true}},cn::Json::object());
+        require(!lamp.active() && !lamp.enabled,"A matching condition must not override a disabled light");
+        lamp.enabled=true;
+        cn::studio::applyPlacementVariables(map,{{"power",false}},cn::Json::object());
+        require(!lamp.active() && lamp.enabled,"A failed condition must not change the enabled setting");
+        cn::applyLightConditions(map,{{"power",true}},cn::Json::object());
+        require(lamp.active(),"A condition becoming true must reactivate an enabled light");
+        lamp.enabled=false;
+        map.lights.push_back(cn::readMapLight({{"id","spot"},{"shape","spot"},{"angle",0},{"x",36},{"y",48},
+            {"radius",105},{"edge_softness",0},{"castsShadows",false}}));
+        frame();
+        const auto hardBeam=sample(surface.get(),120,48).r;
+        map.lights.back().emitter.edgeSoftness=100;
+        frame();
+        const auto softBeam=sample(surface.get(),120,48).r;
+        require(hardBeam>softBeam+40 && softBeam>map.ambient.r,
+                "A spotlight must use its authored falloff independently of the default flashlight");
+        map.lights.pop_back();
         map.drawPlayer=false;
+        map.wallReceivers.push_back({{32,20,16,16},{32,130,16,1},cn::WallSide::South,.7f,.5f});
+        frame();
+        const auto unlitWall=sample(surface.get(),40,28);
+        require(unlitWall.r==map.ambient.r,"A wall must receive ambient light only once");
+        map.lights.push_back(cn::readMapLight({{"id","offscreen"},{"x",40},{"y",134},{"radius",12},
+            {"color","#FF0000"},{"intensity",1.f},{"softness",0}}));
+        frame();
+        require(sample(surface.get(),40,28).r>unlitWall.r+20 && sample(surface.get(),50,28).r==map.ambient.r,
+                "A visible facade must sample direct light even if its foot is below the view");
+        map.lights.pop_back();
+        map.wallReceivers.clear();
         map.placeholders.push_back({{100,10,10,10},8,"prop"});
         world.draw(renderer.get(),map,{{0,0},160,96,1.f,cn::allLayers},{12,84},{1,0},false);
         SDL_RenderPresent(renderer.get());
@@ -177,6 +349,29 @@ int main(int argc, char** argv) {
         require(!cn::canWalk(map,{71,39,8,8}),"Render masks must leave gameplay collision intact");
         require(argc==3,"Expected starter and scratch project paths");
         importedAssets(argv[2]);
+        wallReceivers(argv[2]);
+        const unsigned char png[]={
+            137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
+            0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,
+            68,174,66,96,130};
+        const auto overlayArt=cn::fs::path(argv[2])/"test-overlay.png";
+        cn::writeText(overlayArt,{reinterpret_cast<const char*>(png),sizeof(png)});
+        cn::Map2D ceiling;
+        ceiling.columns=10;
+        ceiling.rows=6;
+        ceiling.floor={0,0,0,255};
+        ceiling.sprites.push_back({{48,32,32,32},overlayArt,0,{},false,"beam",0,cn::MapSprite::Plane::Ceiling,
+                                   SDL_FRect{48,32,32,32},.5f});
+        ceiling.sprites.push_back({{96,32,16,16},overlayArt,0,{},false,"uncovered",0,cn::MapSprite::Plane::Ceiling});
+        world.draw(renderer.get(),ceiling,{{0,0},160,96},{12,84},{1,0},false);
+        SDL_RenderPresent(renderer.get());
+        const auto opaque=sample(surface.get(),52,38);
+        world.draw(renderer.get(),ceiling,{{0,0},160,96},{64,48},{1,0},false);
+        SDL_RenderPresent(renderer.get());
+        const auto faded=sample(surface.get(),52,38);
+        require(opaque.r==255 && faded.r>100 && faded.r<150 && sample(surface.get(),99,36).r==255,
+                "Ceiling overlays must fade under the player without changing shared textures");
+
         const auto project=cn::Project::open(argv[1]);
         const auto scene=cn::readJson(project.scenePath("interactions"));
         const auto* mapNode=cn::findMap2D(scene.at("objects"));

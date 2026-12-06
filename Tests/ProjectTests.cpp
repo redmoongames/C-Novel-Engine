@@ -3,6 +3,8 @@
 #include "Core/ProjectDirectory.hpp"
 #include "Core/ProjectCatalog.hpp"
 #include "Core/Interface.hpp"
+#include "Core/Gameplay.hpp"
+#include "Core/Inventory.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -12,11 +14,45 @@ namespace {
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+void checkInventory() {
+    using namespace cn;
+    ItemCatalog items;
+    items.items.emplace("lamp",ItemDefinition{"Lamp","","",ItemEffect::Lamp});
+    items.items.emplace("flashlight",ItemDefinition{"Flashlight","","",ItemEffect::Flashlight});
+    ItemDefinition meal{"Meal","","",ItemEffect::Heal};
+    meal.stackLimit=meal.carryLimit=3;
+    items.items.emplace("meal",meal);
+    Inventory bag;
+    require(bag.collect(items,{"lamp"},"room","first") && bag.collect(items,{"flashlight"},"room","second"),
+            "Equipment should be placed in free carried slots");
+    require(!bag.move(items,0,Inventory::head) && bag.move(items,0,Inventory::hand) &&
+            bag.move(items,1,Inventory::head),"A lamp needs the hand while a flashlight can use the head");
+    require(!bag.move(items,Inventory::hand,Inventory::head),
+            "A swap must check the equipment rules in both directions");
+    require(bag.collect(items,{"meal",2},"room","food") &&
+            bag.collect(items,{"meal"},"other","food"),"Stacks should combine while pickup IDs are scoped to scenes");
+    const auto full=bag.save();
+    require(!bag.collect(items,{"meal"},"room","extra") && bag.save()==full,
+            "A rejected pickup must change neither the stack nor the collected items");
+    bag.consume(0);
+    bag.toggleLights();
+    const auto restored=Inventory::restore(items,bag.save());
+    require(restored.save()==bag.save() && restored.picked("room","food") && restored.slot(0).count==2 &&
+            !restored.lightsOn(),"Save and restore must retain equipment, consumables, pickups and light mode");
+    auto invalid=bag.save();
+    invalid["slots"][Inventory::head]={{"item","lamp"},{"count",1}};
+    bool refused=false;
+    try { Inventory::restore(items,invalid); }
+    catch (const std::exception&) { refused=true; }
+    require(refused,"A saved lamp in the head slot must be rejected");
+}
 }
 
 int main(int argc,char** argv) {
     try {
         require(argc==3,"Expected starter and scratch paths");
+        checkInventory();
         const auto starter=cn::Project::open(argv[1]);
         require(starter.validate().empty(),"Starter must validate");
         const auto scratch=cn::fs::absolute(argv[2]);
@@ -78,6 +114,19 @@ int main(int argc,char** argv) {
                 "Legacy objects must receive intact tag and layer defaults");
         require(project.startupScene()=="start","Expected menu entry");
         require(project.validate().empty(),"New project must validate");
+        const auto interactionPath=project.scenePath("interactions");
+        const auto interactionScene=cn::readJson(interactionPath);
+        auto missingTargetScene=interactionScene;
+        auto* radio=cn::findNode(missingTargetScene.at("objects"),"radio");
+        radio->at("on_interaction")=cn::Json::array({{{"type","load_scene"},{"target","missing-destination"}}});
+        cn::writeJson(interactionPath,missingTargetScene);
+        const auto transitionIssues=project.validate();
+        require(transitionIssues.size()==1 &&
+                transitionIssues.front().at("path")==project.data.at("scenes").at("interactions") &&
+                transitionIssues.front().at("message").get<std::string>().find(
+                    "Unknown interaction target missing-destination on radio (on_interaction)")!=std::string::npos,
+                "Project validation must identify the scene, object and event of a missing transition");
+        cn::writeJson(interactionPath,interactionScene);
         cn::Document doc(project.scenePath("mansion"));
         doc.change([](cn::Json& data) {data["name"]="Edited";});
         require(doc.dirty(),"Changing a scene should mark it dirty");
@@ -98,6 +147,23 @@ int main(int argc,char** argv) {
         const auto cells = cn::wallCells({{"width",3},{"height",2},{"walls",{{0,0,3,1}}}},
                                          {{"1",false},{"4",true}});
         require(cells==std::vector<std::uint8_t>({1,0,1,0,1,0}),"Scene wall edits must override the map");
+        cn::Json sprite={{"id","telephone"},{"type","Object"},{"audioSource",{{"asset","Assets/SFX/tap.wav"}}},
+                         {"on_interaction",cn::Json::array({{{"type","play_audio"}}})}};
+        const auto spriteActions=cn::readInteraction(sprite,cn::Json::object(),cn::Json::object());
+        require(spriteActions.size()==1 && spriteActions.front().kind==cn::InteractionAction::Kind::PlayAudio &&
+                spriteActions.front().target=="telephone","A legacy Play Audio action should address its own Object");
+        const auto defaults=cn::readAudioSource(sprite);
+        require(defaults && defaults->enabled && !defaults->loop && !defaults->playOnAwake,
+                "An existing Audio Source must default to manual playback once");
+        sprite["on_interaction"].push_back({{"type","set_audio_enabled"},{"target","telephone"},{"value",false}});
+        const auto disable=cn::readInteraction(sprite,cn::Json::object(),cn::Json::object()).back();
+        require(disable.kind==cn::InteractionAction::Kind::SetAudioEnabled && disable.value==false,
+                "Interaction must be able to disable its own Audio Source");
+        sprite.erase("audioSource");
+        bool missingAudio=false;
+        try { cn::readInteraction(sprite,cn::Json::object(),cn::Json::object()); }
+        catch (const std::exception&) { missingAudio=true; }
+        require(missingAudio,"Play Audio must require a configured Audio Source");
         const auto ui=project.asset("Assets/UI/main-menu.rml");
         require(!cn::interfaceButtons(ui).empty(),"Starter menu must expose button IDs");
         cn::setInterfaceAction(ui,"new-game","on_click","command game.start mansion");

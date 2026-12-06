@@ -1,0 +1,16 @@
+<rml version="2" role="rpg" input="overlay">
+  <head>
+    <title>RPG HUD</title>
+    <link type="text/rcss" href="game-ui.rcss" />
+  </head>
+  <body data-model="ui" class="hud">
+    <div id="hud-bar" class="hud-bar">
+      <div id="counters" class="counters" data-if="has_lives || has_orbs">
+        <span id="hearts" data-if="has_lives">Lives {{ lives }}</span>
+        <span id="orbs" data-if="has_orbs">Orbs {{ orbs }}</span>
+      </div>
+      <button id="menu" data-action="load_scene start">Menu</button>
+    </div>
+    <p id="controls" class="controls">WASD / arrows to move · E to interact · R for radio</p>
+  </body>
+</rml>

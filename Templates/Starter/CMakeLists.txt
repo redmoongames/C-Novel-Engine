@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 project(CNovelsGame LANGUAGES C CXX)
 
-set(CNE_ROOT "" CACHE PATH "C-Novel Engine source directory")
+set(CNE_ROOT "" CACHE PATH "C-Novel-Studio source directory")
 if(NOT EXISTS "${CNE_ROOT}/CMakeLists.txt")
-  message(FATAL_ERROR "Pass -DCNE_ROOT=/path/to/C-Novel-Engine")
+  message(FATAL_ERROR "Pass -DCNE_ROOT=/path/to/engine-source")
 endif()
 set(CNE_ENTRY "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp" CACHE FILEPATH "Game entry")
 set(CNE_LOCKED_PROJECT "" CACHE PATH "Optional external compatibility project")

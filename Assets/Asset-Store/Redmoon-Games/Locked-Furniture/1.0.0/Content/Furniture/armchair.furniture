@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "name": "Продавленное кресло",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/armchair/front.png",
+      "width": 32,
+      "height": 45,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -13
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        32,
+        45
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/armchair/side.png",
+      "width": 32,
+      "height": 45,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -13
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        32,
+        45
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/armchair/side.png",
+      "width": 32,
+      "height": 45,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -13
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        32,
+        45
+      ]
+    }
+  }
+}

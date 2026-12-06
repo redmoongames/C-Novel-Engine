@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "name": "Выпавший ящик",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/drawer/front.png",
+      "width": 16,
+      "height": 21,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -5
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        21
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/drawer/side.png",
+      "width": 16,
+      "height": 21,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -5
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        21
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Props/Sprites/objects/drawer/side.png",
+      "width": 16,
+      "height": 21,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -5
+      ],
+      "spriteRegion": [
+        0,
+        0,
+        16,
+        21
+      ]
+    }
+  }
+}

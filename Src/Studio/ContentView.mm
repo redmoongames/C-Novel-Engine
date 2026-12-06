@@ -300,13 +300,13 @@ void alertError(const std::exception& error) {
         if (_entries.numberOfItems>0) [_entries selectItemAtIndex:std::clamp<NSInteger>(index,0,_entries.numberOfItems-1)];
         _dialogueBox=NSMakeRect(14,168,452,89);
         if (!_layout.empty()) {
-            const auto elements=cn::interfaceElements(_layout);
+            const auto elements=cn::interfaceElements(_layout,cn::novelUiRole(novelMode));
             if (!elements.empty()) _dialogueBox=rect(elements.front().bounds);
         }
         [self entryChanged:nil];
         if (_lines.numberOfItems>0) [_lines selectItemAtIndex:std::clamp<NSInteger>(oldLine,0,_lines.numberOfItems-1)];
     } else {
-        _elements=cn::interfaceElements(file);
+        _elements=cn::interfaceElements(file,cn::UiRole::Rpg);
         _entries.hidden=NO;
         auto images=[NSMutableArray array];
         auto captions=[NSMutableArray<NSString*> array];

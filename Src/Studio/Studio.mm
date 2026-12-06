@@ -12,15 +12,19 @@
 #include "Core/Interface.hpp"
 #include "World/Map2D.hpp"
 #include "Studio/MapPlacement.hpp"
+#include "Studio/SceneEditing.hpp"
 #include "stb_image.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 using cn::Json;
@@ -244,6 +248,12 @@ NSString* actionTitle(const Json& action) {
     const auto kind=action.at("type").get<std::string>();
     if (kind=="set_variable") return [NSString stringWithFormat:@"%@ = %@",variableTitle(action.at("variable")),ns(action.at("value").dump())];
     if (kind=="toggle_variable") return [NSString stringWithFormat:@"Переключить %@",variableTitle(action.at("variable"))];
+    if (kind=="play_audio" || kind=="stop_audio" || kind=="set_audio_enabled") {
+        NSString* title=kind=="play_audio"?@"Воспроизвести Audio Source":kind=="stop_audio"?@"Остановить Audio Source":
+            action.at("value").get<bool>()?@"Включить Audio Source":@"Выключить Audio Source";
+        if (action.contains("target")) return [NSString stringWithFormat:@"%@ · %@",title,ns(action.at("target"))];
+        return title;
+    }
     NSString* verb=kind=="start_novel"?@"Новелла":kind=="load_scene"?@"Сцена":@"Свет";
     return [NSString stringWithFormat:@"%@ · %@",verb,ns(action.at("target"))];
 }
@@ -405,14 +415,6 @@ void setObjectPreview(NSImageView* preview,const ObjectSprite& sprite) {
     preview.image=objectThumbnail(sprite) ?: [NSImage imageWithSystemSymbolName:@"shippingbox" accessibilityDescription:@"Объект"];
 }
 
-std::string libraryOrientation(const cn::Project& project,const Json& definition) {
-    const auto orientation=definition.value("defaultView",std::string{"front"});
-    const auto& view=definition.at("views").at(orientation);
-    cn::furnitureCells(definition,orientation);
-    if (!fs::is_regular_file(project.asset(view.at("image").get<std::string>())))
-        throw std::runtime_error("Спрайт объекта не найден");
-    return orientation;
-}
 
 std::vector<ObjectLibraryEntry> objectLibrary(const cn::Project& project) {
     std::vector<ObjectLibraryEntry> entries;
@@ -424,7 +426,7 @@ std::vector<ObjectLibraryEntry> objectLibrary(const cn::Project& project) {
             try {
                 const auto relative=path.lexically_relative(project.root()).generic_string();
                 const auto definition=cn::readJson(project.asset(relative));
-                const auto key=libraryOrientation(project,definition);
+                const auto key=cn::studio::furnitureOrientation(project,definition);
                 const auto& frame=definition.at("views").at(key);
                 entries.push_back({relative,definition.value("name",path.stem().string()),cn::furnitureKind(definition),
                     cn::furnitureCells(definition,key),{project.asset(frame.at("image")),frame}});
@@ -514,7 +516,8 @@ ObjectImport importObjectAsset(const cn::Project& project,const fs::path& file) 
     return {relativeFile,target};
 }
 
-std::optional<cn::LayerMask> chooseLayerMask(NSString* title,const cn::ObjectMetadata& metadata,cn::LayerMask current) {
+std::optional<cn::LayerMask> chooseLayerMask(NSString* title,const cn::ObjectMetadata& metadata,cn::LayerMask current,
+                                            cn::LayerMask mixed=0,cn::LayerMask* changes=nullptr) {
     auto columns= [NSMutableArray<NSView*> array];
     auto checkboxes=[NSMutableArray<NSButton*> array];
     auto list=[NSMutableArray<NSView*> array];
@@ -522,7 +525,9 @@ std::optional<cn::LayerMask> chooseLayerMask(NSString* title,const cn::ObjectMet
         if (metadata.layers[slot].empty()) continue;
         auto checkbox=[NSButton checkboxWithTitle:ns(metadata.layers[slot]) target:nil action:nil];
         checkbox.tag=slot;
-        checkbox.state=current&cn::layerBit(slot)?NSControlStateValueOn:NSControlStateValueOff;
+        const auto bit=cn::layerBit(slot);
+        checkbox.allowsMixedState=(mixed&bit)!=0;
+        checkbox.state=(mixed&bit)?NSControlStateValueMixed:(current&bit)?NSControlStateValueOn:NSControlStateValueOff;
         [checkboxes addObject:checkbox];
         [list addObject:checkbox];
         if (list.count==10) {
@@ -541,7 +546,10 @@ std::optional<cn::LayerMask> chooseLayerMask(NSString* title,const cn::ObjectMet
     if ([alert runModal]!=NSAlertFirstButtonReturn) return std::nullopt;
     for (NSButton* checkbox in checkboxes) {
         const auto bit=cn::layerBit(int(checkbox.tag));
-        if (checkbox.state==NSControlStateValueOn) current|=bit;
+        if (checkbox.state==NSControlStateValueMixed) continue;
+        const bool enabled=checkbox.state==NSControlStateValueOn;
+        if (changes && ((mixed&bit) || enabled!=bool(current&bit))) *changes|=bit;
+        if (enabled) current|=bit;
         else current&=~bit;
     }
     return current;
@@ -1095,6 +1103,126 @@ std::string tabScene(std::string_view tab) {
 }
 @end
 
+@interface CNLightSample : NSView
+- (void)showLight:(const cn::SceneLight&)light;
+@end
+
+@implementation CNLightSample {
+    std::optional<cn::SceneLight> _light;
+    std::unique_ptr<SDL_Surface,std::integral_constant<decltype(&SDL_DestroySurface),&SDL_DestroySurface>> _surface;
+    std::unique_ptr<SDL_Renderer,std::integral_constant<decltype(&SDL_DestroyRenderer),&SDL_DestroyRenderer>> _renderer;
+    cn::SceneLighting _lighting;
+    NSImage* _image;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (void)showLight:(const cn::SceneLight&)light {
+    _light=light;
+    _image=nil;
+    [self setNeedsDisplay:YES];
+}
+
+- (NSImage*)raster {
+    if (!_light) return nil;
+    constexpr int width=224,height=106,tile=12;
+    if (!_renderer) {
+        _surface.reset(SDL_CreateSurface(width,height,SDL_PIXELFORMAT_RGBA32));
+        if (!_surface) return nil;
+        _renderer.reset(SDL_CreateSoftwareRenderer(_surface.get()));
+        if (!_renderer) return nil;
+    }
+    SDL_SetRenderDrawColor(_renderer.get(),103,105,109,255);
+    SDL_RenderClear(_renderer.get());
+    for (int y=0;y<height;y+=tile) for (int x=0;x<width;x+=tile) {
+        const auto shade=Uint8((x/tile+y/tile)%2?169:151);
+        const SDL_FRect rect{float(x+1),float(y+1),tile-1.f,tile-1.f};
+        SDL_SetRenderDrawColor(_renderer.get(),shade,shade,shade,255);
+        SDL_RenderFillRect(_renderer.get(),&rect);
+    }
+    auto light=*_light;
+    const auto scale=std::min({.55f,(width-24.f)/(2*light.radius.x),(height-14.f)/(2*light.radius.y)});
+    const SDL_FPoint anchor{width*.5f,height*.5f};
+    const auto origin=light.shadowOrigin;
+    const auto center=light.center;
+    light.center=anchor;
+    light.shadowOrigin={anchor.x+(origin.x-center.x)*scale,anchor.y+(origin.y-center.y)*scale};
+    light.radius={light.radius.x*scale,light.radius.y*scale};
+    light.softness*=scale;
+    const SDL_FRect obstacle{anchor.x+light.radius.x*.42f,anchor.y-light.radius.y*.44f,6,light.radius.y*.88f};
+    SDL_SetRenderDrawColor(_renderer.get(),95,95,95,255);
+    SDL_RenderFillRect(_renderer.get(),&obstacle);
+    _lighting.clear();
+    _lighting.add_occluder(obstacle);
+    _lighting.add_light(light);
+    if (!_lighting.apply(_renderer.get(),width,height,{47,47,49,255})) return nil;
+    SDL_RenderPresent(_renderer.get());
+    auto bitmap=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr pixelsWide:width pixelsHigh:height
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+        bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:0 bitsPerPixel:32];
+    if (!bitmap.bitmapData) return nil;
+    for (int row=0;row<height;++row) {
+        std::memcpy(bitmap.bitmapData+row*bitmap.bytesPerRow,
+                    static_cast<const unsigned char*>(_surface->pixels)+row*_surface->pitch,width*4);
+    }
+    auto image=[[NSImage alloc] initWithSize:NSMakeSize(width,height)];
+    [image addRepresentation:bitmap];
+    return image;
+}
+
+- (void)drawRect:(NSRect)dirty {
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(self.bounds);
+    [cn::studio::color(cn::studio::Surface::Field) setFill];
+    NSRectFill(NSIntersectionRect(dirty,self.bounds));
+    if (!_image) _image=[self raster];
+    if (!_image) { [NSGraphicsContext restoreGraphicsState]; return; }
+    const auto scale=std::min(NSWidth(self.bounds)/_image.size.width,NSHeight(self.bounds)/_image.size.height);
+    const auto size=NSMakeSize(_image.size.width*scale,_image.size.height*scale);
+    [_image drawInRect:NSMakeRect(NSMidX(self.bounds)-size.width/2,NSMidY(self.bounds)-size.height/2,size.width,size.height)
+        fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+@interface CNLightSlider : NSSlider
+@property(readonly,getter=isTrackingGesture) BOOL trackingGesture;
+@end
+@implementation CNLightSlider
+- (void)mouseDown:(NSEvent*)event {
+    _trackingGesture=YES;
+    [super mouseDown:event];
+    _trackingGesture=NO;
+    [NSApp sendAction:self.action to:self.target from:self];
+}
+@end
+
+namespace {
+struct BatchNumber {
+    double minimum, maximum, scale=1.;
+    bool integer=false;
+};
+
+struct BatchFacings {
+    std::vector<std::string> keys, values;
+};
+
+struct BatchInput {
+    __strong NSControl* control;
+    std::string key;
+    std::optional<Json> common;
+    std::optional<BatchNumber> numeric;
+    std::vector<Json> options;
+};
+
+std::optional<Json> sharedSelectionValue(const std::vector<const Json*>& nodes,const auto& read) {
+    if (nodes.empty()) return std::nullopt;
+    const auto first=read(*nodes.front());
+    for (auto node : nodes)
+        if (read(*node)!=first) return std::nullopt;
+    return first;
+}
+}
+
 @interface CNStudio : NSObject <NSApplicationDelegate,NSWindowDelegate,NSOutlineViewDelegate,NSOutlineViewDataSource,NSTableViewDelegate,NSTableViewDataSource,NSSplitViewDelegate>
 @end
 
@@ -1126,6 +1254,11 @@ std::string tabScene(std::string_view tab) {
     CNItem* _treeRoot;
     CNMapView* _map;
     NSStackView* _inspector;
+    CNLightSample* _lightSample;
+    NSColorWell* _lightColorWell;
+    NSColorSampler* _lightSampler;
+    CNLightSlider *_intensitySlider,*_falloffSlider;
+    NSStackView *_lightAngleRow,*_lightShadowRow;
     CNObjectDropView* _objectDropView;
     NSTextField *_nameField,*_assetField,*_layoutField,*_xField,*_yField,*_widthField,*_heightField;
     NSButton *_enabled,*_editorVisible,*_editorLocked;
@@ -1134,10 +1267,15 @@ std::string tabScene(std::string_view tab) {
     NSPopUpButton *_lightShape,*_furnitureView,*_doorSize,*_doorAxis,*_doorBinding;
     NSPopUpButton *_tagField,*_objectLayerField,*_playerFacing;
     cn::LayerMask _visibleLayers;
+    NSTextField *_objectLightX,*_objectLightY,*_audioSourceField,*_audioVolume,*_audioRange;
+    NSButton *_snapToGrid,*_objectLightEnabled,*_audioEnabled,*_audioAutoplay,*_audioLoop,*_audioWhenValue;
+    NSPopUpButton* _audioCondition;
+    std::vector<Json> _audioRefs;
     NSTextField* _doorOpenAsset;
     NSButton* _doorStartsOpen;
     std::vector<Json> _doorRefs;
     std::vector<std::string> _furnitureViews;
+    std::vector<BatchInput> _batchInputs;
     NSMutableDictionary<NSString*,NSString*>* _furnitureNames;
     NSSearchField* _search;
     NSTableView *_folders,*_assets;
@@ -1168,7 +1306,7 @@ std::string tabScene(std::string_view tab) {
     _window=[[CNStudioWindow alloc] initWithContentRect:NSMakeRect(0,0,1240,805)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
-    _window.title=@"C-Novel Engine";
+    _window.title=@"C-Novel-Studio";
     _window.minSize=NSMakeSize(865,620);
     _window.delegate=self;
     _window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -1220,12 +1358,14 @@ std::string tabScene(std::string_view tab) {
         root.submenu=menu;
         for (NSArray<NSString*>* row in rows) {
             NSMenuItem* item=[[NSMenuItem alloc] initWithTitle:row[0] action:NSSelectorFromString(row[1]) keyEquivalent:row[2]];
-            if ([row[1] isEqualToString:@"terminate:"]) item.target=NSApp;
+            if ([row[1] isEqualToString:@"terminate:"] || [row[1] isEqualToString:@"orderFrontStandardAboutPanel:"])
+                item.target=NSApp;
             else if (![@[@"cut:",@"copy:",@"paste:",@"selectAll:"] containsObject:row[1]]) item.target=self;
             [menu addItem:item];
         }
     };
-    add(@"C-Novel Engine", @[@[@"Настройки…",@"preferences:",@","],@[@"Quit C-Novel Engine",@"terminate:",@"q"]]);
+    add(@"C-Novel-Studio", @[@[@"О программе C-Novel-Studio",@"orderFrontStandardAboutPanel:",@""],
+        @[@"Настройки…",@"preferences:",@","],@[@"Quit C-Novel-Studio",@"terminate:",@"q"]]);
     add(@"File", @[@[@"Create New Project…",@"newProject:",@"n"],@[@"Open Project…",@"chooseProject:",@"o"],
         @[@"Save Scene",@"save:",@"s"],@[@"Close Scene",@"closeScene:",@"w"],@[@"Project Settings…",@"projectSettings:",@""],@[@"Теги и слои…",@"editObjectMetadata:",@""],@[@"Переменные игры…",@"editGameVariables:",@""],
         @[@"Build Project…",@"build:",@"b"],@[@"Close Project",@"closeProject:",@""]]);
@@ -1363,7 +1503,7 @@ std::string tabScene(std::string_view tab) {
     auto text=ns(error.what());
     [self report:text];
     auto alert=[NSAlert new];
-    alert.messageText=@"C-Novel Engine";
+    alert.messageText=@"C-Novel-Studio";
     alert.informativeText=text;
     [alert runModal];
 }
@@ -1376,7 +1516,7 @@ std::string tabScene(std::string_view tab) {
     _start.wantsLayer=YES;
     _start.layer.backgroundColor=_window.backgroundColor.CGColor;
 
-    auto heading=label(@"C-Novel Engine",32,YES);
+    auto heading=label(@"C-Novel-Studio",32,YES);
     auto title=label(@"Проекты",16,YES);
     auto create=button(@"Создать проект…",self,@selector(newProject:));
     create.layer.backgroundColor=color(Surface::Selection).CGColor;
@@ -1458,7 +1598,7 @@ std::string tabScene(std::string_view tab) {
     _startDateFormat=[NSDateFormatter new];
     _startDateFormat.locale=[NSLocale localeWithLocaleIdentifier:@"ru_RU"];
     _startDateFormat.dateStyle=NSDateFormatterMediumStyle;
-    _window.title=@"C-Novel Engine";
+    _window.title=@"C-Novel-Studio";
     _window.contentView=_start;
     [self reloadStartProjects];
     [_window makeFirstResponder:_startTable];
@@ -1633,7 +1773,7 @@ std::string tabScene(std::string_view tab) {
     _editor.wantsLayer=YES;
     _editor.layer.backgroundColor=_window.backgroundColor.CGColor;
     _window.contentView=_editor;
-    _window.title=[@"C-Novel Engine — " stringByAppendingString:ns(_project->name())];
+    _window.title=[@"C-Novel-Studio — " stringByAppendingString:ns(_project->name())];
     _projectTitle=label(ns(_project->name()),15,YES);
     _status=label(@"",11);
     _status.textColor=NSColor.secondaryLabelColor;
@@ -1668,6 +1808,7 @@ std::string tabScene(std::string_view tab) {
     [_workSplit addArrangedSubview:_dockViews[static_cast<std::size_t>(cn::DockArea::Bottom)]];
 
     _tree=[NSOutlineView new];
+    _tree.allowsMultipleSelection=YES;
     NSTableColumn* hierarchy=[[NSTableColumn alloc] initWithIdentifier:@"tree"];
     [_tree addTableColumn:hierarchy];
     _tree.outlineTableColumn=hierarchy;
@@ -1750,9 +1891,15 @@ std::string tabScene(std::string_view tab) {
     __weak CNStudio* weakSelf=self;
     viewport.map.onFocus=^{[weakSelf selectDockTab:sceneTab(cpp(key))];};
     viewport.map.onSelect=^(NSString* idValue){[weakSelf select:cpp(idValue)];};
+    viewport.map.onToggleSelect=^(NSString* idValue){[weakSelf toggleSelection:cpp(idValue)];};
+    viewport.map.onClearSelection=^{[weakSelf select:"scene"];};
     viewport.map.onMove=^(NSString* idValue,double x,double y){
         try { [weakSelf moveObject:cpp(idValue) x:x y:y]; }
         catch (const std::exception& error) { [weakSelf report:ns(error.what())]; }
+    };
+    viewport.map.onLightEdit=^(NSString* idValue,const Json& patch){
+        try { [weakSelf editLightOnMap:cpp(idValue) patch:patch]; }
+        catch (const std::exception& error) { [weakSelf error:error]; }
     };
     viewport.map.onTile=^(NSString* layer,NSInteger x,NSInteger y,std::uint32_t gid){[weakSelf paintTile:layer x:x y:y gid:gid];};
     viewport.map.onPaint=^(NSInteger x,NSInteger y,BOOL erase){[weakSelf paintX:x y:y erase:erase];};
@@ -2276,7 +2423,8 @@ std::string tabScene(std::string_view tab) {
     if (_treeRoot) {
         [_tree expandItem:_treeRoot];
         for (CNItem* item in _treeRoot.children) if (!oldRoot || [open containsObject:item.key]) [_tree expandItem:item];
-        [self reveal:doc->selected];
+        doc->retainExistingSelection();
+        [self revealSelection:*doc];
     }
     _refreshing=NO;
     [self updateInspector];
@@ -2299,41 +2447,93 @@ std::string tabScene(std::string_view tab) {
 }
 - (void)outlineViewSelectionDidChange:(NSNotification*)notification {
     (void)notification;
-    if (_refreshing || _tree.selectedRow<0) return;
-    auto item=(CNItem*)[_tree itemAtRow:_tree.selectedRow];
     auto doc=[self document];
-    if (!doc) return;
-    doc->selected=cpp(item.key);
+    if (_refreshing || !doc) return;
+    std::vector<std::string> ids;
+    const auto selectedRows=_tree.selectedRowIndexes;
+    for (auto index=selectedRows.firstIndex;index!=NSNotFound;index=[selectedRows indexGreaterThanIndex:index])
+        ids.push_back(cpp(((CNItem*)[_tree itemAtRow:index]).key));
+    if (ids.size()>1) std::erase(ids,std::string{"scene"});
+    if (ids.empty()) doc->selectObject("scene");
+    else {
+        const auto row=_tree.clickedRow>=0 && [selectedRows containsIndex:_tree.clickedRow]
+            ?_tree.clickedRow:_tree.selectedRow;
+        auto nativePrimary=cpp(((CNItem*)[_tree itemAtRow:row]).key);
+        auto primary=std::find(ids.begin(),ids.end(),nativePrimary);
+        if (primary==ids.end()) primary=std::find(ids.begin(),ids.end(),doc->selected);
+        if (primary==ids.end()) primary=ids.begin();
+        doc->selected=*primary;
+        ids.erase(primary);
+        doc->additionalSelected=std::move(ids);
+    }
+    if ([selectedRows containsIndex:0] && doc->selected!="scene") {
+        _refreshing=YES;
+        [self revealSelection:*doc];
+        _refreshing=NO;
+    }
     [self updateInspector];
     [self updateCanvas];
     [self writeState:YES];
 }
 
-- (BOOL)revealItem:(CNItem*)item key:(NSString*)key parents:(NSArray<CNItem*>*)parents {
+- (CNItem*)revealItem:(CNItem*)item key:(NSString*)key parents:(NSArray<CNItem*>*)parents {
     if ([item.key isEqualToString:key]) {
         for (CNItem* parent in parents) [_tree expandItem:parent];
-        const auto row=[_tree rowForItem:item];
-        if (row>=0) { [_tree selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO]; [_tree scrollRowToVisible:row]; }
-        return YES;
+        return item;
     }
     for (CNItem* child in item.children)
-        if ([self revealItem:child key:key parents:[parents arrayByAddingObject:item]]) return YES;
-    return NO;
+        if (auto match=[self revealItem:child key:key parents:[parents arrayByAddingObject:item]]) return match;
+    return nil;
 }
-- (void)reveal:(const std::string&)idName { if (_treeRoot) [self revealItem:_treeRoot key:ns(idName) parents:@[]]; }
-- (void)select:(const std::string&)idName {
-    auto doc=[self document];
-    if (!doc || (idName!="scene" && !cn::findNode(doc->data.at("objects"),idName))) return;
-    doc->selected=idName;
+- (void)revealSelection:(const cn::Document&)doc {
+    auto items=[NSMutableArray<CNItem*> array];
+    for (const auto& id : doc.selection())
+        if (auto item=[self revealItem:_treeRoot key:ns(id) parents:@[]]) [items addObject:item];
+    auto rows=[NSMutableIndexSet indexSet];
+    for (CNItem* item in items) {
+        const auto index=[_tree rowForItem:item];
+        if (index>=0) [rows addIndex:index];
+    }
+    [_tree selectRowIndexes:rows byExtendingSelection:NO];
+    const auto primary=items.count?[_tree rowForItem:items.firstObject]:-1;
+    if (primary>=0) [_tree scrollRowToVisible:primary];
+}
+- (void)selectionChanged:(const cn::Document&)doc {
     _refreshing=YES;
-    [self reveal:idName];
+    [self revealSelection:doc];
     _refreshing=NO;
     [self updateInspector];
     [self updateCanvas];
     [self writeState:YES];
 }
+- (void)select:(const std::string&)idName {
+    auto doc=[self document];
+    if (!doc || (idName!="scene" && !cn::findNode(doc->data.at("objects"),idName))) return;
+    doc->selectObject(idName);
+    [self selectionChanged:*doc];
+}
+- (void)toggleSelection:(const std::string&)idName {
+    auto doc=[self document];
+    if (!doc || !cn::findNode(doc->data.at("objects"),idName)) return;
+    if (doc->selected=="scene") doc->selectObject(idName);
+    else if (doc->selected==idName) {
+        if (doc->additionalSelected.empty()) doc->selectObject("scene");
+        else {
+            doc->selected=std::move(doc->additionalSelected.back());
+            doc->additionalSelected.pop_back();
+        }
+    } else if (std::erase(doc->additionalSelected,idName)==0) {
+        doc->additionalSelected.push_back(std::exchange(doc->selected,idName));
+    }
+    [self selectionChanged:*doc];
+}
 
 - (void)clearInspector {
+    _batchInputs.clear();
+    _lightSample=nil;
+    _lightColorWell=nil;
+    _intensitySlider=_falloffSlider=nil;
+    _lightAngleRow=_lightShadowRow=nil;
     _objectDropView=nil;
     for (NSView* view in [_inspector.arrangedSubviews copy]) { [_inspector removeArrangedSubview:view]; [view removeFromSuperview]; }
     _nameField=_assetField=_layoutField=_xField=_yField=_widthField=_heightField=nil;
@@ -2342,6 +2542,10 @@ std::string tabScene(std::string_view tab) {
     _ambient=_lightColor=_radius=_radiusY=_intensity=_angle=_shadowSoftness=_falloff=_triggerAction=nil;
     _lightShape=_furnitureView=_doorSize=_doorAxis=_doorBinding=nil;
     _tagField=_objectLayerField=_playerFacing=nil;
+    _objectLightX=_objectLightY=_audioSourceField=_audioVolume=_audioRange=nil;
+    _snapToGrid=_objectLightEnabled=_audioEnabled=_audioAutoplay=_audioLoop=_audioWhenValue=nil;
+    _audioCondition=nil;
+    _audioRefs.clear();
     _doorOpenAsset=nil;
     _doorStartsOpen=nil;
     _doorRefs.clear();
@@ -2394,16 +2598,689 @@ std::string tabScene(std::string_view tab) {
     return control;
 }
 
+- (NSTextField*)lightEntry:(NSString*)title value:(double)value {
+    auto field=[self textEntry:title value:[NSString stringWithFormat:@"%.6g",value]];
+    field.target=self;
+    field.action=@selector(editLightProperty:);
+    return field;
+}
+
+- (CNLightSlider*)lightSlider:(NSString*)title value:(double)value {
+    auto slider=[[CNLightSlider alloc] initWithFrame:NSZeroRect];
+    slider.minValue=0;
+    slider.maxValue=100;
+    slider.doubleValue=value;
+    slider.continuous=YES;
+    slider.target=self;
+    slider.action=@selector(editLightProperty:);
+    slider.accessibilityLabel=title;
+    [slider setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [slider setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    return slider;
+}
+
+- (NSStackView*)lightPercentRow:(NSString*)title slider:(CNLightSlider*)slider entry:(NSTextField*)entry {
+    auto row=stack(@[label(title,11),slider,entry,label(@"%",11)],NSUserInterfaceLayoutOrientationHorizontal);
+    row.spacing=4;
+    [entry.widthAnchor constraintEqualToConstant:43].active=YES;
+    return row;
+}
+
+- (void)buildLightInspector:(const Json&)node {
+    const auto emitter=cn::readMapLight(node).emitter;
+    _lightSample=[[CNLightSample alloc] initWithFrame:NSZeroRect];
+    _lightSample.accessibilityLabel=@"Образец текущего света";
+    [_lightSample.heightAnchor constraintEqualToConstant:100].active=YES;
+    [self field:_lightSample];
+
+    const auto shape=node.value("shape",std::string{"point"});
+    _lightShape=compactPopup(@[@"Точечный",@"Прожектор",@"Окно"],shape=="spot"?1:shape=="window"?2:0);
+    _lightShape.target=self;
+    _lightShape.action=@selector(editLightProperty:);
+    _lightShape.accessibilityLabel=@"Форма света";
+    [self field:stack(@[label(@"Форма",11),_lightShape],NSUserInterfaceLayoutOrientationHorizontal)];
+
+    _lightColor=[self textEntry:@"Цвет света HEX" value:ns(node.value("color",std::string{"#FFDDA6"}))];
+    _lightColor.target=self;
+    _lightColor.action=@selector(editLightProperty:);
+    _lightColorWell=[[NSColorWell alloc] initWithFrame:NSZeroRect];
+    _lightColorWell.target=self;
+    _lightColorWell.action=@selector(editLightProperty:);
+    _lightColorWell.continuous=NO;
+    _lightColorWell.accessibilityLabel=@"Палитра цвета света";
+    [_lightColorWell.widthAnchor constraintEqualToConstant:28].active=YES;
+    auto pipette=button(@"Пипетка",self,@selector(sampleLightColor:));
+    pipette.image=[NSImage imageWithSystemSymbolName:@"eyedropper" accessibilityDescription:nil];
+    pipette.imagePosition=NSImageLeft;
+    pipette.accessibilityLabel=@"Взять цвет с экрана";
+    pipette.toolTip=@"Выберите пиксель на экране";
+    [self field:stack(@[_lightColorWell,_lightColor,pipette],NSUserInterfaceLayoutOrientationHorizontal)];
+
+    _radius=[self lightEntry:@"Радиус X" value:emitter.radius.x];
+    _radiusY=[self lightEntry:@"Радиус Y" value:emitter.radius.y];
+    auto radiusRow=stack(@[label(@"Радиус",11),label(@"X",11),_radius,label(@"Y",11),_radiusY],
+                         NSUserInterfaceLayoutOrientationHorizontal);
+    radiusRow.spacing=4;
+    [_radius.widthAnchor constraintEqualToAnchor:_radiusY.widthAnchor].active=YES;
+    [self field:radiusRow];
+
+    const auto intensity=node.value("intensity",1.)*100;
+    _intensity=[self lightEntry:@"Интенсивность в процентах" value:intensity];
+    _intensitySlider=[self lightSlider:@"Интенсивность" value:intensity];
+    [self field:[self lightPercentRow:@"Интенсивность" slider:_intensitySlider entry:_intensity]];
+    _falloff=[self lightEntry:@"Рассеивание в процентах" value:emitter.edgeSoftness];
+    _falloffSlider=[self lightSlider:@"Рассеивание" value:emitter.edgeSoftness];
+    [self field:[self lightPercentRow:@"Рассеивание" slider:_falloffSlider entry:_falloff]];
+
+    _angle=[self lightEntry:@"Направление прожектора" value:node.value("angle",90.)];
+    _lightAngleRow=stack(@[label(@"Направление",11),_angle,label(@"°",11)],NSUserInterfaceLayoutOrientationHorizontal);
+    [self field:_lightAngleRow];
+    _castShadows=[NSButton checkboxWithTitle:@"Тени от преград" target:self action:@selector(editLightProperty:)];
+    _castShadows.state=emitter.castsShadows?NSControlStateValueOn:NSControlStateValueOff;
+    [self field:_castShadows];
+    _shadowSoftness=[self lightEntry:@"Мягкость теней" value:emitter.softness];
+    _lightShadowRow=stack(@[label(@"Мягкость теней",11),_shadowSoftness,label(@"px",11)],NSUserInterfaceLayoutOrientationHorizontal);
+    [self field:_lightShadowRow];
+    [self showLightInspector:node];
+}
+
+- (void)showLightInspector:(const Json&)node {
+    const auto light=cn::readMapLight(node).emitter;
+    _lightAngleRow.hidden=light.shape!=cn::LightShape::Flashlight;
+    _lightShadowRow.hidden=!light.castsShadows;
+    _lightColorWell.color=[NSColor colorWithSRGBRed:light.color.r green:light.color.g blue:light.color.b alpha:1];
+    [_lightSample showLight:light];
+}
+
+- (Json)lightInspectorPatch:(id)sender {
+    Json patch=Json::object();
+    const auto add=[&](NSTextField* field,const char* key,double minimum,double maximum,double scale=1.) {
+        if (sender && sender!=field) return;
+        auto value=cpp([field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+        std::replace(value.begin(),value.end(),',','.');
+        std::size_t end=0;
+        double parsed=std::numeric_limits<double>::quiet_NaN();
+        try { parsed=std::stod(value,&end); } catch (const std::exception&) {}
+        if (end!=value.size() || !std::isfinite(parsed) || parsed<minimum || parsed>maximum)
+            throw std::runtime_error(cpp(field.accessibilityLabel)+": укажите число от "+std::to_string(int(minimum))+
+                                     " до "+std::to_string(int(maximum)));
+        patch[key]=parsed*scale;
+    };
+    if (!sender || sender==_lightShape) patch["shape"]=cpp(@[@"point",@"spot",@"window"][_lightShape.indexOfSelectedItem]);
+    if (!sender || sender==_lightColor) patch["color"]=cpp(_lightColor.stringValue.uppercaseString);
+    if (_objectLightX) {
+        if (!sender || sender==_objectLightEnabled) patch["enabled"]=_objectLightEnabled.state==NSControlStateValueOn;
+        add(_objectLightX,"offsetX",-4096,4096);
+        add(_objectLightY,"offsetY",-4096,4096);
+    }
+    add(_radius,"radius",1,4096);
+    add(_radiusY,"radius_y",1,4096);
+    add(_intensity,"intensity",0,100,.01);
+    if (_lightShape.indexOfSelectedItem==1) add(_angle,"angle",-3600,3600);
+    add(_falloff,"edge_softness",0,100);
+    if (patch.contains("edge_softness")) patch["edge_softness"]=int(std::lround(patch["edge_softness"].get<double>()));
+    if (_castShadows.state==NSControlStateValueOn) add(_shadowSoftness,"softness",0,64);
+    if (!sender || sender==_castShadows) patch["castsShadows"]=_castShadows.state==NSControlStateValueOn;
+    return patch;
+}
+
+- (void)setLightColorValue:(NSColor*)colorValue {
+    auto color=[colorValue colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!color) return;
+    _lightColor.stringValue=[NSString stringWithFormat:@"#%02X%02X%02X",
+        unsigned(std::clamp(std::lround(color.redComponent*255),0L,255L)),
+        unsigned(std::clamp(std::lround(color.greenComponent*255),0L,255L)),
+        unsigned(std::clamp(std::lround(color.blueComponent*255),0L,255L))];
+    [self editLightProperty:_lightColor];
+}
+
+- (void)sampleLightColor:(id)sender {
+    (void)sender;
+    auto doc=[self document];
+    if (!doc || !_lightColor) return;
+    const auto scene=_active;
+    const auto selected=doc->selected;
+    __weak CNStudio* weakSelf=self;
+    _lightSampler=[NSColorSampler new];
+    [_lightSampler showSamplerWithSelectionHandler:^(NSColor* value) {
+        CNStudio* studio=weakSelf;
+        if (!studio) return;
+        studio->_lightSampler=nil;
+        auto document=[studio document];
+        if (value && document==doc && studio->_active==scene && document->selected==selected && studio->_lightColor)
+            [studio setLightColorValue:value];
+    }];
+}
+
+- (void)editLightProperty:(id)sender {
+    auto doc=[self document];
+    if (!doc || !_lightShape) return;
+    if (sender==_lightColorWell) { [self setLightColorValue:_lightColorWell.color]; return; }
+    auto slider=[sender isKindOfClass:CNLightSlider.class]?(CNLightSlider*)sender:nil;
+    if (slider) {
+        if (slider!=_intensitySlider && slider!=_falloffSlider) return;
+        auto field=slider==_intensitySlider?_intensity:_falloff;
+        field.doubleValue=slider.integerValue;
+        sender=field;
+    }
+    const auto idName=doc->selected;
+    try {
+        const auto patch=[self lightInspectorPatch:sender];
+        const auto* node=cn::findNode(doc->data.at("objects"),idName);
+        if (!node) return;
+        auto preview=*node;
+        auto& properties=preview.at("type")=="Object"?preview.at("lightSource"):preview;
+        if (sender==_radius && !properties.contains("radius_y")) properties["radius_y"]=properties.value("radius",100.);
+        properties.update(patch);
+        auto sample=properties;
+        sample["id"]=idName;
+        [self showLightInspector:sample];
+        if (slider.isTrackingGesture) return;
+        const auto light=cn::readMapLight(preview).emitter;
+        _intensitySlider.doubleValue=light.color.a*100;
+        _falloffSlider.doubleValue=light.edgeSoftness;
+        doc->change([&](Json& data) { *cn::findNode(data.at("objects"),idName)=preview; });
+        [self updateCanvas];
+        [self writeState:YES];
+    } catch (const std::exception& error) { [self error:error]; }
+}
+
+- (void)editLightOnMap:(const std::string&)idName patch:(const Json&)patch {
+    auto doc=[self document];
+    if (!doc || _project->locked() || doc->editorLocked.contains(idName) || doc->editorHidden.contains(idName)) return;
+    doc->change([&](Json& data) {
+        auto* light=cn::findNode(data.at("objects"),idName);
+        if (!light || !light->value("enabled",true)) return;
+        const auto type=light->value("type",std::string{});
+        if (type=="Object" && light->contains("lightSource")) {
+            light->at("lightSource").update(patch);
+            cn::readObjectLight(*light);
+        } else if (type=="Light" || type=="Light2D") {
+            light->update(patch);
+            cn::readMapLight(*light);
+        }
+    });
+    [self refresh];
+}
+
+- (NSStackView*)batchRow:(NSString*)title value:(NSView*)value {
+    auto titleField=label(title,11);
+    [titleField setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    auto row=stack(@[titleField,value],NSUserInterfaceLayoutOrientationHorizontal);
+    row.spacing=5;
+    return row;
+}
+
+- (NSTextField*)batchEntry:(NSString*)title key:(const std::string&)key common:(const std::optional<Json>&)common
+                  numeric:(std::optional<BatchNumber>)numeric {
+    NSString* value=@"";
+    if (common) {
+        if (numeric) value=[NSString stringWithFormat:@"%.10g",common->get<double>()/numeric->scale];
+        else value=ns(common->get<std::string>());
+    }
+    auto control=[self textEntry:title value:value];
+    if (!common) control.placeholderString=@"—";
+    control.target=self;
+    control.action=@selector(editBatchInspector:);
+    _batchInputs.push_back({control,key,common,numeric,{}});
+    return control;
+}
+
+- (NSPopUpButton*)batchPopup:(NSString*)title key:(const std::string&)key common:(const std::optional<Json>&)common
+                 choices:(const std::vector<std::pair<NSString*,Json>>&)choices {
+    auto popup=compactPopup(@[],-1);
+    popup.accessibilityLabel=title;
+    popup.target=self;
+    popup.action=@selector(editBatchInspector:);
+    popup.menu.autoenablesItems=NO;
+    std::vector<Json> values;
+    NSInteger selected=0;
+    [popup addItemWithTitle:@"—"];
+    popup.lastItem.enabled=NO;
+    values.push_back(nullptr);
+    for (const auto& [name,value] : choices) {
+        [popup addItemWithTitle:name];
+        values.push_back(value);
+        if (common && *common==value) selected=values.size()-1;
+    }
+    if (!selected && common) popup.itemArray.firstObject.title=ns(common->is_string()?common->get<std::string>():common->dump());
+    [popup selectItemAtIndex:selected];
+    _batchInputs.push_back({popup,key,common,std::nullopt,std::move(values)});
+    return popup;
+}
+
+- (void)batchToggle:(NSString*)title key:(const std::string&)key common:(const std::optional<Json>&)common {
+    auto toggle=[NSButton checkboxWithTitle:title target:self action:@selector(editBatchInspector:)];
+    toggle.allowsMixedState=!common;
+    toggle.state=common?(common->get<bool>()?NSControlStateValueOn:NSControlStateValueOff):NSControlStateValueMixed;
+    _batchInputs.push_back({toggle,key,common,std::nullopt,{}});
+    [self field:toggle];
+}
+
+- (BatchFacings)availableFacings:(const std::vector<const Json*>&)nodes {
+    BatchFacings shared;
+    for (const auto* node : nodes) {
+        std::vector<std::string> keys;
+        const auto type=node->at("type").get<std::string>();
+        if (type=="Player") keys={"front","right","left"};
+        else if (type=="Furniture") {
+            const auto path=node->value("asset",std::string{});
+            if (fs::path(path).extension()!=".furniture") return {};
+            const auto asset=cn::readJson(_project->asset(path));
+            for (const auto& [key,unused] : asset.at("views").items()) {
+                (void)unused;
+                keys.push_back(key);
+            }
+            shared.values.push_back(node->value("orientation",asset.value("defaultView",std::string{"front"})));
+        } else return {};
+        if (type=="Player") shared.values.push_back(node->value("orientation",std::string{"front"}));
+        if (shared.values.size()==1) shared.keys=std::move(keys);
+        else std::erase_if(shared.keys,[&](const auto& key) { return std::find(keys.begin(),keys.end(),key)==keys.end(); });
+        if (shared.keys.empty()) return {};
+    }
+    return shared;
+}
+
+- (void)buildBatchInspector:(const cn::Document&)doc {
+    std::vector<const Json*> nodes;
+    for (const auto& id : doc.selection())
+        if (const auto* node=cn::findNode(doc.data.at("objects"),id)) nodes.push_back(node);
+    if (nodes.size()<2) return;
+    [self field:label([NSString stringWithFormat:@"Выбрано объектов · %lu",(unsigned long)nodes.size()],14,YES)];
+
+    const auto common=[&](const std::string& key,const Json& fallback) {
+        return sharedSelectionValue(nodes,[&](const Json& node) {
+            if (key=="radius_y") return node.value(key,node.value("radius",fallback));
+            if (key=="x" || key=="y") {
+                const auto dimension=key=="x"?"width":"height";
+                const double size=key=="x"?480.:270.;
+                return node.value(key,node.at("type")=="Camera"?Json(node.value(dimension,size)/2):fallback);
+            }
+            return node.value(key,fallback);
+        });
+    };
+    const auto text=[&](NSString* title,const std::string& key,const std::string& fallback={}) {
+        [self field:[self batchRow:title value:[self batchEntry:title key:key common:common(key,fallback) numeric:std::nullopt]]];
+    };
+    const auto number=[&](NSString* title,const std::string& key,double fallback,BatchNumber limits) {
+        [self field:[self batchRow:title value:[self batchEntry:title key:key common:common(key,fallback) numeric:limits]]];
+    };
+    const auto choose=[&](NSString* title,const std::string& key,const Json& fallback,const std::vector<std::pair<NSString*,Json>>& choices) {
+        [self field:[self batchRow:title value:[self batchPopup:title key:key common:common(key,fallback) choices:choices]]];
+    };
+    const auto every=[&](const auto& predicate) { return std::all_of(nodes.begin(),nodes.end(),[&](const auto* node){return predicate(*node);}); };
+    const auto type=nodes.front()->at("type").get<std::string>();
+    const bool sameType=every([&](const Json& node){return node.at("type")==type;});
+
+    text(@"Название","name");
+    [self batchToggle:@"Активен в игре" key:"enabled" common:common("enabled",true)];
+    try {
+        const auto metadata=cn::objectMetadata(_project->data);
+        std::vector<std::pair<NSString*,Json>> tags,layers;
+        for (const auto& tag : metadata.tags) tags.emplace_back(ns(tag),tag);
+        for (int slot=0;slot<cn::layerCount;++slot) {
+            if (!metadata.layers[slot].empty()) layers.emplace_back(ns(metadata.layers[slot]),slot);
+        }
+        auto tag=[self batchPopup:@"Тег" key:"tag" common:sharedSelectionValue(nodes,[](const Json& node){return Json(cn::objectTag(node));}) choices:tags];
+        auto layer=[self batchPopup:@"Слой" key:"layer" common:sharedSelectionValue(nodes,[](const Json& node){return Json(cn::objectLayer(node));}) choices:layers];
+        auto row=stack(@[[self batchRow:@"Тег" value:tag],[self batchRow:@"Слой" value:layer]],NSUserInterfaceLayoutOrientationHorizontal);
+        row.distribution=NSStackViewDistributionFillEqually;
+        [self field:row];
+    } catch (const std::exception& error) { [self report:ns(error.what())]; }
+
+    const bool positioned=every([](const Json& node) {
+        const auto type=node.at("type").get<std::string>();
+        return node.contains("x") || type=="Camera" || type=="Player" || type=="Furniture" ||
+            type=="Light" || type=="Light2D" || type=="ShadowCaster2D" || type=="Trigger" || type=="Door2D" || type=="Interaction2D";
+    });
+    if (positioned) {
+        [self inspectorSection:@"Transform"];
+        constexpr BatchNumber coordinates{-1e7,1e7};
+        auto x=[self batchEntry:@"Положение X" key:"x" common:common("x",0.) numeric:coordinates];
+        auto y=[self batchEntry:@"Положение Y" key:"y" common:common("y",0.) numeric:coordinates];
+        auto row=stack(@[label(@"Положение",11),label(@"X",11),x,label(@"Y",11),y],NSUserInterfaceLayoutOrientationHorizontal);
+        [x.widthAnchor constraintEqualToAnchor:y.widthAnchor].active=YES;
+        row.spacing=4;
+        [self field:row];
+        if (!_project->locked() && cn::findMap2D(doc.data.at("objects")))
+            [self batchToggle:@"Привязать к сетке" key:"snapToGrid"
+                        common:sharedSelectionValue(nodes,[](const Json& node){return Json(cn::studio::snapsToGrid(node));})];
+        try {
+            const auto facings=[self availableFacings:nodes];
+            if (!facings.keys.empty()) {
+                std::vector<std::pair<NSString*,Json>> choices;
+                for (const auto& key : facings.keys)
+                    choices.emplace_back(key=="front"?@"Прямо":key=="right"?@"Направо":key=="left"?@"Налево":ns(key),key);
+                const auto& values=facings.values;
+                const std::optional<Json> facing=std::all_of(values.begin(),values.end(),[&](const auto& item){return item==values.front();})
+                    ?std::optional<Json>{values.front()}:std::nullopt;
+                [self field:[self batchRow:@"Направление" value:[self batchPopup:@"Направление" key:"orientation" common:facing choices:choices]]];
+            }
+        } catch (const std::exception& error) { [self report:ns(error.what())]; }
+    }
+
+    if (sameType && type=="Furniture" && !_project->locked()) {
+        [self inspectorSection:@"Object"];
+        const auto asset=common("asset","");
+        NSString* title=@"—";
+        if (asset) {
+            const auto path=ns(asset->get<std::string>());
+            title=path.length?(fs::path(cpp(path)).extension()==".furniture"?[self furnitureName:path]:path.lastPathComponent):@"Ассет не выбран";
+        }
+        auto card=stack(@[[self batchRow:@"Ассет" value:label(title,12,YES)],
+            button(@"Сменить ассет…",self,@selector(openObjectLibrary:))]);
+        for (NSView* row in card.arrangedSubviews) [row.widthAnchor constraintEqualToAnchor:card.widthAnchor].active=YES;
+        _objectDropView=[[CNObjectDropView alloc] initWithFrame:NSZeroRect];
+        _objectDropView.toolTip=@"Перетащите файл .furniture для всей группы";
+        pin(_objectDropView,card,5);
+        [self field:_objectDropView];
+        const auto scene=_active;
+        const auto ids=doc.selection();
+        __weak CNStudio* weakSelf=self;
+        _objectDropView.onDrop=^BOOL(NSURL* url) {
+            CNStudio* studio=weakSelf;
+            return studio && [studio dropFurniture:url scene:scene objects:ids];
+        };
+    }
+    if (every([](const Json& node){return node.at("type")=="Light2D" || node.at("type")=="Light";})) {
+        [self inspectorSection:@"Источник света"];
+        choose(@"Форма","shape","point",{{@"Точечный","point"},{@"Прожектор","spot"},{@"Окно","window"}});
+        text(@"Цвет HEX","color","#FFDDA6");
+        number(@"Радиус X","radius",100,{1,4096});
+        number(@"Радиус Y","radius_y",100,{1,4096});
+        number(@"Интенсивность, %","intensity",1,{0,100,.01});
+        number(@"Рассеивание, %","edge_softness",cn::defaultLightEdgeSoftness,{0,100,1,true});
+        if (every([](const Json& node){return node.value("shape",std::string{"point"})=="spot";}))
+            number(@"Направление, °","angle",90,{-3600,3600});
+        [self batchToggle:@"Тени от преград" key:"castsShadows" common:common("castsShadows",true)];
+        number(@"Мягкость теней","softness",2,{0,64});
+    }
+    if (sameType && (type=="Camera" || type=="Trigger" || type=="Interaction2D" || type=="ShadowCaster2D")) {
+        [self inspectorSection:type=="Camera"?@"Камера":type=="Trigger"?@"Триггер":type=="ShadowCaster2D"?@"Преграда света":@"Взаимодействие"];
+        number(@"Ширина","width",type=="Camera"?480:16,{1,type=="Camera"?4096.:1e6,1,true});
+        number(@"Высота","height",type=="Camera"?270:16,{1,type=="Camera"?4096.:1e6,1,true});
+        if (type=="Camera") {
+            [self batchToggle:@"Следовать за игроком" key:"follow" common:common("follow",true)];
+            const auto mask=sharedSelectionValue(nodes,[](const Json& node){return Json(cn::readLayerMask(node,"cullingMask"));});
+            auto description=mask?[NSString stringWithFormat:@"Слоёв: %d",std::popcount(mask->get<cn::LayerMask>())]:@"—";
+            [self field:[self batchRow:@"Маска слоёв" value:label(description,11)]];
+            [self field:button(@"Маска слоёв камеры…",self,@selector(editCameraLayers:))];
+        }
+        if (type=="Trigger") text(@"Действие по E","action");
+    }
+    if (sameType && type=="Door2D") {
+        [self inspectorSection:@"Дверь 2D"];
+        [self batchToggle:@"Открыта при запуске" key:"open" common:common("open",false)];
+        if (every([](const Json& node){return node.contains("widthCells");})) {
+            choose(@"Размер","widthCells",2,{{@"2 × 2",2},{@"3 × 2",3},{@"4 × 2",4}});
+            choose(@"Стена","axis","horizontal",{{@"Горизонтальная","horizontal"},{@"Вертикальная","vertical"}});
+        }
+        text(@"Спрайт открытой двери","openAsset");
+        std::vector<std::pair<NSString*,Json>> vars{{@"Без привязки",nullptr}};
+        for (const auto& option : variableOptions(_project->data,doc.data,true))
+            vars.emplace_back(variableTitle(option.ref),option.ref);
+        choose(@"Переменная","openWhen",nullptr,vars);
+    }
+    if (sameType && (type=="Map2D" || type=="Interface" || type=="VisualNovel" || type=="Player" || type=="Door2D" || type=="Interaction2D")) {
+        [self inspectorSection:@"Ресурсы"];
+        text(@"Путь к ассету","asset");
+        if (type=="VisualNovel") text(@"Вёрстка","layout");
+        if (type=="Map2D") {
+            [self batchToggle:@"Освещение 2D" key:"lighting" common:common("lighting",true)];
+            text(@"Фоновый свет HEX","ambient","#504858");
+        }
+    }
+    if (!_project->locked() && every([](const Json& node){
+        const auto type=node.at("type").get<std::string>();
+        return type=="Furniture" || type=="Door2D" || type=="Trigger" || type=="Interaction2D";
+    })) {
+        [self inspectorSection:@"При взаимодействии"];
+        const auto actions=common("on_interaction",Json::array());
+        if (!actions) [self field:label(@"—",12)];
+        else if (actions->empty()) [self field:label(@"Действий пока нет",11)];
+        else for (const auto& action : *actions) [self field:label(actionTitle(action),11)];
+        [self field:button(actions?@"Настроить действия…":@"Задать общий список…",self,@selector(editInteraction:))];
+    }
+    if (every([](const Json& node){return node.contains("x");})) {
+        [self inspectorSection:@"На холсте"];
+        const auto visibility=sharedSelectionValue(nodes,[&](const Json& node){
+            return Json(!doc.editorHidden.contains(node.at("id").get<std::string>()));
+        });
+        const auto locking=sharedSelectionValue(nodes,[&](const Json& node){
+            return Json(doc.editorLocked.contains(node.at("id").get<std::string>()));
+        });
+        [self batchToggle:@"Виден на холсте" key:"editorVisible" common:visibility];
+        [self batchToggle:@"Блокировать выбор" key:"editorLocked" common:locking];
+    }
+    [self field:button(@"Применить",self,@selector(applyBatchInspector:))];
+}
+
+- (Json)readBatchInput:(const BatchInput&)input {
+    if (auto popup=[input.control isKindOfClass:NSPopUpButton.class]?(NSPopUpButton*)input.control:nil) {
+        const auto selected=popup.indexOfSelectedItem;
+        if (selected<=0) return {};
+        const auto& value=input.options.at(selected);
+        return input.key=="openWhen" && value.is_null()?Json::object():value;
+    }
+    if (auto toggle=[input.control isKindOfClass:NSButton.class]?(NSButton*)input.control:nil)
+        return toggle.state==NSControlStateValueMixed?Json():Json(toggle.state==NSControlStateValueOn);
+    auto field=(NSTextField*)input.control;
+    auto value=cpp([field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+    if (value.empty() && (!input.common || input.numeric || input.key=="name")) return {};
+    if (!input.numeric) return value;
+    if (input.common && [field.stringValue isEqualToString:[NSString stringWithFormat:@"%.10g",input.common->get<double>()/input.numeric->scale]])
+        return *input.common;
+    std::replace(value.begin(),value.end(),',','.');
+    const auto& number=*input.numeric;
+    std::size_t end=0;
+    double parsed=std::numeric_limits<double>::quiet_NaN();
+    try { parsed=std::stod(value,&end); } catch (const std::exception&) {}
+    if (end!=value.size() || !std::isfinite(parsed) || parsed<number.minimum || parsed>number.maximum ||
+        (number.integer && parsed!=std::trunc(parsed)))
+        throw std::runtime_error(cpp(field.accessibilityLabel)+": значение вне допустимого диапазона");
+    return number.integer?Json(static_cast<std::int64_t>(parsed)):Json(parsed*number.scale);
+}
+
+- (void)applyBatchInspector:(id)sender { (void)sender; [self editBatchInspector:nil]; }
+
+- (void)editBatchInspector:(id)sender {
+    auto doc=[self document];
+    if (!doc || doc->additionalSelected.empty()) return;
+    try {
+        Json patch=Json::object();
+        for (const auto& input : _batchInputs) {
+            if (sender && input.control!=sender) continue;
+            const auto value=[self readBatchInput:input];
+            if (!value.is_null() && (!input.common || *input.common!=value)) patch[input.key]=value;
+        }
+        if (patch.empty()) return;
+        const auto ids=doc->selection();
+        const auto visible=patch.contains("editorVisible")?std::optional<bool>{patch.at("editorVisible")}:std::nullopt;
+        const auto locked=patch.contains("editorLocked")?std::optional<bool>{patch.at("editorLocked")}:std::nullopt;
+        patch.erase("editorVisible");
+        patch.erase("editorLocked");
+        auto coordinate=[&](const char* axis)->std::optional<double> {
+            return patch.contains(axis)?std::optional<double>{patch.at(axis)}:std::nullopt;
+        };
+        const auto x=coordinate("x"),y=coordinate("y");
+        patch.erase("x");
+        patch.erase("y");
+        if (patch.contains("color")) patch["color"]=cpp(ns(patch.at("color")).uppercaseString);
+        for (const auto* key : {"asset","layout","openAsset"})
+            if (patch.contains(key) && patch.at(key)!="" && !fs::is_regular_file(_project->asset(patch.at(key))))
+                throw std::runtime_error("Ассет не найден в проекте");
+        if (x || y || !patch.empty()) doc->change([&](Json& data) {
+            const auto* map=cn::findMap2D(data.at("objects"));
+            std::optional<cn::Map2D> grid;
+            for (const auto& id : ids) {
+                auto* node=cn::findNode(data.at("objects"),id);
+                if (!node) throw std::runtime_error("Объект больше не находится в сцене");
+                if (patch.contains("radius") && !patch.contains("radius_y") && !node->contains("radius_y"))
+                    (*node)["radius_y"]=node->value("radius",100.);
+                node->update(patch);
+                if (patch.contains("openWhen") && patch.at("openWhen").empty()) node->erase("openWhen");
+                const bool align=patch.value("snapToGrid",false);
+                if (map && (align || x || y) && cn::studio::snapsToGrid(*node)) {
+                    if (!grid) grid=cn::loadMap2D(*_project,*map);
+                    const auto position=cn::studio::snapToGrid(*grid,*node,x.value_or(node->value("x",0.)),y.value_or(node->value("y",0.)));
+                    cn::studio::setObjectPosition(*node,align || x?std::optional<double>{position.x}:std::nullopt,
+                                                        align || y?std::optional<double>{position.y}:std::nullopt);
+                } else cn::studio::setObjectPosition(*node,x,y);
+                const auto type=node->at("type").get<std::string>();
+                if (type=="Light2D" || type=="Light") cn::readMapLight(*node);
+                if (type=="Map2D" && !node->value("asset",std::string{}).empty()) cn::loadMap2D(*_project,*node);
+                if (type=="Camera" && (node->value("width",480)<64 || node->value("height",270)<64))
+                    throw std::runtime_error("Размер камеры должен быть не меньше 64 пикселей");
+            }
+        });
+        for (const auto& id : ids) {
+            if (visible) {
+                if (*visible) doc->editorHidden.erase(id);
+                else doc->editorHidden.insert(id);
+            }
+            if (locked) {
+                if (*locked) doc->editorLocked.insert(id);
+                else doc->editorLocked.erase(id);
+            }
+        }
+        [self refresh];
+    } catch (const std::exception& error) { [self error:error]; }
+}
+
+- (void)validateObjectAudio:(const Json&)node scene:(const Json&)scene {
+    cn::studio::validateObjectAudio(*_project,node,scene);
+}
+
+- (void)buildObjectComponents:(const Json&)node {
+    if (node.value("collider",false)) {
+        [self inspectorSection:@"Collider 2D"];
+        [self field:label(@"Блокирует проход по основанию спрайта",11)];
+    }
+    if (const auto audio=cn::readAudioSource(node)) {
+        [self inspectorSection:@"Audio Source"];
+        _audioEnabled=[self check:@"Включён" value:audio->enabled];
+        _audioSourceField=[self entry:@"Файл WAV" value:ns(audio->asset)];
+        [self field:button(@"Выбрать WAV…",self,@selector(pickObjectAudio:))];
+        _audioAutoplay=[self check:@"Автозапуск (Play On Awake)" value:audio->playOnAwake];
+        _audioLoop=[self check:@"По кругу (Loop)" value:audio->loop];
+        _audioVolume=[self entry:@"Громкость · 0–100 %" value:[NSString stringWithFormat:@"%g",double(audio->volume)*100.]];
+        _audioRange=[self entry:@"Дальность · px, 0 — вся сцена" value:[NSString stringWithFormat:@"%g",double(audio->range)]];
+        const auto& spec=node.at("audioSource");
+        auto titles=[NSMutableArray arrayWithObject:@"Без условия"];
+        _audioRefs.push_back(nullptr);
+        auto selection=NSInteger(0);
+        for (const auto& entry : variableOptions(_project->data,[self document]->data,true)) {
+            if (spec.contains("enabledWhen") && spec.at("enabledWhen")==entry.ref) selection=_audioRefs.size();
+            [titles addObject:variableTitle(entry.ref)];
+            _audioRefs.push_back(entry.ref);
+        }
+        if (spec.contains("enabledWhen") && !selection) {
+            selection=_audioRefs.size();
+            [titles addObject:@"Отсутствующая переменная"];
+            _audioRefs.push_back(spec.at("enabledWhen"));
+        }
+        _audioCondition=[self choices:@"Включён по переменной" options:titles index:selection];
+        _audioWhenValue=[self check:@"Значение переменной — true" value:audio->enabledWhenValue];
+        _audioWhenValue.hidden=selection==0;
+        for (NSControl* control in @[_audioEnabled,_audioSourceField,_audioAutoplay,_audioLoop,_audioVolume,_audioRange,_audioCondition,_audioWhenValue]) {
+            control.target=self;
+            control.action=@selector(apply:);
+        }
+    }
+    if (node.contains("lightSource")) {
+        [self inspectorSection:@"Light Source"];
+        auto properties=node.at("lightSource");
+        properties["id"]=node.at("id");
+        _objectLightEnabled=[self check:@"Включён" value:properties.value("enabled",true)];
+        _objectLightEnabled.target=self;
+        _objectLightEnabled.action=@selector(editLightProperty:);
+        _objectLightX=[self lightEntry:@"Смещение света X" value:properties.value("offsetX",0.)];
+        _objectLightY=[self lightEntry:@"Смещение света Y" value:properties.value("offsetY",0.)];
+        auto row=stack(@[label(@"Смещение",11),label(@"X",11),_objectLightX,label(@"Y",11),_objectLightY],
+                       NSUserInterfaceLayoutOrientationHorizontal);
+        row.spacing=4;
+        [_objectLightX.widthAnchor constraintEqualToAnchor:_objectLightY.widthAnchor].active=YES;
+        [self field:row];
+        [self buildLightInspector:properties];
+    }
+    if (!_project->locked()) [self field:button(@"Компоненты…",self,@selector(objectComponentMenu:))];
+}
+
+- (void)pickObjectAudio:(id)sender {
+    const auto previous=_audioSourceField.stringValue;
+    [self pickAssetForField:_audioSourceField];
+    if (![_audioSourceField.stringValue isEqualToString:previous]) [self apply:sender];
+}
+
+- (void)objectComponentMenu:(NSButton*)sender {
+    const auto doc=[self document];
+    if (!doc) return;
+    const auto* node=cn::findNode(doc->data.at("objects"),doc->selected);
+    if (!node || node->at("type")!="Object") return;
+    auto menu=[NSMenu new];
+    for (NSArray* component in @[@[@"Sprite",@"sprite"],@[@"Collider 2D",@"collider"],@[@"Audio Source",@"audioSource"],
+                                  @[@"Light Source",@"lightSource"],@[@"Interaction",@"on_interaction"]]) {
+        const auto key=cpp(component[1]);
+        const bool present=key=="collider"?node->value(key,false):node->contains(key);
+        auto title=[NSString stringWithFormat:present?@"Удалить %@":@"Добавить %@",component[0]];
+        auto item=[[NSMenuItem alloc] initWithTitle:title action:@selector(toggleObjectComponent:) keyEquivalent:@""];
+        item.target=self;
+        item.representedObject=component[1];
+        item.tag=present;
+        [menu addItem:item];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSHeight(sender.bounds)+1) inView:sender];
+}
+
+- (void)toggleObjectComponent:(NSMenuItem*)item {
+    const auto doc=[self document];
+    if (!doc) return;
+    const auto key=cpp(item.representedObject);
+    Json value;
+    if (!item.tag) {
+        if (key=="sprite") value=Json::object();
+        if (key=="collider") value=true;
+        if (key=="audioSource") value={{"asset",""}};
+        if (key=="lightSource") value={{"offsetX",8},{"offsetY",8},{"radius",56},{"intensity",0.65},{"color","#FFDDA6"}};
+        if (key=="on_interaction") value=Json::array();
+    }
+    try { [self setObjectComponent:doc->selected key:key value:value]; }
+    catch (const std::exception& error) { [self error:error]; }
+}
+
+- (void)setObjectComponent:(const std::string&)idName key:(const std::string&)key value:(const Json&)value {
+    auto doc=[self document];
+    if (!doc || _project->locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
+    cn::studio::setObjectComponent(*_project,*doc,idName,key,value);
+    [self refresh];
+}
+
+- (void)convertSelectedObject:(id)sender {
+    (void)sender;
+    const auto doc=[self document];
+    if (!doc) return;
+    try { [self convertObject:doc->selected]; }
+    catch (const std::exception& error) { [self error:error]; }
+}
+
+- (void)convertObject:(const std::string&)idName {
+    auto doc=[self document];
+    if (!doc) return;
+    cn::studio::convertFurniture(*_project,*doc,idName);
+    [self refresh];
+}
+
 - (void)updateInspector {
     [self clearInspector];
     auto doc=[self document];
     if (!doc) { [self field:label(@"Откройте сцену",13,YES)]; return; }
+    if (!doc->additionalSelected.empty()) { [self buildBatchInspector:*doc]; return; }
     const auto* node=doc->selected=="scene"?&doc->data:cn::findNode(doc->data.at("objects"),doc->selected);
     if (!node) return;
     const auto root=doc->selected=="scene";
     if (root) [self field:label(@"Сцена",15,YES)];
     if (!root) {
-        const auto type=node->at("type").get<std::string>();
+        const auto type=cn::sceneObjectType(*node);
         _enabled=[[CNInspectorToggle alloc] initWithFrame:NSZeroRect];
         [_enabled setButtonType:NSButtonTypeSwitch];
         _enabled.title=@"";
@@ -2458,7 +3335,10 @@ std::string tabScene(std::string_view tab) {
             [metadataRow.widthAnchor constraintEqualToAnchor:identity.widthAnchor].active=YES;
         } catch (const std::exception& error) { [self report:ns(error.what())]; }
 
-        const auto hasPosition=node->contains("x") || type=="Camera" || type=="Player" || type=="Furniture" ||
+        const bool object=node->at("type")=="Object";
+        const bool spriteArtwork=node->contains("sprite") || type=="Furniture";
+        const auto& artwork=object && spriteArtwork?node->at("sprite"):*node;
+        const auto hasPosition=object || node->contains("x") || type=="Camera" || type=="Player" || type=="Furniture" ||
             type=="Light" || type=="Light2D" || type=="ShadowCaster2D" || type=="Trigger" || type=="Door2D" || type=="Interaction2D";
         NSStackView* transform=nil;
         NSTextField* positionLabel=nil;
@@ -2491,22 +3371,28 @@ std::string tabScene(std::string_view tab) {
                 [row.widthAnchor constraintEqualToAnchor:transform.widthAnchor],
                 [_xField.widthAnchor constraintEqualToAnchor:_yField.widthAnchor],
                 axisWidth]];
+            if (!_project->locked() && cn::findMap2D(doc->data.at("objects"))) {
+                _snapToGrid=[NSButton checkboxWithTitle:@"Привязать к сетке" target:self action:@selector(apply:)];
+                _snapToGrid.state=cn::studio::snapsToGrid(*node)?NSControlStateValueOn:NSControlStateValueOff;
+                _snapToGrid.toolTip=@"Snap to Grid · шаг по размеру тайла";
+                [transform addArrangedSubview:_snapToGrid];
+            }
         }
-        const auto isCatalogFurniture = type=="Furniture" && fs::path(node->value("asset",std::string{})).extension()==".furniture";
+        const auto isCatalogFurniture = spriteArtwork && fs::path(artwork.value("asset",std::string{})).extension()==".furniture";
         NSString* footprintLabel=nil;
         NSString* libraryName=nil;
         NSString* libraryType=nil;
         ObjectSprite objectSprite;
         if (isCatalogFurniture) {
             try {
-                const auto furniture=cn::readJson(_project->asset(node->at("asset")));
+                const auto furniture=cn::readJson(_project->asset(artwork.at("asset")));
                 const auto& views=furniture.at("views");
-                const auto key=node->value("orientation",furniture.value("defaultView", std::string("front")));
+                const auto key=artwork.value("orientation",furniture.value("defaultView", std::string("front")));
                 const auto kind=cn::furnitureKind(furniture);
                 libraryType=objectKindLabel(kind);
-                libraryName=ns(furniture.value("name",fs::path(node->at("asset").get<std::string>()).stem().string()));
+                libraryName=ns(furniture.value("name",fs::path(artwork.at("asset").get<std::string>()).stem().string()));
                 const auto cells=cn::furnitureCells(furniture,key);
-                const bool solid=node->value("enabled",true) && node->value("solid",kind==cn::FurnitureKind::FloorObject);
+                const bool solid=node->value("enabled",true) && (object ? node->value("collider",false) : node->value("solid",kind==cn::FurnitureKind::FloorObject));
                 footprintLabel=solid?[cellDimensions(cells) stringByAppendingString:@" · Блокирует проход"]:cellDimensions(cells);
                 const auto& view=views.at(key);
                 objectSprite={_project->asset(view.at("image")),view};
@@ -2553,23 +3439,23 @@ std::string tabScene(std::string_view tab) {
                 [row.widthAnchor constraintEqualToAnchor:transform.widthAnchor],
                 [title.widthAnchor constraintEqualToAnchor:positionLabel.widthAnchor]]];
         }
-        if (type=="Furniture" && !_project->locked()) {
-            const auto path=node->value("asset",std::string{});
+        if (spriteArtwork && !_project->locked()) {
+            const auto path=artwork.value("asset",std::string{});
             if (!isCatalogFurniture && !path.empty()) {
                 libraryName=ns(fs::path(path).stem().string());
                 libraryType=objectKindLabel(cn::FurnitureKind::FloorObject);
                 try {
-                    objectSprite={_project->asset(path),*node};
+                    objectSprite={_project->asset(path),artwork};
                     if (const auto* map=cn::findMap2D(doc->data.at("objects"))) {
                         const auto layout=cn::readJson(_project->asset(map->at("asset")));
                         const auto tileWidth=layout.value("tilewidth",layout.value("tileSize",16.f));
                         const auto tileHeight=layout.value("tileheight",tileWidth);
                         if (tileWidth>0 && tileHeight>0)
-                            footprintLabel=cellDimensions({node->value("width",32.f)/tileWidth,node->value("height",16.f)/tileHeight});
+                            footprintLabel=cellDimensions({artwork.value("width",32.f)/tileWidth,artwork.value("height",16.f)/tileHeight});
                     }
                 } catch (const std::exception& error) { [self report:ns(error.what())]; }
             }
-            [self inspectorSection:@"Object"];
+            [self inspectorSection:object?@"Sprite":@"Object"];
             _objectDropView=[[CNObjectDropView alloc] initWithFrame:NSZeroRect];
             _objectDropView.accessibilityLabel=@"Назначенный объект";
             _objectDropView.toolTip=@"Перетащите файл .furniture из «Ассетов» или Finder";
@@ -2596,15 +3482,20 @@ std::string tabScene(std::string_view tab) {
             pin(_objectDropView,form,5);
             [self field:_objectDropView];
             const auto scene=_active;
-            const auto selected=doc->selected;
+            const auto ids=doc->selection();
             __weak CNStudio* weakSelf=self;
             _objectDropView.onDrop=^BOOL(NSURL* url) {
                 CNStudio* studio=weakSelf;
-                return studio && [studio dropFurniture:url scene:scene object:selected];
+                return studio && [studio dropFurniture:url scene:scene objects:ids];
             };
         }
-        if (hasPosition) [self inspectorSection:@"Свойства объекта"];
-        if (footprintLabel && type!="Furniture") [self field:label(footprintLabel,11)];
+        const bool light=type=="Light2D" || type=="Light";
+        if (light) {
+            [self inspectorSection:@"Источник света"];
+            try { [self buildLightInspector:*node]; }
+            catch (const std::exception& error) { [self report:ns(error.what())]; }
+        } else if (hasPosition && !object) [self inspectorSection:@"Свойства объекта"];
+        if (footprintLabel && !spriteArtwork) [self field:label(footprintLabel,11)];
         if (node->contains("x")) {
             _editorVisible=[NSButton checkboxWithTitle:@"Виден на холсте" target:self action:@selector(editorFlags:)];
             _editorVisible.state=doc->editorHidden.contains(doc->selected)?NSControlStateValueOff:NSControlStateValueOn;
@@ -2613,16 +3504,17 @@ std::string tabScene(std::string_view tab) {
             _editorLocked.state=doc->editorLocked.contains(doc->selected)?NSControlStateValueOn:NSControlStateValueOff;
             [self field:_editorLocked];
         }
-        if (!isCatalogFurniture && (node->contains("asset") || type=="Map2D" || type=="Interface" || type=="VisualNovel" || type=="Furniture" || type=="Player" || type=="Door2D" || type=="Interaction2D"))
-            _assetField=[self entry:@"Путь к ассету" value:ns(node->value("asset",std::string{}))];
-        if (_assetField && (type=="Map2D" || type=="Furniture" || type=="Player" || type=="Door2D" || type=="Interaction2D"))
+        if (!isCatalogFurniture && (node->contains("asset") || type=="Map2D" || type=="Interface" || type=="VisualNovel" || spriteArtwork || type=="Player" || type=="Door2D" || type=="Interaction2D"))
+            _assetField=[self entry:@"Путь к ассету" value:ns(artwork.value("asset",std::string{}))];
+        if (_assetField && (type=="Map2D" || spriteArtwork || type=="Player" || type=="Door2D" || type=="Interaction2D"))
             [self field:button(@"Выбрать ассет…",self,@selector(pickObjectAsset:))];
         if (type=="Interface" && !node->value("asset",std::string{}).empty())
             [self field:button(@"События кнопок…",self,@selector(buttonEvents:))];
         if (type=="VisualNovel") _layoutField=[self entry:@"Вёрстка" value:ns(node->value("layout",std::string{}))];
-        if (type=="Camera" || (type=="Furniture" && !isCatalogFurniture) || type=="Trigger" || type=="ShadowCaster2D" || type=="Interaction2D") {
-            _widthField=[self entry:@"Ширина" value:ns(std::to_string(node->value("width",type=="Camera"?480:16)))];
-            _heightField=[self entry:@"Высота" value:ns(std::to_string(node->value("height",type=="Camera"?270:16)))];
+        if (type=="Camera" || (spriteArtwork && !isCatalogFurniture) || type=="Trigger" || type=="ShadowCaster2D" || type=="Interaction2D") {
+            const auto& dimensions=type=="Camera"?*node:artwork;
+            _widthField=[self entry:@"Ширина" value:ns(std::to_string(dimensions.value("width",type=="Camera"?480:16)))];
+            _heightField=[self entry:@"Высота" value:ns(std::to_string(dimensions.value("height",type=="Camera"?270:16)))];
         }
         if (type == "Map2D") {
             if (!_project->locked()) [self field:button(@"Добавить объект из библиотеки…",self,@selector(openObjectLibrary:))];
@@ -2657,25 +3549,19 @@ std::string tabScene(std::string_view tab) {
             }
             _doorBinding=[self choices:@"Открыта, когда переменная включена" options:titles index:selected];
         }
-        if (!_project->locked() && (type=="Door2D" || type=="Furniture" || type=="Trigger" || type=="Interaction2D")) {
+        if (!_project->locked() && type=="Furniture")
+            [self field:button(@"Преобразовать в Object",self,@selector(convertSelectedObject:))];
+        if (object) [self buildObjectComponents:*node];
+        if (!_project->locked() && (type=="Door2D" || type=="Furniture" || type=="Trigger" || type=="Interaction2D" ||
+                                    (object && node->contains("on_interaction")))) {
+            if (object) [self inspectorSection:@"Interaction"];
             [self field:label(@"При взаимодействии · E / клик",11,YES)];
             for (const auto& action : node->value("on_interaction",Json::array()))
                 [self field:label(actionTitle(action),11)];
             [self field:button(@"Настроить действия…",self,@selector(editInteraction:))];
         }
         if (type == "Trigger") _triggerAction = [self entry:@"Действие по E" value:ns(node->value("action",std::string{}))];
-        if (type == "Light2D" || type == "Light") {
-            const auto shape = node->value("shape",std::string("point"));
-            _lightShape = [self choices:@"Форма света" options:@[@"Точечный",@"Прожектор",@"Окно"] index:shape=="spot"?1:shape=="window"?2:0];
-            _lightColor = [self entry:@"Цвет · #RRGGBB" value:ns(node->value("color",std::string("#FFDDA6")))];
-            _radius = [self entry:@"Радиус X" value:[NSString stringWithFormat:@"%g",node->value("radius",100.)]];
-            _radiusY = [self entry:@"Радиус Y" value:[NSString stringWithFormat:@"%g",node->value("radius_y",node->value("radius",100.))]];
-            _intensity = [self entry:@"Интенсивность · 0–1" value:[NSString stringWithFormat:@"%g",node->value("intensity",1.)]];
-            _angle = [self entry:@"Угол прожектора · °" value:[NSString stringWithFormat:@"%g",node->value("angle",90.)]];
-            _falloff = [self entry:@"Спад · 0–100" value:[NSString stringWithFormat:@"%d",node->value("edge_softness",cn::defaultLightEdgeSoftness)]];
-            _shadowSoftness = [self entry:@"Мягкость теней · 0–64" value:[NSString stringWithFormat:@"%g",node->value("softness",2.)]];
-            _castShadows = [self check:@"Учитывать преграды" value:node->value("castsShadows",true)];
-        }
+
     } else {
         _nameField=[self entry:@"Название" value:ns(node->value("name",std::string{}))];
         [self field:label(ns(doc->path.filename().string()),11)];
@@ -2752,7 +3638,9 @@ std::string tabScene(std::string_view tab) {
         doc->change([&](Json& data) {
             auto* node=idName=="scene"?&data:cn::findNode(data.at("objects"),idName);
             if (!node) return;
-            const auto previousAsset=node->value("asset",std::string{});
+            const bool object=node->value("type",std::string{})=="Object";
+            auto& artwork=object && node->contains("sprite")?node->at("sprite"):*node;
+            const auto previousAsset=artwork.value("asset",std::string{});
             [self applyIdentityTo:*node];
             if (_playerFacing) {
                 const auto facing=cpp(@[@"front",@"right",@"left"][_playerFacing.indexOfSelectedItem]);
@@ -2763,10 +3651,11 @@ std::string tabScene(std::string_view tab) {
                 if (!field) continue;
                 const auto filename=cpp(field.stringValue);
                 if (!filename.empty()) _project->asset(filename);
-                (*node)[key]=filename;
+                auto& fields=field==_assetField?artwork:*node;
+                fields[key]=filename;
             }
             if (_xField) {
-                const auto camera=node->value("type",std::string{})=="Camera";
+                const auto camera=cn::sceneObjectType(*node)=="Camera";
                 const auto x=node->value("x",camera?node->value("width",480.)/2:0.);
                 const auto y=node->value("y",camera?node->value("height",270.)/2:0.);
                 const auto edited=[](NSTextField* field,double previous)->std::optional<double> {
@@ -2777,12 +3666,25 @@ std::string tabScene(std::string_view tab) {
                     if (end!=value.size() || !std::isfinite(coordinate)) throw std::runtime_error("Укажите числовые координаты X и Y");
                     return coordinate;
                 };
-                cn::studio::setObjectPosition(*node,edited(_xField,x),edited(_yField,y));
+                auto nextX=edited(_xField,x),nextY=edited(_yField,y);
+                const bool snap=_snapToGrid && _snapToGrid.state==NSControlStateValueOn;
+                const bool changeSnap=_snapToGrid && snap!=cn::studio::snapsToGrid(*node);
+                if (changeSnap) (*node)["snapToGrid"]=snap;
+                if (snap && (changeSnap || nextX || nextY)) {
+                    if (const auto* map=cn::findMap2D(data.at("objects"))) {
+                        const auto grid=cn::loadMap2D(*_project,*map);
+                        const auto position=cn::studio::snapToGrid(grid,*node,nextX.value_or(x),nextY.value_or(y));
+                        if (changeSnap || nextX) nextX=position.x;
+                        if (changeSnap || nextY) nextY=position.y;
+                    }
+                }
+                cn::studio::setObjectPosition(*node,nextX,nextY);
             }
             if (_widthField) {
                 if (_widthField.integerValue<1 || _heightField.integerValue<1) throw std::runtime_error("Размер должен быть положительным");
-                (*node)["width"]=_widthField.integerValue;
-                (*node)["height"]=_heightField.integerValue;
+                auto& dimensions=cn::sceneObjectType(*node)=="Camera"?*node:artwork;
+                dimensions["width"]=_widthField.integerValue;
+                dimensions["height"]=_heightField.integerValue;
             }
             if (_mapLighting) {
                 (*node)["lighting"] = _mapLighting.state == NSControlStateValueOn;
@@ -2790,20 +3692,25 @@ std::string tabScene(std::string_view tab) {
                 if (!node->value("asset", std::string{}).empty()) cn::loadMap2D(*_project, *node);
             }
             if (_followPlayer) (*node)["follow"] = _followPlayer.state == NSControlStateValueOn;
-            if (node->value("type",std::string{})=="Furniture") {
-                const auto filename=node->value("asset",std::string{});
+            if (node->value("type",std::string{})=="Furniture" || (object && node->contains("sprite"))) {
+                const auto filename=artwork.value("asset",std::string{});
                 if (filename != previousAsset) {
-                    for (const char* key : {"orientation","spriteOffset","spriteRegion","overlayAsset","flipX"}) node->erase(key);
+                    if (object && !filename.empty()) {
+                        const auto ext=fs::path(filename).extension();
+                        if ((ext!=".png" && ext!=".PNG" && ext!=".furniture") || !fs::is_regular_file(_project->asset(filename)))
+                            throw std::runtime_error("Выберите PNG или .furniture внутри проекта");
+                    }
+                    for (const char* key : {"orientation","spriteOffset","spriteRegion","overlayAsset","flipX"}) artwork.erase(key);
                     if (fs::path(filename).extension()==".furniture") {
                         const auto asset=cn::readJson(_project->asset(filename));
                         const auto key=asset.value("defaultView",std::string("front"));
                         if (!asset.at("views").contains(key)) throw std::runtime_error("У мебели отсутствует основной вид");
-                        (*node)["orientation"]=key;
+                        artwork["orientation"]=key;
                     }
                 } else if (_furnitureView) {
                     const auto& orientation=_furnitureViews.at(_furnitureView.indexOfSelectedItem);
-                    if (node->value("orientation",orientation)!=orientation ||
-                        (!node->contains("orientation") && sender==_furnitureView)) (*node)["orientation"]=orientation;
+                    if (artwork.value("orientation",orientation)!=orientation ||
+                        (!artwork.contains("orientation") && sender==_furnitureView)) artwork["orientation"]=orientation;
                 }
             }
             if (_triggerAction) (*node)["action"] = cpp(_triggerAction.stringValue);
@@ -2825,17 +3732,39 @@ std::string tabScene(std::string_view tab) {
                 }
                 if (const auto* map=cn::findMap2D(data.at("objects"))) cn::loadMap2D(*_project,*map);
             }
+            if (_audioSourceField) {
+                const auto number=[](NSTextField* field) {
+                    auto text=cpp([field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+                    std::replace(text.begin(),text.end(),',','.');
+                    std::size_t end=0;
+                    const auto value=std::stod(text,&end);
+                    if (end!=text.size() || !std::isfinite(value))
+                        throw std::runtime_error(cpp(field.accessibilityLabel)+": укажите число");
+                    return value;
+                };
+                auto& audio=node->at("audioSource");
+                audio.update({{"asset",cpp(_audioSourceField.stringValue)},
+                              {"enabled",_audioEnabled.state==NSControlStateValueOn},
+                              {"playOnAwake",_audioAutoplay.state==NSControlStateValueOn},
+                              {"loop",_audioLoop.state==NSControlStateValueOn},
+                              {"volume",number(_audioVolume)/100.},{"range",number(_audioRange)}});
+                const auto& ref=_audioRefs.at(_audioCondition.indexOfSelectedItem);
+                if (ref.is_null()) { audio.erase("enabledWhen"); audio.erase("enabledWhenValue"); }
+                else {
+                    audio["enabledWhen"]=ref;
+                    audio["enabledWhenValue"]=_audioWhenValue.state==NSControlStateValueOn;
+                }
+                [self validateObjectAudio:*node scene:data];
+            }
             if (_lightShape) {
-                (*node)["shape"] = cpp(@[@"point",@"spot",@"window"][_lightShape.indexOfSelectedItem]);
-                (*node)["color"] = cpp(_lightColor.stringValue);
-                (*node)["radius"] = [_radius doubleValue];
-                (*node)["radius_y"] = [_radiusY doubleValue];
-                (*node)["intensity"] = [_intensity doubleValue];
-                (*node)["angle"] = [_angle doubleValue];
-                (*node)["edge_softness"] = [_falloff intValue];
-                (*node)["softness"] = [_shadowSoftness doubleValue];
-                (*node)["castsShadows"] = _castShadows.state == NSControlStateValueOn;
-                cn::readMapLight(*node);
+                const auto patch=[self lightInspectorPatch:nil];
+                if (object) {
+                    node->at("lightSource").update(patch);
+                    cn::readObjectLight(*node);
+                } else {
+                    node->update(patch);
+                    cn::readMapLight(*node);
+                }
             }
         });
         [self refresh];
@@ -2914,14 +3843,23 @@ std::string tabScene(std::string_view tab) {
 - (void)editSceneVariables:(id)sender { (void)sender; [self editVariables:NO]; }
 
 - (std::optional<Json>)chooseInteraction:(const Json&)scene current:(const Json&)current {
-    const std::vector<std::string> kinds{"set_variable","toggle_variable","start_novel","load_scene","toggle_light"};
-    const auto old=current.value("type",std::string{});
+    std::vector<std::string> kinds{"set_variable","toggle_variable","start_novel","load_scene","toggle_light"};
+    auto titles=[NSMutableArray arrayWithArray:@[@"Установить переменную",@"Переключить флаг",@"Запустить новеллу",@"Загрузить сцену",@"Переключить свет"]];
+    kinds.insert(kinds.end(),{"play_audio","stop_audio","enable_audio","disable_audio"});
+    [titles addObjectsFromArray:@[@"Воспроизвести Audio Source",@"Остановить Audio Source",
+                                 @"Включить Audio Source",@"Выключить Audio Source"]];
+    auto old=current.value("type",std::string{});
+    if (old=="set_audio_enabled") old=current.at("value").get<bool>()?"enable_audio":"disable_audio";
     const auto match=std::find(kinds.begin(),kinds.end(),old);
-    const auto type=chooseIndex(@"Действие при взаимодействии",
-        @[@"Установить переменную",@"Переключить флаг",@"Запустить новеллу",@"Загрузить сцену",@"Переключить свет"],
-        match==kinds.end()?0:std::distance(kinds.begin(),match));
+    const auto type=chooseIndex(@"Действие при взаимодействии",titles,
+                                match==kinds.end()?0:std::distance(kinds.begin(),match));
     if (!type) return std::nullopt;
-    Json result{{"type",kinds.at(*type)}};
+    const auto kind=kinds.at(*type);
+    Json result{{"type",kind}};
+    if (kind=="enable_audio" || kind=="disable_audio") {
+        result["type"]="set_audio_enabled";
+        result["value"]=kind=="enable_audio";
+    }
     auto labels=[NSMutableArray<NSString*> array];
     if (*type<=1) {
         const auto vars=variableOptions(_project->data,scene,*type==1);
@@ -2971,11 +3909,24 @@ std::string tabScene(std::string_view tab) {
         collect(collect,scene.at("objects"));
     } else if (*type==3) {
         for (const auto& [id, file] : _project->data.at("scenes").items()) add(id,fs::path(file.get<std::string>()).stem().string());
-    } else if (const auto* map=cn::findMap2D(scene.at("objects"))) {
-        for (const auto& light : cn::loadMap2D(*_project,*map).lights) add(light.id,light.id);
+    } else if (kind=="toggle_light") {
+        if (const auto* map=cn::findMap2D(scene.at("objects")))
+            for (const auto& light : cn::loadMap2D(*_project,*map).lights) add(light.id,light.id);
+    } else {
+        const auto collect=[&](const auto& visit,const Json& nodes) -> void {
+            for (const auto& node : nodes) {
+                if (!node.value("enabled",true)) continue;
+                if (const auto audio=cn::readAudioSource(node); audio && (kind!="play_audio" || !audio->asset.empty())) {
+                    const auto id=node.at("id").get<std::string>();
+                    add(id,node.value("name",id)+" · "+id);
+                }
+                if (node.contains("children")) visit(visit,node.at("children"));
+            }
+        };
+        collect(collect,scene.at("objects"));
     }
     if (targets.empty()) throw std::runtime_error("В проекте нет подходящих целей для этого действия");
-    const auto found=std::find(targets.begin(),targets.end(),current.value("target",std::string{}));
+    const auto found=std::find(targets.begin(),targets.end(),current.value("target",[self document]->selected));
     const auto picked=chooseIndex(@"Цель действия",labels,found==targets.end()?0:std::distance(targets.begin(),found));
     if (!picked) return std::nullopt;
     result["target"]=targets.at(*picked);
@@ -2983,13 +3934,20 @@ std::string tabScene(std::string_view tab) {
 }
 
 - (void)storeInteraction:(const std::string&)idName actions:(const Json&)actions {
+    [self storeInteractionSelection:std::vector<std::string>{idName} actions:actions];
+}
+
+- (void)storeInteractionSelection:(const std::vector<std::string>&)ids actions:(const Json&)actions {
     auto doc=[self document];
     if (!doc || _project->locked()) throw std::runtime_error("Выберите объект редактируемой карты");
     doc->change([&](Json& data) {
-        auto* node=cn::findNode(data.at("objects"),idName);
-        if (!node || !node->contains("x") || !node->contains("y")) throw std::runtime_error("Выберите объект на карте");
-        (*node)["on_interaction"]=actions;
-        cn::readInteraction(*node,cn::variableDefaults(_project->data),cn::variableDefaults(data));
+        const auto game=cn::variableDefaults(_project->data),scene=cn::variableDefaults(data);
+        for (const auto& idName : ids) {
+            auto* node=cn::findNode(data.at("objects"),idName);
+            if (!node || !node->contains("x") || !node->contains("y")) throw std::runtime_error("Выберите объект на карте");
+            (*node)["on_interaction"]=actions;
+            cn::readInteraction(*_project,*node,game,scene);
+        }
     });
     [self refresh];
 }
@@ -2999,12 +3957,16 @@ std::string tabScene(std::string_view tab) {
     auto doc=[self document];
     if (!doc || _project->locked()) return;
     try {
-        const auto idName=doc->selected;
-        const auto* node=cn::findNode(doc->data.at("objects"),idName);
-        if (!node) return;
-        auto actions=node->value("on_interaction",Json::array());
+        const auto ids=doc->selection();
+        std::vector<const Json*> nodes;
+        for (const auto& id : ids)
+            if (const auto* node=cn::findNode(doc->data.at("objects"),id)) nodes.push_back(node);
+        if (nodes.size()!=ids.size()) return;
+        const auto shared=sharedSelectionValue(nodes,[](const Json& node){return node.value("on_interaction",Json::array());});
+        auto actions=shared.value_or(Json::array());
         auto alert=[NSAlert new];
         alert.messageText=@"При взаимодействии";
+        if (!shared) alert.informativeText=@"Новый список заменит действия у всех выбранных объектов.";
         auto choices=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,410,27)];
         for (const auto& action : actions) [choices addItemWithTitle:actionTitle(action)];
         if (actions.empty()) { [choices addItemWithTitle:@"Действий пока нет"]; choices.enabled=NO; }
@@ -3023,7 +3985,7 @@ std::string tabScene(std::string_view tab) {
             else actions.at(index)=*picked;
         } else if (response==NSAlertThirdButtonReturn) actions.erase(index);
         else return;
-        [self storeInteraction:idName actions:actions];
+        [self storeInteractionSelection:ids actions:actions];
     } catch (const std::exception& error) { [self error:error]; }
 }
 
@@ -3103,7 +4065,7 @@ std::string tabScene(std::string_view tab) {
     if (found==_documents.end()) return;
     auto doc=found->second.get();
     auto viewport=[self sceneViewport:idName];
-    const auto* node=doc?cn::findNode(doc->data.at("objects"),doc->selected):nullptr;
+    const auto* node=doc && doc->additionalSelected.empty()?cn::findNode(doc->data.at("objects"),doc->selected):nullptr;
     const auto hasMap=doc && std::any_of(doc->data.at("objects").begin(),doc->data.at("objects").end(),
                     [](const auto& item){return item.at("type")=="Map2D" && item.value("enabled",true);});
     const auto* content=doc?displayedContent(doc->data.at("objects"),node,hasMap):nullptr;
@@ -3152,19 +4114,19 @@ std::string tabScene(std::string_view tab) {
         auto form=[NSAlert new];
         form.messageText=@"Добавить объект сцены";
         auto types=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,260,26)];
-        [types addItemsWithTitles:@[@"2D-карта",@"Интерфейс",@"Визуальная новелла",@"Группа",
-                                    @"Камера 2D",@"Мебель",@"Источник света 2D",@"Преграда света",@"Триггер",@"Дверь 2D",@"Интерактивный объект"]];
+        [types addItemsWithTitles:@[@"Tile-Map",@"Интерфейс",@"Визуальная новелла",@"Группа",
+                                    @"Камера 2D",@"Object",@"Источник света 2D",@"Преграда света",@"Триггер",@"Дверь 2D",@"Интерактивный объект"]];
         form.accessoryView=types;
         [form addButtonWithTitle:@"Добавить"];
         [form addButtonWithTitle:@"Отмена"];
         if ([form runModal]==NSAlertFirstButtonReturn) {
-            try { [self addObject:cpp(@[@"Map2D",@"Interface",@"VisualNovel",@"Group",@"Camera",@"Furniture",@"Light2D",@"ShadowCaster2D",@"Trigger",@"Door2D",@"Interaction2D"][types.indexOfSelectedItem]) name:types.titleOfSelectedItem]; }
+            try { [self addObject:cpp(@[@"Map2D",@"Interface",@"VisualNovel",@"Group",@"Camera",@"Object",@"Light2D",@"ShadowCaster2D",@"Trigger",@"Door2D",@"Interaction2D"][types.indexOfSelectedItem]) name:types.titleOfSelectedItem]; }
             catch (const std::exception& error) { [self error:error]; }
         }
         return;
     }
     auto menu=[NSMenu new];
-    for (NSArray* pair in @[@[@"2D-карта",@"Map2D"],@[@"Интерфейс",@"Interface"],@[@"Визуальная новелла",@"VisualNovel"],@[@"Группа",@"Group"],@[@"Камера 2D",@"Camera"],@[@"Мебель",@"Furniture"],
+    for (NSArray* pair in @[@[@"Tile-Map",@"Map2D"],@[@"Интерфейс",@"Interface"],@[@"Визуальная новелла",@"VisualNovel"],@[@"Группа",@"Group"],@[@"Камера 2D",@"Camera"],@[@"Object",@"Object"],
                            @[@"Источник света 2D",@"Light2D"],@[@"Преграда света",@"ShadowCaster2D"],@[@"Триггер",@"Trigger"],@[@"Дверь 2D",@"Door2D"],@[@"Интерактивный объект",@"Interaction2D"]]) {
         auto item=[[NSMenuItem alloc] initWithTitle:pair[0] action:@selector(addFromMenu:) keyEquivalent:@""];
         item.target=self;
@@ -3179,7 +4141,7 @@ std::string tabScene(std::string_view tab) {
 }
 - (std::string)addObject:(const std::string&)type name:(NSString*)name {
     auto doc = [self document];
-    const bool child = type=="Camera" || type=="Furniture" || type=="Light2D" || type=="ShadowCaster2D" || type=="Trigger" || type=="Door2D" || type=="Interaction2D";
+    const bool child = type=="Camera" || type=="Furniture" || type=="Object" || type=="Light2D" || type=="ShadowCaster2D" || type=="Trigger" || type=="Door2D" || type=="Interaction2D";
     if (!doc || (!child && type!="Map2D" && type!="Interface" && type!="VisualNovel" && type!="Group"))
         throw std::runtime_error("Choose a supported scene object type");
     const auto key = cpp(NSUUID.UUID.UUIDString.lowercaseString);
@@ -3193,8 +4155,22 @@ std::string tabScene(std::string_view tab) {
         const auto world = cn::loadMap2D(*_project, *target);
         item["x"] = int(world.spawn.x);
         item["y"] = int(world.spawn.y);
-        if (type=="Camera") { item["width"]=480; item["height"]=270; item["follow"]=true; }
+        if (type!="Furniture") item["type"]="Object";
+        if (type=="Camera") {
+            item["camera"]=Json::object();
+            item["width"]=480; item["height"]=270; item["follow"]=true;
+        }
+        if (type=="Light2D") {
+            item["lightSource"]=Json::object();
+            item["snapToGrid"]=false;
+            item["x"]=world.spawn.x;
+            item["y"]=world.spawn.y;
+        }
+        if (type=="ShadowCaster2D") item["shadowCaster"]=Json::object();
+        if (type=="Trigger") item["trigger"]=Json::object();
+        if (type=="Interaction2D") item["on_interaction"]=Json::array();
         if (type=="Door2D") {
+            item["door"]=Json::object();
             if (world.columns<2 || world.rows<2) throw std::runtime_error("На карте требуется место для проёма 2 × 2");
             const auto x=std::clamp(int(world.spawn.x/world.tileWidth)+1,0,world.columns-2);
             const auto y=std::clamp(int(world.spawn.y/world.tileHeight),0,world.rows-2);
@@ -3202,11 +4178,11 @@ std::string tabScene(std::string_view tab) {
         }
         if (type=="Interaction2D") item.update({{"width",16},{"height",16}});
         auto& children = (*target)["children"];
-        if (type=="Camera" && std::any_of(children.begin(), children.end(), [](const auto& entry){return entry.value("type",std::string{})=="Camera";}))
+        if (type=="Camera" && std::any_of(children.begin(), children.end(), [](const auto& entry){return cn::sceneObjectType(entry)=="Camera";}))
             throw std::runtime_error("У карты уже есть камера. Выберите её в иерархии.");
         children.push_back(std::move(item));
     });
-    doc->selected=key;
+    doc->selectObject(key);
     [self refresh];
     return key;
 }
@@ -3224,13 +4200,18 @@ std::string tabScene(std::string_view tab) {
     if (!doc || _project->locked()) return;
     const auto* node=cn::findNode(doc->data.at("objects"),doc->selected);
     const auto type=node?node->value("type",std::string{}):std::string{};
-    if (type!="Furniture" && type!="Map2D") return;
+    if (type!="Furniture" && type!="Object" && type!="Map2D") return;
     auto entries=objectLibrary(*_project);
     if (entries.empty()) { [self report:@"В папке Assets нет готовых объектов .furniture"]; return; }
     const auto scene=_active;
-    const auto selected=type=="Furniture"?doc->selected:std::string{};
-    auto picker=[[CNObjectLibrary alloc] initWithEntries:std::move(entries)
-        current:(selected.empty()?std::string{}:node->value("asset",std::string{}))];
+    const auto selected=type=="Map2D"?std::vector<std::string>{}:doc->selection();
+    auto current=selected.empty()?std::string{}:node->value("asset",std::string{});
+    for (const auto& id : selected) {
+        const auto* item=cn::findNode(doc->data.at("objects"),id);
+        if (!item || item->at("type")!="Furniture") return;
+        if (item->value("asset",std::string{})!=current) current.clear();
+    }
+    auto picker=[[CNObjectLibrary alloc] initWithEntries:std::move(entries) current:current];
     auto alert=[NSAlert new];
     alert.messageText=@"Библиотека объектов";
     alert.accessoryView=picker.view;
@@ -3242,21 +4223,25 @@ std::string tabScene(std::string_view tab) {
         if (file.empty()) return;
         try {
             if (selected.empty()) [self placeFurniture:file];
-            else [self replaceFurniture:selected asset:file];
+            else if (doc->selection()==selected) [self replaceFurnitureSelection:selected asset:file];
         } catch (const std::exception& error) { [self error:error]; }
     }];
     [picker revealSelection];
 }
 
-- (BOOL)dropFurniture:(NSURL*)url scene:(const std::string&)scene object:(const std::string&)idName {
+- (BOOL)dropFurniture:(NSURL*)url scene:(const std::string&)scene objects:(const std::vector<std::string>&)ids {
     auto doc=[self document];
-    if (!doc || _active!=scene || doc->selected!=idName || _project->locked()) return NO;
+    if (!doc || _active!=scene || doc->selection()!=ids || _project->locked()) return NO;
     const auto* map=cn::findMap2D(doc->data.at("objects"));
-    if (!map || !map->contains("children") || !cn::findNode(map->at("children"),idName)) return NO;
+    if (!map || !map->contains("children")) return NO;
+    for (const auto& id : ids) {
+        const auto* item=cn::findNode(map->at("children"),id);
+        if (!item || item->at("type")!="Furniture") return NO;
+    }
     ObjectImport imported;
     try {
         imported=importObjectAsset(*_project,fs::path(cpp(url.path)));
-        [self replaceFurniture:idName asset:imported.asset];
+        [self replaceFurnitureSelection:ids asset:imported.asset];
     } catch (const std::exception& error) {
         if (!imported.newDirectory.empty()) {
             std::error_code cleanup;
@@ -3272,30 +4257,39 @@ std::string tabScene(std::string_view tab) {
     return YES;
 }
 
-- (void)replaceFurniture:(const std::string&)idName asset:(const std::string&)file {
+- (void)replaceFurnitureSelection:(const std::vector<std::string>&)ids asset:(const std::string&)file {
     auto doc=[self document];
     const auto asset=cn::readJson(_project->asset(file));
-    const auto orientation=libraryOrientation(*_project,asset);
+    const auto orientation=cn::studio::furnitureOrientation(*_project,asset);
     const auto cells=cn::furnitureCells(asset,orientation);
     const auto kind=cn::furnitureKind(asset);
     bool moved=false;
     doc->change([&](Json& data) {
         auto& root=data.at("objects");
         const auto* map=cn::findMap2D(root);
-        auto* item=cn::findNode(root,idName);
-        if (!map || !item || item->value("type",std::string{})!="Furniture") return;
-        if (item->value("asset",std::string{})==file) return;
-        auto vacant=cn::loadMap2D(*_project,*map,idName);
-        cn::studio::applyPlacementVariables(vacant,cn::variableDefaults(_project->data),cn::variableDefaults(data));
-        const SDL_FPoint anchor{item->value("x",0.f),item->value("y",0.f)};
-        const auto position=cn::studio::nearestFurniturePosition(vacant,kind,cells,anchor,true);
-        if (!position) throw std::runtime_error("Рядом с объектом нет подходящего места для этого ассета");
-        for (const char* key : {"spriteOffset","spriteRegion","overlayAsset","flipX","solid","depthOffset","overhead","castsShadows"})
-            item->erase(key);
-        (*item)["asset"]=file;
-        (*item)["orientation"]=orientation;
-        moved=position->x!=anchor.x || position->y!=anchor.y;
-        if (moved) cn::studio::setObjectPosition(*item,position->x,position->y);
+        if (!map || !map->contains("children")) throw std::runtime_error("Откройте редактируемую 2D-карту");
+        for (const auto& idName : ids) {
+            auto* item=cn::findNode(root,idName);
+            if (!item || (item->at("type")!="Furniture" && item->at("type")!="Object"))
+                throw std::runtime_error("Выберите Object или мебель на карте");
+            auto& artwork=item->at("type")=="Object"?(*item)["sprite"]:*item;
+            if (!artwork.is_object()) artwork=Json::object();
+            if (artwork.value("asset",std::string{})==file) continue;
+            auto vacant=cn::loadMap2D(*_project,*map,idName);
+            cn::studio::applyPlacementVariables(vacant,cn::variableDefaults(_project->data),cn::variableDefaults(data));
+            const SDL_FPoint anchor{item->value("x",0.f),item->value("y",0.f)};
+            const auto position=cn::studio::nearestFurniturePosition(vacant,kind,cells,anchor,
+                item->at("type")=="Furniture" || !cn::studio::snapsToGrid(*item));
+            if (!position) throw std::runtime_error("Рядом с объектом нет подходящего места для этого ассета");
+            for (const char* key : {"spriteOffset","spriteRegion","overlayAsset","flipX","solid","depthOffset","overhead","castsShadows"})
+                artwork.erase(key);
+            artwork["asset"]=file;
+            artwork["orientation"]=orientation;
+            if (position->x!=anchor.x || position->y!=anchor.y) {
+                moved=true;
+                cn::studio::setObjectPosition(*item,position->x,position->y);
+            }
+        }
     });
     [self refresh];
     if (moved) [self report:@"Для нового ассета выбрана ближайшая подходящая позиция"];
@@ -3304,58 +4298,14 @@ std::string tabScene(std::string_view tab) {
 - (void)placeFurniture:(const std::string&)file {
     auto doc=[self document];
     if (!doc || _project->locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
-    const auto asset=cn::readJson(_project->asset(file));
-    const auto orientation=libraryOrientation(*_project,asset);
-    const auto cells=cn::furnitureCells(asset,orientation);
-    const auto kind=cn::furnitureKind(asset);
-    const auto id=cpp(NSUUID.UUID.UUIDString.lowercaseString);
-    doc->change([&](Json& data) {
-        auto& root=data.at("objects");
-        const auto* map=cn::findMap2D(root);
-        if (!map) throw std::runtime_error("Откройте редактируемую 2D-карту");
-        auto* target=cn::findNode(root,map->at("id").get<std::string>());
-        auto world=cn::loadMap2D(*_project,*map);
-        cn::studio::applyPlacementVariables(world,cn::variableDefaults(_project->data),cn::variableDefaults(data));
-        const auto position=cn::studio::nearestFurniturePosition(world,kind,cells,world.spawn,false);
-        if (!position) throw std::runtime_error("Рядом с точкой появления нет подходящего места для этого объекта");
-        auto& children=(*target)["children"];
-        auto group=std::find_if(children.begin(),children.end(),[](const auto& item){
-            return item.value("id",std::string{})=="furniture" && item.value("type",std::string{})=="Group";
-        });
-        auto& destination=group==children.end()?children:(*group)["children"];
-        destination.push_back({{"id",id},{"name",asset.at("name")},{"type","Furniture"},{"asset",file},
-                               {"x",position->x},{"y",position->y},{"orientation",orientation}});
-    });
-    doc->selected=id;
+    cn::studio::placeFurnitureAsset(*_project,*doc,file,cpp(NSUUID.UUID.UUIDString.lowercaseString));
     [self refresh];
 }
 
 - (void)moveObject:(const std::string&)idName x:(double)x y:(double)y {
     auto doc=[self document];
-    if (!doc || _project->locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
-    const auto& nodes=doc->data.at("objects");
-    const auto* map=cn::findMap2D(nodes);
-    const auto* item=map && map->contains("children")?cn::findNode(map->at("children"),idName):nullptr;
-    if (!item || !item->contains("x") || !item->contains("y"))
-        throw std::runtime_error("Укажите объект на карте");
-    if (doc->editorLocked.contains(idName) || !item->value("enabled",true))
-        throw std::runtime_error("Объект заблокирован или отключён");
-    const auto game=cn::variableDefaults(_project->data);
-    const auto local=cn::variableDefaults(doc->data);
-    auto world=cn::loadMap2D(*_project,*map);
-    cn::studio::applyPlacementVariables(world,game,local);
-    const auto object=cn::studio::movingObject(world,*item);
-    auto vacant=cn::loadMap2D(*_project,*map,idName);
-    cn::studio::applyPlacementVariables(vacant,game,local);
-    const auto target=cn::studio::movePosition(vacant,object,x,y);
-    if (target.position.x==object.origin.x && target.position.y==object.origin.y &&
-        std::isfinite(x) && std::isfinite(y) && std::abs(x)<1e7 && std::abs(y)<1e7) return;
-    if (!target.problem.empty()) throw std::runtime_error(std::string(target.problem));
-    doc->change([&](Json& data) {
-        auto& current=*cn::findNode(data.at("objects"),idName);
-        cn::studio::setObjectPosition(current,target.position.x,target.position.y);
-    });
-    [self refresh];
+    if (!doc) throw std::runtime_error("Откройте редактируемую 2D-карту");
+    if (cn::studio::moveSceneObject(*_project,*doc,idName,x,y)) [self refresh];
 }
 
 - (void)toggleLighting:(id)sender {
@@ -3408,26 +4358,10 @@ std::string tabScene(std::string_view tab) {
 }
 
 - (void)paintTile:(NSString*)layer x:(NSInteger)x y:(NSInteger)y gid:(std::uint32_t)gid {
-    auto doc = [self document];
+    auto doc=[self document];
     if (!doc || _project->locked()) return;
     try {
-        doc->change([&](Json& data) {
-            const auto* map = cn::findMap2D(data.at("objects"));
-            if (!map) return;
-            auto* node = cn::findNode(data.at("objects"), map->at("id").get<std::string>());
-            const auto source = cn::readJson(_project->asset(node->at("asset")));
-            const auto width = source.at("width").get<int>();
-            if (x<0 || y<0 || x>=width || y>=source.at("height").get<int>()) return;
-            const auto key=cpp(layer);
-            const auto match=std::find_if(source.at("layers").begin(),source.at("layers").end(),[&](const auto& entry){
-                return entry.value("name",std::string{})==key && entry.value("type",std::string{})=="tilelayer";
-            });
-            if (match==source.at("layers").end()) throw std::runtime_error("Слой тайлов не найден");
-            const auto index=y*width+x;
-            if (key=="walls" && (!gid || !match->at("data").at(index).get<std::uint32_t>()))
-                throw std::runtime_error("Облицовка меняется только на существующей стене");
-            (*node)["tileEdits"][key][std::to_string(index)] = gid;
-        });
+        cn::studio::paintTile(*_project,*doc,cpp(layer),x,y,gid);
         [self refresh];
     } catch (const std::exception& error) { [self error:error]; }
 }
@@ -3459,7 +4393,10 @@ std::string tabScene(std::string_view tab) {
     } catch (const std::exception& error) { [self error:error]; }
 }
 - (void)frame:(id)sender { (void)sender; [_map frameSelection]; }
-- (void)undo:(id)sender { (void)sender; if (auto doc=[self document]; doc && doc->undo()) { doc->selected="scene"; [self refresh]; } }
+- (void)undo:(id)sender { (void)sender; if (auto doc=[self document]; doc && doc->undo()) {
+    if (doc->additionalSelected.empty()) doc->selectObject("scene");
+    [self refresh];
+} }
 - (void)redo:(id)sender { (void)sender; if (auto doc=[self document]; doc && doc->redo()) [self refresh]; }
 - (void)save:(id)sender {
     (void)sender;
@@ -3548,13 +4485,26 @@ std::string tabScene(std::string_view tab) {
     auto doc=[self document];
     if (!doc) return;
     try {
-        const auto id=doc->selected;
-        const auto* camera=cn::findNode(doc->data.at("objects"),id);
-        if (!camera || camera->at("type")!="Camera") return;
-        const auto current=cn::readLayerMask(*camera,"cullingMask");
-        const auto mask=chooseLayerMask(@"Слои, которые видит камера",cn::objectMetadata(_project->data),current);
-        if (!mask || *mask==current) return;
-        doc->change([&](Json& data) { (*cn::findNode(data.at("objects"),id))["cullingMask"]=*mask; });
+        const auto ids=doc->selection();
+        auto common=cn::allLayers;
+        cn::LayerMask any=0,changes=0;
+        for (const auto& id : ids) {
+            const auto* camera=cn::findNode(doc->data.at("objects"),id);
+            if (!camera || camera->at("type")!="Camera") return;
+            const auto mask=cn::readLayerMask(*camera,"cullingMask");
+            common&=mask;
+            any|=mask;
+        }
+        const auto mask=chooseLayerMask(@"Слои, которые видит камера",cn::objectMetadata(_project->data),common,any^common,&changes);
+        if (!mask || !changes) return;
+        doc->change([&](Json& data) {
+            for (const auto& id : ids) {
+                auto& camera=*cn::findNode(data.at("objects"),id);
+                const auto current=cn::readLayerMask(camera,"cullingMask");
+                const auto updated=(current&~changes)|(*mask&changes);
+                if (updated!=current) camera["cullingMask"]=updated;
+            }
+        });
         [self refresh];
     } catch (const std::exception& error) { [self error:error]; }
 }
@@ -3702,7 +4652,7 @@ std::string tabScene(std::string_view tab) {
 - (void)help:(id)sender {
     (void)sender;
     auto alert=[NSAlert new];
-    alert.messageText=@"C-Novel Engine";
+    alert.messageText=@"C-Novel-Studio";
     alert.informativeText=@"Холст: колесо приближает, средняя кнопка или пробел с перетаскиванием перемещают вид, F помещает выделение в кадр.\n\n"
                            "Команды для автоматизации находятся в Tools/cnovels. Состояние открытого проекта записывается в .cnovels/studio.json.";
     [alert runModal];
@@ -3729,10 +4679,11 @@ std::string tabScene(std::string_view tab) {
         entry["tabFrames"]=std::move(tabs);
     }
     const auto doc=[self document];
-    return {{"schema",1},{"running",static_cast<bool>(running)},{"pid",NSProcessInfo.processInfo.processIdentifier},
+    const auto version=cpp([NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"");
+    return {{"schema",1},{"version",version},{"running",static_cast<bool>(running)},{"pid",NSProcessInfo.processInfo.processIdentifier},
             {"project",_project?_project->manifest.string():""},{"scene",_active},
             {"fontSize",cn::studio::fontSize()},
-            {"selection",doc?doc->selected:""},{"documents",docs},{"gameRunning",static_cast<bool>(_game.running)},
+            {"selection",doc?doc->selected:""},{"selectedObjects",doc?Json(doc->selection()):Json::array()},{"documents",docs},{"gameRunning",static_cast<bool>(_game.running)},
             {"gamePID",_game.running?_game.processIdentifier:0},{"buildRunning",static_cast<bool>(_build.running)},
             {"mapView",_map?[_map viewState]:Json::object()},
             {"tabsFrame",{bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height}},
@@ -3801,6 +4752,29 @@ std::string tabScene(std::string_view tab) {
             const auto spec=Json::parse(value);
             const auto ref=cn::readVariableRef(spec);
             [self storeVariable:ref.name value:spec.at("value") game:ref.scope==cn::VariableRef::Scope::Game];
+        } else if (action=="convert-object") {
+            [self convertObject:idName];
+        } else if (action=="set-snap-to-grid") {
+            if (_project->locked() || (value!="true" && value!="false"))
+                throw std::runtime_error("Use true or false on an editable 2D map");
+            doc->change([&](Json& data) {
+                auto& objects=data.at("objects");
+                const auto* map=cn::findMap2D(objects);
+                auto* node=cn::findNode(objects,idName);
+                if (!map || !node || !node->contains("x") || !node->contains("y"))
+                    throw std::runtime_error("Choose a spatial object");
+                const bool enabled=value=="true";
+                (*node)["snapToGrid"]=enabled;
+                if (enabled) {
+                    const auto grid=cn::loadMap2D(*_project,*map);
+                    const auto position=cn::studio::snapToGrid(grid,*node,node->at("x"),node->at("y"));
+                    cn::studio::setObjectPosition(*node,position.x,position.y);
+                }
+            });
+            [self refresh];
+        } else if (action=="set-object-component") {
+            const auto spec=Json::parse(value);
+            [self setObjectComponent:idName key:spec.at("component") value:spec.at("value")];
         } else if (action=="set-interaction") {
             [self storeInteraction:idName actions:Json::parse(value)];
         } else if (action=="bind-door") {
@@ -3808,7 +4782,7 @@ std::string tabScene(std::string_view tab) {
             const auto ref=Json::parse(value);
             doc->change([&](Json& data) {
                 auto* node=cn::findNode(data.at("objects"),idName);
-                if (!node || node->at("type")!="Door2D") throw std::runtime_error("Choose a Door2D object");
+                if (!node || cn::sceneObjectType(*node)!="Door2D") throw std::runtime_error("Choose a Door2D object");
                 if (ref.is_null()) node->erase("openWhen");
                 else {
                     if (!cn::variable(cn::readVariableRef(ref),cn::variableDefaults(_project->data),cn::variableDefaults(data)).is_boolean())

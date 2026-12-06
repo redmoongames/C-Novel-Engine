@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Низкая картотека с коробками",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    2,
+    2
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Room/objects/archive_drawers/front.png",
+      "width": 32,
+      "height": 64,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Room/objects/archive_drawers/side.png",
+      "width": 32,
+      "height": 64,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Room/objects/archive_drawers/side.png",
+      "width": 32,
+      "height": 64,
+      "footprint": [
+        2,
+        2
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    }
+  }
+}

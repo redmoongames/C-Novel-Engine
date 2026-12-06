@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Снимки особняка с красной нитью",
+  "placement": "wall",
+  "defaultView": "front",
+  "footprint": [
+    7,
+    2
+  ],
+  "solid": false,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Room/wall_objects/photo_thread/front.png",
+      "width": 112,
+      "height": 32,
+      "footprint": [
+        7,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Room/wall_objects/photo_thread/side.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Hoshi-Room/wall_objects/photo_thread/side.png",
+      "width": 48,
+      "height": 32,
+      "footprint": [
+        3,
+        2
+      ],
+      "offset": [
+        0,
+        0
+      ]
+    }
+  }
+}

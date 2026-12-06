@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "Стул с бордовой обивкой",
+  "placement": "floor",
+  "defaultView": "front",
+  "footprint": [
+    1,
+    1
+  ],
+  "solid": true,
+  "views": {
+    "front": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/chair_rose/front.png",
+      "width": 16,
+      "height": 48,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    },
+    "right": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/chair_rose/side.png",
+      "width": 16,
+      "height": 48,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -32
+      ],
+      "flipX": true
+    },
+    "left": {
+      "image": "Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Images/Locations/Mari-Room/objects/chair_rose/side.png",
+      "width": 16,
+      "height": 48,
+      "footprint": [
+        1,
+        1
+      ],
+      "offset": [
+        0,
+        -32
+      ]
+    }
+  }
+}
