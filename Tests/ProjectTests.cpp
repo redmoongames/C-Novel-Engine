@@ -51,12 +51,23 @@ void checkInventory() {
 
 int main(int argc,char** argv) {
     try {
-        require(argc==3,"Expected starter and scratch paths");
+        require(argc==4,"Expected sample project, scratch and starter paths");
         checkInventory();
         const auto starter=cn::Project::open(argv[1]);
         require(starter.validate().empty(),"Starter must validate");
         const auto scratch=cn::fs::absolute(argv[2]);
         cn::fs::create_directories(scratch);
+        const auto minimal=cn::Project::create(scratch,"Minimal Project",argv[3]);
+        require(minimal.validate().empty() && minimal.startupScene()=="startup" &&
+                minimal.data.at("scenes").size()==1 &&
+                minimal.scenePath("startup")==minimal.asset("Assets/Scenes/startup.scene") &&
+                std::distance(cn::fs::directory_iterator(minimal.asset("Assets/Scenes")),cn::fs::directory_iterator{})==1,
+                "A new project must contain only the startup.scene file");
+        require(!minimal.data.at("startup").contains("source") && cn::fs::is_directory(minimal.asset("Assets/Scripts")),
+                "A new project must use the built-in Player and have a Lua scripts directory");
+        auto missingCustomEntry=minimal;
+        missingCustomEntry.data["startup"]["source"]="missing.cpp";
+        require(!missingCustomEntry.validate().empty(),"An explicitly configured native entry must still be validated");
         const auto project=cn::Project::create(scratch,"Story",starter.root());
         const auto directoryName = cn::defaultProjectsDirectory().filename();
         require(directoryName == "C-Novel-Projects", "Expected the common projects directory name");
@@ -179,6 +190,49 @@ int main(int argc,char** argv) {
         const auto updated=cn::interfaceElements(ui).at(index);
         require(updated.bounds==element.bounds && updated.text==element.text,"Visual edits must round trip with XML escaping");
         require(updated.click=="command game.start mansion","Editing an element must preserve its button action");
+        const auto nestedLayout=project.asset("Assets/UI/nested-menu.rml");
+        cn::writeText(nestedLayout,R"(<rml><body><div x="30" y="40">
+          <button id="button" x="12" y="8" space="parent" onclick="quit">
+            <p id="caption" x="2" y="5" space="parent" align="center">Play</p>
+            <p id="old" x="90" y="94">Old absolute label</p>
+          </button>
+        </div></body></rml>)");
+        const auto nested=cn::interfaceElements(nestedLayout);
+        require(nested.size()==4 && nested[1].parent==0 && nested[2].parent==1 && nested[1].bounds[0]==42 &&
+                nested[2].bounds[0]==44 && nested[2].bounds[1]==53 && nested[3].bounds[0]==90 && nested[3].bounds[1]==94,
+                "Relative coordinates must follow every parent while old absolute coordinates remain valid");
+        require(nested[1].text.empty() && nested[2].text=="Play" && nested[2].alignment==cn::TextAlignment::Center && nested[1].click=="quit",
+                "A nested caption must render once without changing the owning button action");
+        auto caption=nested[2];
+        caption.bounds[0]=46;
+        cn::setInterfaceElement(nestedLayout,2,caption);
+        require(cn::interfaceElements(nestedLayout).at(2).bounds==caption.bounds,
+                "The geometry editor must store moves relative to the parent for nested elements");
+        const auto column=cn::interfaceElements(R"(<rml><body><div x="30" y="40" width="160" height="240" padding="20 10">
+          <div space="parent" layout="column" width="fill" height="fill" gap="10">
+            <h1 width="fill" height="35">Title</h1>
+            <button width="fill" height="30" padding="5 2 0"><p space="parent" width="fill" height="fill">Label</p></button>
+          </div>
+        </div></body></rml>)",nestedLayout);
+        require(column.size()==5 && column[1].bounds==std::array<float,4>{40,60,140,200} &&
+                column[2].bounds==std::array<float,4>{40,60,140,35} && column[3].bounds==std::array<float,4>{40,105,140,30} &&
+                column[4].bounds==std::array<float,4>{42,110,136,25},
+                "A vertical group must lay out its children with spacing and inherit the panel's padded area");
+        const auto flex=cn::interfaceElements(R"(<rml><body><div x="10" y="20" width="220" height="100"
+          layout="flex" direction="row" padding="10" gap="10" align-items="center">
+            <div width="50" height="20" grow="1"/>
+            <div width="50" height="10" grow="2" align-self="flex-end"/>
+        </div></body></rml>)",nestedLayout);
+        require(flex.size()==3 && flex[1].bounds==std::array<float,4>{20,60,80,20} &&
+                flex[2].bounds==std::array<float,4>{110,100,110,10},
+                "Flex should distribute remaining width and allow align-self to override the parent");
+        const auto shrink=cn::interfaceElements(R"(<rml><body><div width="90" height="30" layout="flex" gap="10">
+          <div width="60" shrink="0"/><div width="40"/><div width="30"/>
+        </div></body></rml>)",nestedLayout);
+        require(shrink.size()==4 && shrink[1].bounds[2]==60 && std::abs(shrink[2].bounds[2]-40.f/7.f)<.001f &&
+                std::abs(shrink[3].bounds[2]-30.f/7.f)<.001f,
+                "Items with enabled shrink must absorb overflow in proportion to their bases");
+        cn::fs::remove_all(minimal.root());
         cn::fs::remove_all(project.root());
         std::cout << "Project, validation, undo/redo and concurrent save verified\n";
         return 0;

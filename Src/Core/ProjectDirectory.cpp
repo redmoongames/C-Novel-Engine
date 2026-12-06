@@ -56,7 +56,7 @@ fs::path userDocumentsDirectory() {
 #endif
 
 #ifndef __APPLE__
-std::vector<fs::path> appKitRecentProjects() { return {}; }
+std::vector<fs::path> legacyRecentProjects() { return {}; }
 #endif
 
 fs::path defaultProjectsDirectory() {

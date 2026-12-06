@@ -30,6 +30,12 @@ struct UiItemSlot {
     bool operator==(const UiItemSlot&) const = default;
 };
 
+struct UiListRow {
+    std::string id, title, text, image, action;
+    bool selected=false, disabled=false;
+    bool operator==(const UiListRow&) const = default;
+};
+
 struct UiState {
     int lives=0, orbs=0, stars=0;
     std::vector<int> lifeSlots;
@@ -38,6 +44,7 @@ struct UiState {
     std::string title, speaker, text, portrait;
     bool canContinue=false, canResume=false, hasLives=false, hasOrbs=false;
     std::vector<UiChoice> choices;
+    std::vector<UiListRow> rows;
     std::vector<UiItemSlot> carriedItems,equipment;
     bool inventoryAvailable=false,inventoryOpen=false,inventoryCanUse=false;
     std::string inventoryDescription,inventoryNotice;
@@ -68,12 +75,12 @@ public:
     bool pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod modifiers=SDL_KMOD_NONE);
     bool key(const SDL_Event& event);
     std::vector<std::string> takeActions();
-    bool activate(const std::string& elementId);
+    bool activate(const std::string& elementId,const std::string& documentId={});
     bool append(const std::string& documentId,const std::string& parentId,const std::string& tag,
                 const std::map<std::string,std::string>& attributes,const std::string& text={});
     std::vector<std::string> takeDiagnostics();
-    void setPreviewState(const std::string& elementId,const std::string& state);
-    std::optional<SDL_FRect> bounds(const std::string& elementId) const;
+    void setPreviewState(const std::string& elementId,const std::string& state,bool instant=false);
+    std::optional<SDL_FRect> bounds(const std::string& elementId,const std::string& documentId={}) const;
     std::optional<std::string> hitId(SDL_FPoint position,bool layoutSelection=false) const;
     std::optional<UiProperty> property(const std::string& elementId,const std::string& name) const;
 

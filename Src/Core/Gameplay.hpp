@@ -17,7 +17,7 @@ struct InteractionAction {
     Kind kind;
     VariableRef variable{VariableRef::Scope::Game, {}};
     Json value;
-    std::string target, spawn;
+    std::string target, spawn, map;
 };
 
 Json variableDefaults(const Json& document);

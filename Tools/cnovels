@@ -131,13 +131,40 @@ def validate(root, manifest):
                     if not re.fullmatch(r"-?[0-9]+", order) or not -(2 ** 31) <= int(order) < 2 ** 31:
                         raise ValueError("invalid UI order")
                 for sheet in ui.findall("./head/link"):
-                    if sheet.get("type") == "text/rcss" and sheet.get("href"):
+                    if sheet.get("type") in {"text/rcss", "text/template"} and sheet.get("href"):
                         href = sheet.get("href")
                         check(str((path.parent / href).relative_to(root)))
             if ui.get("role") != expected_role:
                 raise ValueError(f'expected UI role {expected_role}, found {ui.get("role", "")}')
         except (ET.ParseError, ValueError) as error:
             issues.append({"path": scene, "message": f"{location}: {error}"})
+
+    if pause := manifest.get("pauseMenu"):
+        try:
+            if not isinstance(pause, str) or Path(pause).suffix != ".ui":
+                raise ValueError("Pause menu requires a modal version 2 .ui document")
+            check(pause)
+            if within(root, pause).is_file():
+                interface(pause, "rpg", "project.cnproj")
+                document = ET.parse(within(root, pause)).getroot()
+                if document.get("input") != "modal" or document.get("version") != "2":
+                    raise ValueError("Pause menu requires a modal version 2 .ui document")
+        except (ET.ParseError, ValueError) as error:
+            issues.append({"path": "project.cnproj", "message": str(error)})
+
+    def has_map(nodes, map_id):
+        return any(node.get("enabled", True) and
+                   ((node.get("type") == "Map2D" and node.get("id") == map_id and bool(node.get("asset"))) or
+                    has_map(node.get("children", []), map_id)) for node in nodes)
+
+    scene_sources = {}
+
+    def scene_source(scene_id):
+        if scene_id not in scene_sources:
+            location = manifest["scenes"].get(scene_id)
+            path = within(root, location) if location else None
+            scene_sources[scene_id] = read(path) if path and path.is_file() else {}
+        return scene_sources[scene_id]
 
     def visit(nodes, ids, scene, parent_enabled=True):
         for node in nodes:
@@ -160,6 +187,22 @@ def validate(root, manifest):
                     check(node[field])
             if node.get("type") == "Interface":
                 interface(node.get("asset"), "rpg", scene)
+                if "canvas" in node:
+                    canvas = node["canvas"]
+                    asset = node.get("asset", "")
+                    if (not isinstance(canvas, dict) or type(canvas.get("order", 0)) is not int or
+                            not -(2 ** 31) <= canvas.get("order", 0) < 2 ** 31 or
+                            canvas.get("input", "") not in ("", "modal", "overlay") or
+                            not isinstance(canvas.get("focus", ""), str)):
+                        issues.append({"path": scene, "message": f"{key} has invalid Canvas settings"})
+                    elif asset.endswith(".ui") and within(root, asset).is_file():
+                        try:
+                            if ET.parse(within(root, asset)).getroot().get("version") != "2":
+                                issues.append({"path": scene, "message": f"{key} requires version 2 UI for Canvas settings"})
+                        except ET.ParseError:
+                            pass
+                    elif not asset.endswith(".ui"):
+                        issues.append({"path": scene, "message": f"{key} requires version 2 UI for Canvas settings"})
             if node.get("type") == "VisualNovel":
                 role = "radio" if node.get("mode") == "overlay" else "visual-novel"
                 interface(node.get("layout"), role, scene)
@@ -226,15 +269,23 @@ def validate(root, manifest):
                         if not isinstance(target, str) or not target or target not in manifest["scenes"]:
                             issues.append({"path": scene,
                                            "message": f"Unknown interaction target {target!r} on {key} ({field})"})
+                        elif "map" in action and (not isinstance(action["map"], str) or
+                                (action["map"] and not has_map(scene_source(target).get("objects", []), action["map"]))):
+                            issues.append({"path": scene, "message": f"Unavailable map {action['map']!r} on {key} ({field})"})
             visit(node.get("children", []), ids, scene, enabled)
-    check(manifest["startup"]["source"])
+    if "source" in manifest["startup"]:
+        check(manifest["startup"]["source"])
     if manifest["startup"]["scene"] not in manifest["scenes"]:
         issues.append({"path": "project.cnproj", "message": "Unknown start scene"})
     for key, file in manifest["scenes"].items():
         check(file)
         path = within(root, file)
         if path.is_file():
-            scene = read(path)
+            scene = scene_source(key)
+            for field, owner in (("defaultMap", scene), ("backgroundMap", scene_source(scene.get("backgroundScene", "")))):
+                map_id = scene.get(field, "")
+                if not isinstance(map_id, str) or (map_id and not has_map(owner.get("objects", []), map_id)):
+                    issues.append({"path": file, "message": f"Unavailable {field}: {map_id!r}"})
             if scene["schema"] != 1 or scene["id"] != key:
                 issues.append({"path": file, "message": "Mismatched scene schema or ID"})
             visit(scene["objects"], {"scene"}, file)
@@ -312,11 +363,10 @@ def package_ui_fonts(resources):
     copy_tree(ENGINE/"Assets/Fonts/UI", resources/"Fonts/UI")
 
 
-def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False, qt_studio_enabled=False):
+def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False):
     args = ["cmake","-S",ENGINE,"-B",build_dir,"-G","Ninja",f"-DCMAKE_BUILD_TYPE={config}",
             f"-DCNE_LOCKED_PROJECT={locked_project}",f"-DCNE_ENTRY={entry}",
-            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}",
-            f"-DCNE_QT_STUDIO={'ON' if qt_studio_enabled else 'OFF'}"]
+            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}"]
     if arch and NATIVE == "macos":
         args += [f"-DCMAKE_OSX_ARCHITECTURES={arch}"]
     run(args,log)
@@ -368,7 +418,8 @@ def build_project(args):
         write(state,{"phase":phase,"platform":args.platform,"config":args.config,"log":str(log),**data})
     try:
         status("configure")
-        entry = "" if locked else within(root,manifest["startup"]["source"])
+        startup = manifest["startup"]
+        entry = within(root,startup["source"]) if not locked and "source" in startup else ""
         configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch)
         status("compile")
         targets = [target, "locked_tile_editor"] if locked and NATIVE == "macos" else [target]
@@ -455,32 +506,6 @@ def build_project(args):
         raise RuntimeError(f"{error}. See {log}") from error
 
 
-def studio(args):
-    if NATIVE != "macos": raise ValueError("The native Studio target currently uses macOS AppKit")
-    build_dir = Path(args.build_dir).resolve() if args.build_dir else ENGINE/"Output"/"Build"/args.config
-    out = Path(args.output).resolve() if args.output else ENGINE/"Output"/"Dist"
-    out.mkdir(parents=True,exist_ok=True)
-    log = out/"studio-build.log"
-    configure(build_dir,args.config,log,studio_enabled=True)
-    run(["cmake","--build",build_dir,"--target","cnovels_studio","-j",str(args.jobs)],log)
-    with tempfile.TemporaryDirectory(prefix=".cn-studio-",dir=out) as folder:
-        source = build_dir/"Bin"/APP
-        bundle = Path(folder)/APP
-        copy_tree(source,bundle)
-        shutil.copy2(build_dir/"RmlUi-LICENSE.txt",bundle/"Contents"/"Resources"/"RmlUi-LICENSE.txt")
-        copy_tree(ENGINE/"Templates"/"Starter",bundle/"Contents"/"Resources"/"Starter")
-        package_legacy_font(bundle/"Contents/Resources/Starter/Assets/Fonts")
-        package_ui_fonts(bundle/"Contents/Resources")
-        executables = [(source/"Contents"/"MacOS"/STUDIO_NAME,bundle/"Contents"/"MacOS"/STUDIO_NAME)]
-        player = build_dir/"Bin"/"cnovels_player"
-        bundled_player = bundle/"Contents"/"MacOS"/"cnovels_player"
-        shutil.copy2(player,bundled_player)
-        executables.append((player,bundled_player))
-        mac_libraries(bundle,executables,log)
-        artifact=publish(bundle,out/APP)
-    return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
-
-
 def verify_qt_bundle(bundle, log):
     contents = bundle/"Contents"
     resources = contents/"Resources"
@@ -540,44 +565,44 @@ def verify_qt_bundle(bundle, log):
                 raise RuntimeError(f"Unbundled dependency of {binary.name}: {dep}")
 
 
-def studio_qt(args):
+def studio(args):
     tool = args.macdeployqt or shutil.which("macdeployqt")
     if not tool:
         raise ValueError("Install Qt 6 or pass the Qt SDK macdeployqt path via --macdeployqt")
-    build_dir = Path(args.build_dir).resolve() if args.build_dir else ENGINE/"Output"/"Build"/("Qt-"+args.config)
+    build_dir = Path(args.build_dir).resolve() if args.build_dir else ENGINE/"Output"/"Build"/("Studio-"+args.config)
     out = Path(args.output).resolve() if args.output else ENGINE/"Output"/"Dist"
     out.mkdir(parents=True,exist_ok=True)
-    log = out/"studio-qt-build.log"
-    configure(build_dir,args.config,log,qt_studio_enabled=True)
-    run(["cmake","--build",build_dir,"--target","cnovels_studio_qt","-j",str(args.jobs)],log)
-    app = STUDIO_NAME+"-Qt.app"
-    with tempfile.TemporaryDirectory(prefix=".cn-qt-studio-",dir=out) as folder:
-        source = build_dir/"Bin"/app
-        bundle = Path(folder)/app
+    log = out/"studio-build.log"
+    configure(build_dir,args.config,log,arch=platform.machine(),studio_enabled=True)
+    run(["cmake","--build",build_dir,"--target","cnovels_studio","-j",str(args.jobs)],log)
+    with tempfile.TemporaryDirectory(prefix=".cn-studio-",dir=out) as folder:
+        source = build_dir/"Bin"/APP
+        bundle = Path(folder)/APP
         copy_tree(source,bundle)
         shutil.copy2(build_dir/"RmlUi-LICENSE.txt",bundle/"Contents"/"Resources"/"RmlUi-LICENSE.txt")
         shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",bundle/"Contents"/"Resources"/"Lua-LICENSE.txt")
         player = bundle/"Contents"/"MacOS"/"cnovels_player"
         run([tool,bundle,f"-executable={player}","-no-codesign"],log)
+        qt_conf=bundle/"Contents"/"Resources"/"qt.conf"
+        if not qt_conf.is_file():
+            qt_conf.write_text("[Paths]\nPlugins = PlugIns\n",encoding="ascii")
         verify_qt_bundle(bundle,log)
         run(["codesign","--force","--deep","--sign","-",bundle],log)
         run(["codesign","--verify","--deep","--strict",bundle],log)
         starter=bundle/"Contents"/"Resources"/"Starter"
         env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
-        run([player,"--project",starter,"--scene","prologue","--activate","next","--expect-scene","mansion","--frames","1"],
+        run([player,"--project",starter,"--activate","start-playing","--expect-scene","startup","--frames","1"],
             log,env=env)
-        artifact=publish(bundle,out/app)
+        artifact=publish(bundle,out/APP)
     return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
 
 
 def agent(args):
     root,_=project(args.project)
-    directory=root/".cnovels"
-    project_state=directory
-    if args.studio=="qt":
-        directory=directory/"QtAgent"
+    project_state=root/".cnovels"
+    directory=project_state/"QtAgent"
     if args.action=="status":
-        player=project_state/("QtPlaytest/player.json" if args.studio=="qt" else "player.json")
+        player=project_state/"QtPlaytest"/"player.json"
         return {"ok":True,"studio":read(directory/"studio.json") if (directory/"studio.json").exists() else None,
                 "build":read(project_state/"build.json") if (project_state/"build.json").exists() else None,
                 "player":read(player) if player.exists() else None}
@@ -599,11 +624,88 @@ def agent(args):
     raise ValueError("Studio did not respond before the timeout")
 
 
+def migrate_hierarchy(args):
+    root, manifest = project(args.project)
+    issues = validate(root, manifest)
+    if issues:
+        return {"ok": False, "issues": issues}
+    markers = {"Camera": "camera", "Player": "player", "Door2D": "door",
+               "ShadowCaster2D": "shadowCaster", "Trigger": "trigger", "Interaction2D": "interaction2D"}
+    updates = {}
+    report = []
+    for scene_id, file in manifest["scenes"].items():
+        scene = read(within(root, file))
+        before = json.dumps(scene, ensure_ascii=False)
+        folders = scene.setdefault("editorFolders", {})
+        counts = {"objects": 0, "folders": 0}
+        # Keep legacy groups that carry fields or whose IDs are referenced.
+        mentions = {}
+        def index(value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key != "id": index(child)
+            elif isinstance(value, list):
+                for child in value: index(child)
+            elif isinstance(value, str):
+                mentions[value] = mentions.get(value, 0) + 1
+        index(scene)
+
+        def migrate(nodes, owner=None, parent=None, folder=None):
+            result = []
+            for node in nodes:
+                kind, identifier = node["type"], node["id"]
+                if (owner and kind == "Group" and not mentions.get(identifier) and
+                        identifier not in folders and set(node) <= {"id", "type", "name", "editorName", "children"}):
+                    entry = {"owner": owner, "parent": folder or parent, "members": [],
+                             "name": node.get("editorName", node.get("name", identifier))}
+                    folders[identifier] = entry
+                    result.extend(migrate(node.get("children", []), owner, parent, identifier))
+                    counts["folders"] += 1
+                    continue
+                if folder:
+                    folders[folder]["members"].append(identifier)
+                if owner and kind in markers:
+                    node["type"] = "Object"
+                    node[markers[kind]] = {}
+                    counts["objects"] += 1
+                child_owner = identifier if kind == "Map2D" else None if kind == "Interface" else owner
+                if "children" in node:
+                    node["children"] = migrate(node["children"], child_owner, identifier)
+                result.append(node)
+            return result
+
+        scene["objects"] = migrate(scene["objects"])
+        if not folders:
+            scene.pop("editorFolders", None)
+        if before != json.dumps(scene, ensure_ascii=False):
+            updates[file] = scene
+            report.append({"scene": scene_id, **counts})
+    result = {"ok": True, "scenes": len(manifest["scenes"]), "changed": len(updates),
+              "objects": sum(row["objects"] for row in report), "folders": sum(row["folders"] for row in report),
+              "details": report}
+    if not args.output:
+        return result
+    destination = Path(args.output).resolve()
+    if destination.exists() or destination.is_relative_to(root):
+        raise ValueError("Choose a new output directory outside the source project")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cn-migration-", dir=destination.parent) as directory:
+        staged = Path(directory)/"project"
+        shutil.copytree(root, staged, ignore=shutil.ignore_patterns(".git", ".cnovels", "Output", ".DS_Store"))
+        for file, scene in updates.items():
+            write(within(staged, file), scene)
+        issues = validate(staged, manifest)
+        if issues:
+            return {"ok": False, "issues": issues}
+        staged.rename(destination)
+    return {**result, "output": str(destination/"project.cnproj")}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
-    for name in ("inspect","validate","build","agent"):
+    for name in ("inspect","validate","build","agent","migrate-hierarchy"):
         sub=commands.add_parser(name)
         sub.add_argument("project")
     for name in ("build","studio"):
@@ -612,15 +714,16 @@ def main():
         sub.add_argument("--build-dir")
         sub.add_argument("--output")
         sub.add_argument("--jobs",default=6,type=int)
-    commands.choices["studio"].add_argument("--qt",action="store_true")
+    commands.choices["studio"].add_argument("--qt",action="store_true",help=argparse.SUPPRESS)
     commands.choices["studio"].add_argument("--macdeployqt")
+    commands.choices["migrate-hierarchy"].add_argument("--output",help="write a migrated copy to a new directory")
     build=commands.choices["build"]
     build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
     build.add_argument("--arch")
     build.add_argument("--version")
     live=commands.choices["agent"]
     live.add_argument("action",choices=["status","open","document","select","add","move","convert-object","set-snap-to-grid","set-object-component","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
-    live.add_argument("--studio",choices=["appkit","qt"],default="appkit")
+    live.add_argument("--studio",choices=["qt"],help=argparse.SUPPRESS)
     live.add_argument("--scene",default="")
     live.add_argument("--node",default="")
     live.add_argument("--type",default="Group")
@@ -629,9 +732,10 @@ def main():
     args=parser.parse_args()
     if args.command=="studio":
         if NATIVE!="macos": raise ValueError("Studio packaging is currently available on macOS")
-        return studio_qt(args) if args.qt else studio(args)
+        return studio(args)
     if args.command=="build": return build_project(args)
     if args.command=="agent": return agent(args)
+    if args.command=="migrate-hierarchy": return migrate_hierarchy(args)
     root,manifest=project(args.project)
     if args.command=="validate":
         issues=validate(root,manifest)

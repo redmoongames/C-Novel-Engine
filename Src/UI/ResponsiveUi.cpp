@@ -1,4 +1,6 @@
 #include "UI/ResponsiveUi.hpp"
+#include "UI/ImageDecorator.hpp"
+#include "UI/SdlUiLayers.hpp"
 
 #include "stb_image.h"
 
@@ -7,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <limits>
 
 #include <set>
@@ -32,13 +35,25 @@ public:
         try {
             const auto path=fs::weakly_canonical(*root/fs::path(std::u8string(source.begin(),source.end())));
             if (!containsPath(*root,path)) return {};
+            const std::string* draft=nullptr;
             if (overrides) {
                 const auto match=overrides->find(path);
-                if (match!=overrides->end())
-                    return reinterpret_cast<Rml::FileHandle>(SDL_IOFromConstMem(match->second.data(),match->second.size()));
+                if (match!=overrides->end()) draft=&match->second;
             }
+            if (path.extension()==".rml" && (draft || fs::is_regular_file(path))) {
+                const auto text=draft?*draft:readText(path);
+                if (text.find("<template")!=std::string::npos && text.find("data-cn-")!=std::string::npos) {
+                    const UiDocument document{path,text,UiRole::Rpg,2,0,{},false};
+                    const auto markup=renderableUiMarkup(document);
+                    std::unique_ptr<SDL_IOStream,decltype(&SDL_CloseIO)> file(SDL_IOFromDynamicMem(),SDL_CloseIO);
+                    if (!file || SDL_WriteIO(file.get(),markup.data(),markup.size())!=markup.size() ||
+                        SDL_SeekIO(file.get(),0,SDL_IO_SEEK_SET)<0) return {};
+                    return reinterpret_cast<Rml::FileHandle>(file.release());
+                }
+            }
+            if (draft) return reinterpret_cast<Rml::FileHandle>(SDL_IOFromConstMem(draft->data(),draft->size()));
             return reinterpret_cast<Rml::FileHandle>(SDL_IOFromFile(utf8(path).c_str(),"rb"));
-        } catch (const fs::filesystem_error&) { return {}; }
+        } catch (const std::exception&) { return {}; }
     }
 
     void Close(Rml::FileHandle file) override { SDL_CloseIO(reinterpret_cast<SDL_IOStream*>(file)); }
@@ -105,6 +120,7 @@ struct RmlSession {
     ProjectFiles files;
     UiLog system;
     ProjectFontEngine fontEngine{files};
+    std::unique_ptr<ImageDecoratorInstancer> images;
     std::map<fs::path,std::string> fontBytes;
     bool fontsLoaded=false;
     unsigned nextContext=0;
@@ -120,6 +136,8 @@ struct RmlSession {
         for (const auto* language : {"hi","mr","ne","sa"})
             fontEngine.RegisterLanguage(language,"Deva",TextFlowDirection::LeftToRight);
         if (!Rml::Initialise()) throw std::runtime_error("Could not initialise RmlUi");
+        images=std::make_unique<ImageDecoratorInstancer>();
+        Rml::Factory::RegisterDecoratorInstancer("cn-image",images.get());
     }
     ~RmlSession() { Rml::Shutdown(); }
 
@@ -170,7 +188,8 @@ struct FileScope {
 
 class SdlUiRenderer final : public Rml::RenderInterface {
 public:
-    explicit SdlUiRenderer(SDL_Renderer* renderer):renderer_(renderer) {}
+    explicit SdlUiRenderer(SDL_Renderer* renderer):renderer_(renderer),layers_(renderer) {}
+    void begin() { layers_.begin(); }
 
     Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,Rml::Span<const int> indices) override {
         auto mesh=std::make_unique<Mesh>();
@@ -187,42 +206,55 @@ public:
     }
 
     void RenderGeometry(Rml::CompiledGeometryHandle handle,Rml::Vector2f offset,Rml::TextureHandle texture) override {
-        const auto& mesh=*reinterpret_cast<const Mesh*>(handle);
-        vertices_=mesh.vertices;
-        for (auto& vertex : vertices_) {
-            vertex.position.x+=offset.x;
-            vertex.position.y+=offset.y;
-            if (transform_) {
-                const auto point=*transform_*Rml::Vector4f(vertex.position.x,vertex.position.y,0.f,1.f);
-                if (point.w!=0.f) vertex.position={point.x/point.w,point.y/point.w};
-            }
-        }
+        if (!layers_.canDraw()) return;
+        const auto& mesh=positionMesh(handle,offset);
         SDL_RenderGeometry(renderer_,reinterpret_cast<SDL_Texture*>(texture),vertices_.data(),
                            static_cast<int>(vertices_.size()),mesh.indices.data(),static_cast<int>(mesh.indices.size()));
     }
 
+    void EnableClipMask(bool enabled) override { layers_.maskEnabled(enabled); }
+    void RenderToClipMask(Rml::ClipMaskOperation operation,Rml::CompiledGeometryHandle handle,Rml::Vector2f offset) override {
+        const auto& mesh=positionMesh(handle,offset);
+        layers_.mask(operation,vertices_,mesh.indices);
+    }
+    Rml::LayerHandle PushLayer() override { return layers_.push(); }
+    void PopLayer() override { layers_.pop(); }
+    void CompositeLayers(Rml::LayerHandle source,Rml::LayerHandle destination,Rml::BlendMode blend,
+                         Rml::Span<const Rml::CompiledFilterHandle> filters) override {
+        layers_.composite(source,destination,blend,filters);
+    }
+    Rml::CompiledFilterHandle CompileFilter(const Rml::String& name,const Rml::Dictionary& parameters) override {
+        if (name!="blur") return 0;
+        return reinterpret_cast<Rml::CompiledFilterHandle>(new float(std::clamp(Rml::Get(parameters,"sigma",0.f),0.f,64.f)));
+    }
+    void ReleaseFilter(Rml::CompiledFilterHandle filter) override { delete reinterpret_cast<float*>(filter); }
+
     void ReleaseGeometry(Rml::CompiledGeometryHandle handle) override { delete reinterpret_cast<Mesh*>(handle); }
     void EnableScissorRegion(bool enable) override {
         clipped_=enable;
-        SDL_SetRenderClipRect(renderer_,enable?&clip_:nullptr);
+        layers_.scissor(enable?&clip_:nullptr);
     }
     void SetScissorRegion(Rml::Rectanglei region) override {
         clip_={region.Left(),region.Top(),region.Width(),region.Height()};
-        if (clipped_) SDL_SetRenderClipRect(renderer_,&clip_);
+        if (clipped_) layers_.scissor(&clip_);
     }
     void SetTransform(const Rml::Matrix4f* transform) override {
         transform_=transform?std::optional<Rml::Matrix4f>{*transform}:std::nullopt;
     }
     Rml::TextureHandle LoadTexture(Rml::Vector2i& size,const Rml::String& source) override {
         Rml::String bytes;
-        if (!session().files.LoadFile(source,bytes) || bytes.size()>std::numeric_limits<int>::max()) return {};
+        const bool nearest=source.ends_with(nearestImageSuffix);
+        const auto file=nearest?source.substr(0,source.size()-nearestImageSuffix.size()):source;
+        if (!session().files.LoadFile(file,bytes) || bytes.size()>std::numeric_limits<int>::max()) return {};
         int width=0,height=0,channels=0;
         const std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> image(
             stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()),static_cast<int>(bytes.size()),
                                   &width,&height,&channels,4),stbi_image_free);
         if (!image) return {};
         size={width,height};
-        return texture(image.get(),size);
+        const auto handle=texture(image.get(),size);
+        if (nearest && handle) SDL_SetTextureScaleMode(reinterpret_cast<SDL_Texture*>(handle),SDL_SCALEMODE_NEAREST);
+        return handle;
     }
     Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source,Rml::Vector2i size) override {
         std::vector<Rml::byte> data(source.begin(),source.end());
@@ -237,6 +269,22 @@ public:
     void ReleaseTexture(Rml::TextureHandle handle) override { SDL_DestroyTexture(reinterpret_cast<SDL_Texture*>(handle)); }
 
 private:
+    struct Mesh { std::vector<SDL_Vertex> vertices; std::vector<int> indices; };
+
+    const Mesh& positionMesh(Rml::CompiledGeometryHandle handle,Rml::Vector2f offset) {
+        const auto& mesh=*reinterpret_cast<const Mesh*>(handle);
+        vertices_=mesh.vertices;
+        for (auto& vertex : vertices_) {
+            vertex.position.x+=offset.x;
+            vertex.position.y+=offset.y;
+            if (transform_) {
+                const auto point=*transform_*Rml::Vector4f(vertex.position.x,vertex.position.y,0.f,1.f);
+                if (point.w!=0.f) vertex.position={point.x/point.w,point.y/point.w};
+            }
+        }
+        return mesh;
+    }
+
     Rml::TextureHandle texture(const unsigned char* pixels,Rml::Vector2i size) const {
         const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
             SDL_CreateSurfaceFrom(size.x,size.y,SDL_PIXELFORMAT_RGBA32,const_cast<unsigned char*>(pixels),size.x*4),
@@ -247,8 +295,8 @@ private:
         return reinterpret_cast<Rml::TextureHandle>(output);
     }
 
-    struct Mesh { std::vector<SDL_Vertex> vertices; std::vector<int> indices; };
     SDL_Renderer* renderer_;
+    SdlUiLayers layers_;
     std::vector<SDL_Vertex> vertices_;
     std::optional<Rml::Matrix4f> transform_;
     SDL_Rect clip_{};
@@ -292,6 +340,35 @@ void visitElements(Rml::Element* element,const Visit& visit) {
     for (int i=0;i<element->GetNumChildren();++i) visitElements(element->GetChild(i),visit);
 }
 
+bool layoutGrid(Rml::Element* element) {
+    const auto columns=element->GetAttribute<int>("data-cn-columns",0);
+    if (columns<1 || !element->IsVisible(true)) return false;
+    const auto& box=element->GetBox();
+    const float width=std::max(0.f,element->GetClientWidth()-
+        box.GetEdge(Rml::BoxArea::Padding,Rml::BoxEdge::Left)-box.GetEdge(Rml::BoxArea::Padding,Rml::BoxEdge::Right));
+    const auto gap=element->GetComputedValues().column_gap();
+    using Length=Rml::Style::LengthPercentage;
+    // RmlUi resolves flex column-gap percentages against the container's width.
+    const auto spacing=gap.type==Length::Percentage?width*gap.value/100.f:gap.value;
+    const auto basis=std::floor(std::max(0.f,width-spacing*float(columns-1))/float(columns));
+    bool changed=false;
+    for (int i=0;i<element->GetNumChildren();++i) {
+        auto* child=element->GetChild(i);
+        if (child->GetTagName()=="#text") continue;
+        const auto* local=child->GetLocalProperty(Rml::PropertyId::FlexBasis);
+        if (child->HasAttribute("data-cn-grid-cell") && local && local->unit==Rml::Unit::PX && local->Get<float>()==basis) continue;
+        child->SetAttribute("data-cn-grid-cell","true");
+        child->SetProperty("box-sizing","border-box");
+        child->SetProperty("margin","0px");
+        child->SetProperty("min-width","0px");
+        child->SetProperty("flex-grow","0");
+        child->SetProperty("flex-shrink","0");
+        child->SetProperty(Rml::PropertyId::FlexBasis,Rml::Property(basis,Rml::Unit::PX));
+        changed=true;
+    }
+    return changed;
+}
+
 const char* languageFace(std::string_view language) {
     language=language.substr(0,language.find('-'));
     if (language=="ar" || language=="fa" || language=="ur" || language=="ps") return "NotoSansArabic";
@@ -332,6 +409,12 @@ bool inputControl(const Rml::Element* element) {
 }
 }
 
+bool disabledAction(const Rml::Element* element) {
+    for (;element;element=element->GetParentNode())
+        if (element->HasAttribute("disabled") || element->IsClassSet("cn-transition-hidden")) return true;
+    return false;
+}
+
 struct ResponsiveUi::Impl final : Rml::EventListener {
     fs::path root;
     UiSources sources;
@@ -359,6 +442,16 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         choice.RegisterMember("index",&UiChoice::index);
         choice.RegisterMember("text",&UiChoice::text);
         data.RegisterArray<std::vector<UiChoice>>();
+        auto row=data.RegisterStruct<UiListRow>();
+        row.RegisterMember("id",&UiListRow::id);
+        row.RegisterMember("title",&UiListRow::title);
+        row.RegisterMember("text",&UiListRow::text);
+        row.RegisterMember("image",&UiListRow::image);
+        row.RegisterMember("action",&UiListRow::action);
+        row.RegisterMember("selected",&UiListRow::selected);
+        row.RegisterMember("disabled",&UiListRow::disabled);
+        data.RegisterArray<std::vector<UiListRow>>();
+        data.Bind("rows",&state.rows);
         auto slot=data.RegisterStruct<UiItemSlot>();
         slot.RegisterMember("index",&UiItemSlot::index);
         slot.RegisterMember("count",&UiItemSlot::count);
@@ -411,6 +504,7 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
     }
 
     void ProcessEvent(Rml::Event& event) override {
+        if (disabledAction(event.GetTargetElement())) return;
         for (auto* element=event.GetTargetElement();element;element=element->GetParentNode()) {
             const auto action=element->GetAttribute<Rml::String>("data-action",{});
             if (!action.empty() && element->IsVisible() && !element->HasAttribute("disabled")) {
@@ -420,9 +514,37 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         }
     }
 
-    Rml::Element* element(const std::string& id) const {
-        for (const auto& [key,doc] : documents)
-            if (auto* element=doc->GetElementById(id)) return element;
+    std::vector<Rml::ElementDocument*> layers() const {
+        std::vector<Rml::ElementDocument*> result;
+        for (int i=context->GetNumDocuments()-1;i>=0;--i) result.push_back(context->GetDocument(i));
+        std::ranges::stable_sort(result,std::greater{},[](const auto* doc){ return doc->GetZIndex(); });
+        return result;
+    }
+
+    Rml::ElementDocument* modalLayer() const {
+        for (auto* document : layers()) if (document->IsModal() && document->IsVisible()) return document;
+        return nullptr;
+    }
+
+    Rml::Element* element(const std::string& id,bool design=false,const std::string& documentId={}) const {
+        if (id.empty()) return nullptr;
+        auto candidates=layers();
+        if (!documentId.empty()) {
+            const auto found=documents.find(documentId);
+            if (found==documents.end()) return nullptr;
+            candidates={found->second};
+        }
+        for (auto* doc : candidates) {
+            auto* exact=doc->GetElementById(id);
+            if (exact && (!design || exact->IsVisible(true))) return exact;
+            if (!design) continue;
+            Rml::Element* first=nullptr;
+            visitElements(doc,[&](Rml::Element* part){
+                if (!first && part->GetAttribute<Rml::String>("data-cn-design-id",{})==id && part->IsVisible(true))
+                    first=part;
+            });
+            if (first) return first;
+        }
         return nullptr;
     }
 };
@@ -434,6 +556,18 @@ void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const
         if (const auto found=game.find(name); found!=game.end()) return *found;
         return missing;
     };
+    state.rows.clear();
+    const auto& rows=value("ui_rows");
+    if (rows.is_array()) for (const auto& entry : rows) {
+        if (!entry.is_object()) continue;
+        const auto str=[&](const char* key) {
+            const auto part=entry.find(key);
+            return part==entry.end() || !part->is_string()?std::string{}:part->get<std::string>();
+        };
+        state.rows.push_back({str("id"),str("title"),str("text"),str("image"),str("action"),
+                             entry.contains("selected") && entry["selected"]==true,
+                             entry.contains("disabled") && entry["disabled"]==true});
+    }
     const auto& lives=value("lives");
     const auto& orbs=value("orbs");
     const auto& stars=value("stars");
@@ -490,12 +624,16 @@ void ResponsiveUi::open(std::string id,const UiDocument& document) {
             const auto key=element->GetAttribute<Rml::String>("data-loc",{});
             if (key.empty()) return;
             const auto value=ui.translate(key);
-            if (value!=key) element->SetInnerRML(Rml::StringUtilities::EncodeRml(value));
+            if (value!=key) {
+                auto* text=element->GetFirstChild();
+                if (text && text->HasAttribute("data-cn-text-content")) element=text;
+                element->SetInnerRML(Rml::StringUtilities::EncodeRml(value));
+            }
         });
     loaded->Show(document.modal?Rml::ModalFlag::Modal:Rml::ModalFlag::None,
                  focusDocument?Rml::FocusFlag::Auto:Rml::FocusFlag::None);
     useLanguageFaces(loaded,{});
-    if (!document.focus.empty())
+    if (focusDocument && !document.focus.empty())
         if (auto* target=loaded->GetElementById(document.focus)) target->Focus();
 }
 
@@ -556,6 +694,7 @@ void ResponsiveUi::setState(const UiState& state) {
     set("text",ui.state.text,state.text);
     set("portrait",ui.state.portrait,state.portrait);
     set("choices",ui.state.choices,state.choices);
+    set("rows",ui.state.rows,state.rows);
     set("can_continue",ui.state.canContinue,state.canContinue);
     set("can_resume",ui.state.canResume,state.canResume);
     set("carried_items",ui.state.carriedItems,state.carriedItems);
@@ -605,6 +744,15 @@ void ResponsiveUi::render(int width,int height,float density) {
     SDL_GetRenderDrawBlendMode(ui.renderer,&previousBlend);
     SDL_SetRenderDrawBlendMode(ui.renderer,SDL_BLENDMODE_BLEND);
     ui.context->Update();
+    // A nested grid may acquire a new width after its parent lays out.
+    for (int pass=0;pass<8;++pass) {
+        bool changed=false;
+        for (const auto& [id,document] : ui.documents)
+            visitElements(document,[&](Rml::Element* element){ changed=layoutGrid(element) || changed; });
+        if (!changed) break;
+        ui.context->Update();
+    }
+    ui.backend.begin();
     ui.context->Render();
     SDL_SetRenderClipRect(ui.renderer,wasClipped?&previousClip:nullptr);
     SDL_SetRenderDrawBlendMode(ui.renderer,previousBlend);
@@ -638,14 +786,15 @@ bool ResponsiveUi::key(const SDL_Event& event) {
         !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
         const auto shortcut=SDL_GetScancodeName(event.key.scancode);
         Rml::Element* target=nullptr;
-        for (int i=ui.context->GetNumDocuments()-1;i>=0 && !target;--i) {
-            auto* document=ui.context->GetDocument(i);
+        auto layers=ui.layers();
+        if (auto* modal=ui.modalLayer()) layers={modal};
+        for (auto* document : layers) {
+            if (target) break;
             visitElements(document,[&](Rml::Element* element) {
                 if (!target && inputControl(element) && element->HasAttribute("data-key") &&
                     element->GetAttribute<Rml::String>("data-key",{})==shortcut &&
-                    element->IsVisible(true) && !element->HasAttribute("disabled")) target=element;
+                    element->IsVisible(true) && !disabledAction(element)) target=element;
             });
-            if (document->IsModal()) break;
         }
         if (target) { target->DispatchEvent(Rml::EventId::Click,{}); return true; }
     }
@@ -660,14 +809,17 @@ bool ResponsiveUi::key(const SDL_Event& event) {
 }
 
 std::vector<std::string> ResponsiveUi::takeActions() { return std::exchange(impl_->actions,{}); }
-bool ResponsiveUi::activate(const std::string& elementId) {
-    auto* element=impl_->element(elementId);
-    if (!inputControl(element) || !element->IsVisible() || element->HasAttribute("disabled")) return false;
+bool ResponsiveUi::activate(const std::string& elementId,const std::string& documentId) {
+    auto* modal=impl_->modalLayer();
+    auto* element=modal && documentId.empty()?modal->GetElementById(elementId):
+        impl_->element(elementId,false,documentId);
+    if (!inputControl(element) || !element->IsVisible(true) || disabledAction(element) ||
+        (modal && element->GetOwnerDocument()!=modal)) return false;
     element->DispatchEvent(Rml::EventId::Click,{});
     return true;
 }
-std::optional<SDL_FRect> ResponsiveUi::bounds(const std::string& elementId) const {
-    auto* element=impl_->element(elementId);
+std::optional<SDL_FRect> ResponsiveUi::bounds(const std::string& elementId,const std::string& documentId) const {
+    auto* element=impl_->element(elementId,true,documentId);
     if (!element || !element->IsVisible(true)) return {};
     const auto point=element->GetAbsoluteOffset(Rml::BoxArea::Border);
     const auto size=element->GetBox().GetSize(Rml::BoxArea::Border);
@@ -679,7 +831,7 @@ std::optional<std::string> ResponsiveUi::hitId(SDL_FPoint position,bool layoutSe
             if (!element->IsVisible()) return nullptr;
             for (int i=element->GetNumChildren()-1;i>=0;--i)
                 if (auto* hit=self(self,element->GetChild(i))) return hit;
-            if (element->GetId().empty()) return nullptr;
+            if (element->GetId().empty() && !element->HasAttribute("data-cn-design-id")) return nullptr;
             const auto offset=element->GetAbsoluteOffset(Rml::BoxArea::Border);
             const auto dimensions=element->GetBox().GetSize(Rml::BoxArea::Border);
             const SDL_FRect rect{offset.x,offset.y,dimensions.x,dimensions.y};
@@ -687,7 +839,7 @@ std::optional<std::string> ResponsiveUi::hitId(SDL_FPoint position,bool layoutSe
         };
         auto& context=*impl_->context;
         for (int i=context.GetNumDocuments()-1;i>=0;--i)
-            if (auto* hit=find(find,context.GetDocument(i))) return hit->GetId();
+            if (auto* hit=find(find,context.GetDocument(i))) return hit->GetAttribute<Rml::String>("data-cn-design-id",hit->GetId());
         return {};
     }
     auto* element=impl_->context->GetElementAtPoint({position.x,position.y});
@@ -696,7 +848,7 @@ std::optional<std::string> ResponsiveUi::hitId(SDL_FPoint position,bool layoutSe
     return {};
 }
 std::optional<UiProperty> ResponsiveUi::property(const std::string& elementId,const std::string& name) const {
-    auto* element=impl_->element(elementId);
+    auto* element=impl_->element(elementId,true);
     const auto* property=element?element->GetProperty(name):nullptr;
     if (!property) return {};
     UiProperty info;
@@ -712,9 +864,13 @@ std::optional<UiProperty> ResponsiveUi::property(const std::string& elementId,co
 
 std::vector<std::string> ResponsiveUi::takeDiagnostics() { return std::exchange(impl_->diagnostics,{}); }
 
-void ResponsiveUi::setPreviewState(const std::string& elementId,const std::string& state) {
-    if (auto* element=impl_->element(elementId))
-        for (const auto* name : {"hover","focus","active"}) element->SetPseudoClass(name,state==name);
+void ResponsiveUi::setPreviewState(const std::string& elementId,const std::string& state,bool instant) {
+    if (auto* element=impl_->element(elementId,true)) {
+        if (instant) element->SetProperty("transition","none");
+        if (state.empty()) element->RemoveAttribute("data-cn-preview-state");
+        else element->SetAttribute("data-cn-preview-state",state);
+        for (const auto* name : {"hover","focus","active","disabled"}) element->SetPseudoClass(name,state==name);
+    }
 }
 
 bool ResponsiveUi::append(const std::string& documentId,const std::string& parentId,const std::string& tag,

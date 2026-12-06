@@ -13,6 +13,7 @@
 namespace cn {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
+inline constexpr auto scriptAssetsDirectory = "Assets/Scripts";
 
 std::string readText(const fs::path& path);
 Json readJson(const fs::path& path);
@@ -21,6 +22,11 @@ void writeJson(const fs::path& path, const Json& value);
 bool containsPath(const fs::path& base, const fs::path& candidate);
 Json* findNode(Json& nodes, std::string_view id);
 const Json* findNode(const Json& nodes, std::string_view id);
+const Json* sceneOwner(const Json& nodes,std::string_view id);
+const Json* findSceneMap(const Json& nodes,std::string_view id={});
+bool sceneRoot(const Json& node);
+struct WallComponent { int columns, faceRows, capRows; };
+WallComponent readWallComponent(const Json& object);
 std::string sceneObjectType(const Json& node);
 std::vector<std::uint8_t> wallCells(const Json& map, const Json& edits);
 
@@ -44,6 +50,7 @@ struct Document {
     fs::path path;
     Json data;
     std::string selected = "scene";
+    std::string editorMap;
     std::vector<std::string> additionalSelected;
     bool isSelected(std::string_view id) const;
     std::vector<std::string> selection() const;

@@ -164,6 +164,7 @@ void SceneLighting::add_light(SceneLight light) {
   light.center.y += padding_;
   light.shadowOrigin.x += padding_;
   light.shadowOrigin.y += padding_;
+  if (light.floorEdge) *light.floorEdge += padding_;
   if (light.radius.x > 0.f && light.radius.y > 0.f && light.color.a > 0.f) lights_.push_back(light);
 }
 
@@ -248,8 +249,13 @@ bool SceneLighting::draw_wall_receivers(SDL_Renderer* renderer, const SDL_FRect&
 }
 
 bool SceneLighting::draw_light(SDL_Renderer* renderer, const SceneLight& light, const SDL_FRect& viewport) {
-  const SDL_FRect bounds{light.center.x - light.radius.x, light.center.y - light.radius.y,
-                         2.f * light.radius.x, 2.f * light.radius.y};
+  const SDL_FRect shapeBounds{light.center.x - light.radius.x, light.center.y - light.radius.y,
+                              2.f * light.radius.x, 2.f * light.radius.y};
+  auto bounds = shapeBounds;
+  if (light.floorEdge && *light.floorEdge > bounds.y) {
+    bounds.h -= *light.floorEdge - bounds.y;
+    bounds.y = *light.floorEdge;
+  }
   if (!SDL_HasRectIntersectionFloat(&bounds, &viewport)) return true;
   nearby_.clear();
   for (const auto& blocker : occluders_) {
@@ -283,26 +289,31 @@ bool SceneLighting::draw_light(SDL_Renderer* renderer, const SceneLight& light, 
   auto* shape = texture->get();
   if (!shape) return false;
   if (nearby_.empty() || light.softness <= 0.f)
-    return draw_sample(renderer, shape, bounds, light.shadowOrigin, light.color, nearby_);
+    return draw_sample(renderer, shape, shapeBounds, bounds, light.shadowOrigin, light.color, nearby_);
 
   // Sample an area emitter while keeping its falloff centered on the light.
   constexpr SDL_FPoint taps[]{{0.f, 0.f}, {-.866f, -.5f}, {.866f, -.5f}, {0.f, 1.f}};
   constexpr float weights[]{.4f, .2f, .2f, .2f};
   for (std::size_t i = 0; i < std::size(taps); ++i) {
-    const SDL_FPoint origin{light.shadowOrigin.x + taps[i].x * light.softness,
-                            light.shadowOrigin.y + taps[i].y * light.softness};
+    SDL_FPoint origin{light.shadowOrigin.x + taps[i].x * light.softness,
+                     light.shadowOrigin.y + taps[i].y * light.softness};
+    if (light.floorEdge) origin.y = std::max(origin.y, light.shadowOrigin.y);
     const SDL_FColor color{light.color.r, light.color.g, light.color.b, light.color.a * weights[i]};
-    if (!draw_sample(renderer, shape, bounds, origin, color, nearby_)) return false;
+    if (!draw_sample(renderer, shape, shapeBounds, bounds, origin, color, nearby_)) return false;
   }
   return true;
 }
 
-bool SceneLighting::draw_sample(SDL_Renderer* renderer, SDL_Texture* shape, const SDL_FRect& bounds,
-                                SDL_FPoint origin, SDL_FColor color, std::span<const SDL_FRect> blockers) {
+bool SceneLighting::draw_sample(SDL_Renderer* renderer, SDL_Texture* shape, const SDL_FRect& shapeBounds,
+                                const SDL_FRect& bounds, SDL_FPoint origin, SDL_FColor color,
+                                std::span<const SDL_FRect> blockers) {
+  const auto vertex = [&](SDL_FPoint position) {
+    return SDL_Vertex{position, color, {std::clamp((position.x - shapeBounds.x) / shapeBounds.w, 0.f, 1.f),
+                                        std::clamp((position.y - shapeBounds.y) / shapeBounds.h, 0.f, 1.f)}};
+  };
   if (blockers.empty()) {
     const auto points = corners(bounds);
-    const SDL_Vertex quad[]{{points[0], color, {0.f, 0.f}}, {points[1], color, {1.f, 0.f}},
-                            {points[2], color, {1.f, 1.f}}, {points[3], color, {0.f, 1.f}}};
+    const SDL_Vertex quad[]{vertex(points[0]), vertex(points[1]), vertex(points[2]), vertex(points[3])};
     constexpr int indices[]{0, 1, 2, 0, 2, 3};
     return SDL_RenderGeometry(renderer, shape, quad, 4, indices, 6);
   }
@@ -330,10 +341,6 @@ bool SceneLighting::draw_sample(SDL_Renderer* renderer, SDL_Texture* shape, cons
   std::sort(angles_.begin(), angles_.end());
   vertices_.clear();
   indices_.clear();
-  const auto vertex = [&](SDL_FPoint position) {
-    return SDL_Vertex{position, color, {std::clamp((position.x - bounds.x) / bounds.w, 0.f, 1.f),
-                                        std::clamp((position.y - bounds.y) / bounds.h, 0.f, 1.f)}};
-  };
   vertices_.push_back(vertex(origin));
   for (const float angle : angles_) {
     const SDL_FPoint direction{std::cos(angle), std::sin(angle)};

@@ -31,6 +31,7 @@ public:
     std::function<bool(int,int,Qt::KeyboardModifiers)> onTile;
 
     std::function<void(const std::string&)> onSelect, onToggleSelect;
+    std::function<void()> onDeleteSelection;
     std::function<void(const std::string&, double, double)> onMove;
     std::function<std::optional<SceneObjectMove>(const std::string&)> onPrepareMove;
 
@@ -46,6 +47,10 @@ protected:
     void hideEvent(QHideEvent* event) override;
 
 private:
+    struct LightMarker {
+        QPointF position;
+        bool active;
+    };
     struct Marker {
         std::string id;
         QPointF origin;
@@ -54,6 +59,7 @@ private:
         bool movable = true;
         double spawnRadius=0.;
         std::optional<MapSprite> auxiliarySprite;
+        std::optional<LightMarker> light;
     };
     struct ActorRoute {
         QPointF position;
@@ -66,11 +72,13 @@ private:
         QPointF start;
         std::optional<SceneObjectMove> move;
         std::optional<MovePosition> target;
+        const MapLight* light = nullptr;
     };
 
     void collectMarkers(const Json& nodes,const std::set<std::string>& locked,bool suppressed=false);
     void renderMap();
     void drawCombatGuides(QPainter& painter);
+    void drawLightMarkers(QPainter& painter);
     void drawSelection(QPainter& painter);
     void updateMove(QPointF pointer);
     void drawOverlay(QPainter& painter, QRectF footprint, const QColor& tint, bool invalid);

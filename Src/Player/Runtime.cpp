@@ -6,6 +6,7 @@
 #include "Core/Project.hpp"
 #include "Core/Interface.hpp"
 #include "World/Map2D.hpp"
+#include "UI/LegacyUi.hpp"
 #include "UI/ResponsiveUi.hpp"
 
 #include <SDL3/SDL.h>
@@ -32,9 +33,9 @@ namespace fs = std::filesystem;
 
 struct InputArgs {
     fs::path project, font;
-    std::string action, expectedScene, scene, language, spawn, novel;
+    std::string action, expectedScene, scene, language, spawn, novel, map, canvas;
     fs::path screenshot, stateFile, saveFile, preview;
-    std::vector<std::string> interactions;
+    std::vector<std::string> interactions, input;
     std::vector<SDL_FPoint> movement;
     bool embeddedPreview=false;
     int frames = 0, advance = 0, width = 960, height = 540;
@@ -65,8 +66,11 @@ InputArgs options(int argc, char** argv) {
         }
         else if (arg == "--activate") result.action = argv[i];
         else if (arg == "--interact") result.interactions.emplace_back(argv[i]);
+        else if (arg == "--input") result.input.emplace_back(argv[i]);
         else if (arg == "--expect-scene") result.expectedScene = argv[i];
         else if (arg == "--scene") result.scene = argv[i];
+        else if (arg == "--map") result.map = argv[i];
+        else if (arg == "--canvas") result.canvas = argv[i];
         else if (arg == "--novel") result.novel = argv[i];
         else if (arg == "--spawn") result.spawn = argv[i];
         else if (arg == "--advance") result.advance = std::stoi(argv[i]);
@@ -116,6 +120,9 @@ struct Element {
     std::string id, tag, text, click, hover, down, up;
     SDL_FRect bounds{};
     std::optional<SDL_Color> background;
+    std::string localizationKey;
+    cn::TextAlignment alignment=cn::TextAlignment::Automatic;
+    bool requiresSave=false;
 };
 
 struct Novel {
@@ -134,8 +141,11 @@ std::vector<Element> rml(std::vector<cn::InterfaceElement> elements) {
             const auto& rgb=*item.background;
             color=SDL_Color{rgb[0],rgb[1],rgb[2],rgb[3]};
         }
+        const bool requiresSave=item.id=="continue-game" || (item.parent && result.at(*item.parent).requiresSave);
+        if (item.localizationKey.empty() && item.id=="new-game") item.localizationKey="new_game";
         result.push_back({std::move(item.id),std::move(item.tag),std::move(item.text),std::move(item.click),
-                          std::move(item.hover),std::move(item.down),std::move(item.up),{b[0],b[1],b[2],b[3]},color});
+                          std::move(item.hover),std::move(item.down),std::move(item.up),{b[0],b[1],b[2],b[3]},color,
+                          std::move(item.localizationKey),item.alignment,requiresSave});
     }
     return result;
 }
@@ -145,7 +155,7 @@ SDL_FRect rectangle(const Json& item, float defaultWidth, float defaultHeight) {
 }
 
 struct Level {
-    std::string id;
+    std::string id,mapId,mapStateKey;
     int width = 480, height = 270;
     SDL_FPoint player{64,64}, camera{240,135};
     SDL_Point facing{0,1};
@@ -161,7 +171,9 @@ struct Level {
         bool onEnter = false;
         float reach = 20.f;
         std::optional<cn::VariableRef> require;
+        Json conditions;
     };
+    std::map<std::string,Json> visibility;
     Json variables = Json::object();
     Json combatNodes = Json::array();
     std::vector<Trigger> triggers;
@@ -176,22 +188,39 @@ struct Level {
         bool active = false;
     };
     std::map<std::string, Emitter> audioSources;
-    std::string autoplay, backgroundScene, backgroundSpawn;
+    std::string autoplay, backgroundScene, backgroundSpawn, backgroundMap, combatClearedFlag;
+    int clearStars=0;
+    bool saveNovel=false;
 };
 
-Level load(const Project& project,const std::string& id,const cn::UiSources& overrides,const cn::ItemCatalog& items) {
+Level load(const Project& project,const std::string& id,const cn::UiSources& overrides,const cn::ItemCatalog& items,
+           std::string_view requestedMap={}) {
     const auto layoutFor=[&](const fs::path& file,cn::UiRole role) {
         const auto source=overrides.find(fs::weakly_canonical(file));
         return source==overrides.end()?cn::uiDocument(file,role):cn::uiDocument(file,source->second,role);
     };
+    const auto legacyFor=[&](const fs::path& file) {
+        const auto source=overrides.find(fs::weakly_canonical(file));
+        return source==overrides.end()?cn::interfaceElements(file):cn::interfaceElements(source->second,file);
+    };
     Level level;
     level.id = id;
+    level.mapStateKey=id;
     const auto source = cn::readJson(project.scenePath(id));
     const auto game = cn::variableDefaults(project.data);
     level.variables = cn::variableDefaults(source);
     level.backgroundScene = source.value("backgroundScene", std::string{});
     level.backgroundSpawn = source.value("backgroundSpawn", std::string{});
-    if (const auto* map = cn::findMap2D(source.at("objects"))) {
+    level.backgroundMap=source.value("backgroundMap",std::string{});
+    level.saveNovel=source.value("saveNovel",false);
+    level.combatClearedFlag=source.value("combatClearedFlag",std::string{});
+    level.clearStars=source.value("clearStars",0);
+    if (!level.combatClearedFlag.empty() && !game.at(level.combatClearedFlag).is_boolean())
+        throw std::runtime_error("Combat clear flag must reference a boolean variable");
+    if (const auto* map = cn::sceneMap(source,requestedMap)) {
+        level.mapId=map->at("id");
+        if (map!=cn::findMap2D(source.at("objects")))
+            level.mapStateKey="map:"+std::to_string(id.size())+":"+id+level.mapId;
         level.map = cn::loadMap2D(project, *map);
         level.player = level.map->spawn;
         level.facing = level.map->playerFacing;
@@ -201,6 +230,8 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
         for (const auto& node : nodes) {
             if (!node.value("enabled",true)) continue;
             const auto type = cn::sceneObjectType(node);
+            if (type=="Map2D" && node.at("id")!=level.mapId) continue;
+            if (node.contains("visibility")) level.visibility.emplace(node.at("id"),node.at("visibility"));
             const auto asset = node.value("asset",std::string{});
             if (type == "Camera") {
                 level.width = node.value("width",480);
@@ -213,9 +244,16 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
             } else if (type == "Interface" && !asset.empty()) {
                 const auto file=project.asset(asset);
                 auto layout=file.extension()==".ui"?std::optional{layoutFor(file,cn::UiRole::Rpg)}:std::nullopt;
-                if (layout && layout->version==2) level.ui.emplace_back(node.at("id"),std::move(*layout));
+                if (layout && layout->version==2) {
+                    const auto settings=node.value("canvas",Json::object());
+                    layout->order=settings.value("order",layout->order);
+                    layout->focus=settings.value("focus",layout->focus);
+                    const auto input=settings.value("input",std::string{});
+                    if (input=="modal" || input=="overlay") layout->modal=input=="modal";
+                    level.ui.emplace_back(node.at("id"),std::move(*layout));
+                }
                 else {
-                    auto elements=rml(layout?cn::interfaceElements(layout->source,file):cn::interfaceElements(file,cn::UiRole::Rpg));
+                    auto elements=rml(layout?cn::interfaceElements(layout->source,file):legacyFor(file));
                     for (auto& element : elements) {
                         if (element.id == "game-title") element.text = project.name();
                         level.elements.push_back(std::move(element));
@@ -230,7 +268,7 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                     auto document=file.extension()==".ui"?std::optional{layoutFor(file,role)}:std::nullopt;
                     if (document && document->version==2) novel.ui=std::move(*document);
                     else {
-                        auto elements=rml(document?cn::interfaceElements(document->source,file):cn::interfaceElements(file,role));
+                        auto elements=rml(document?cn::interfaceElements(document->source,file):legacyFor(file));
                         if (!elements.empty()) novel.box=elements.front().bounds;
                     }
                 }
@@ -274,7 +312,8 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                             throw std::runtime_error("Trigger condition must reference a boolean variable");
                     }
                     level.triggers.push_back({node.at("id"), node.value("label", node.value("name", std::string{})), region, std::move(legacy), actions, onEnter,
-                                              std::max(0.f, node.value("reach", 20.f)), std::move(require)});
+                                              std::max(0.f, node.value("reach", 20.f)), std::move(require),
+                                              node.value("when",Json::object())});
                 }
             }
             if (node.contains("children")) self(self,node.at("children"));
@@ -346,11 +385,13 @@ public:
         }
         gameVariables_ = cn::variableDefaults(project_.data);
         items_=cn::readItemCatalog(project_);
+        const auto pauseMenu=project_.data.value("pauseMenu",std::string{});
+        if (!pauseMenu.empty()) pauseLayout_=project_.asset(pauseMenu);
         if (!options.preview.empty() && fs::is_regular_file(options.preview/"ui-sources.json")) {
             const auto snapshots=cn::readJson(options.preview/"ui-sources.json");
             for (const auto& [id,source] : snapshots.items()) {
                 const auto file=project_.asset(id);
-                if (file.extension()==".ui" || file.extension()==".rcss")
+                if (file.extension()==".ui" || file.extension()==".rml" || file.extension()==".rcss")
                     uiOverrides_.emplace(fs::weakly_canonical(file),source.get<std::string>());
             }
         }
@@ -361,15 +402,16 @@ public:
                 if (file.extension()==".lua") scriptSources_.emplace(fs::weakly_canonical(file),source.get<std::string>());
             }
         }
-        open(options.scene.empty() ? project_.startupScene() : options.scene, options.spawn);
+        open(options.scene.empty() ? project_.startupScene() : options.scene,options.spawn,true,options.map);
         if (!options.action.empty()) {
             const auto button = std::find_if(level_.elements.begin(),level_.elements.end(),
                                               [&](const auto& item){ return item.id == options.action; });
-            if (button!=level_.elements.end()) action(button->click);
+            if (options.canvas.empty() && button!=level_.elements.end() && !hasModalInterface()) action(button->click);
             else {
                 if (!drawUi()) throw std::runtime_error("Button not found: " + options.action);
                 restoreWorldPresentation();
-                if (!ui_->activate(options.action)) throw std::runtime_error("Button not found: " + options.action);
+                if (!ui_->activate(options.action,options.canvas.empty()?std::string{}:"hud:"+options.canvas))
+                    throw std::runtime_error("Button not found or blocked by a modal Canvas: " + options.action);
                 runUiActions();
             }
         }
@@ -387,6 +429,27 @@ public:
         }
         for (const auto& id : options.interactions) {
             if (!interact(id)) throw std::runtime_error("Object unavailable or out of reach: " + id);
+        }
+        for (const auto& input : options.input) {
+            if (input=="advance") nextLine();
+            else if (input.starts_with("interact:")) {
+                if (!interact(input.substr(9))) throw std::runtime_error("Object unavailable or out of reach: " + input.substr(9));
+            } else if (input.starts_with("choose:")) {
+                const auto option=std::stoi(input.substr(7));
+                if (option<1 || !choose(static_cast<std::size_t>(option-1)))
+                    throw std::runtime_error("Unavailable dialogue choice: " + input);
+            } else if (input.starts_with("key:")) {
+                const auto scancode=SDL_GetScancodeFromName(input.c_str()+4);
+                if (scancode==SDL_SCANCODE_UNKNOWN) throw std::runtime_error("Unknown key: "+input.substr(4));
+                if (drawUi()) restoreWorldPresentation();
+                SDL_Event event{};
+                event.type=SDL_EVENT_KEY_DOWN;
+                event.key.scancode=scancode;
+                handle(event);
+                event.type=SDL_EVENT_KEY_UP;
+                handle(event);
+            } else if (input=="strike") strikeRequested_=true;
+            else throw std::runtime_error("Unknown input: " + input);
         }
     }
 
@@ -435,7 +498,7 @@ public:
                                  {"loops", voice != voices_.end() ? voice->second->loops() : 0u}};
                 }
                 cn::writeJson(opts.stateFile,{{"audioSources",audio},{"scene",level_.id},{"novel",novel_},{"frame",frame},
-                    {"paused",paused_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
+                    {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
                     {"novelBlock",block_},{"novelLine",line_},
                     {"gameVariables",gameVariables_},{"sceneVariables",sceneVariables_.at(level_.id)},{"doors",doors},
                     {"combat",combat_?combat_->state():Json{}},{"inventory",inventory_.save()},{"health",combatHealth_},
@@ -469,9 +532,10 @@ private:
     std::map<std::string, std::unique_ptr<AudioVoice>> voices_;
     Level level_;
     std::optional<Level> background_;
-    fs::path saveFile_;
+    fs::path saveFile_,pauseLayout_;
     cn::MapRenderer world_;
     Json strings_ = Json::object(), gameVariables_ = Json::object();
+    Json novelLines_=Json::array();
     std::map<std::string,Json> sceneVariables_,combatProgress_;
     std::unique_ptr<cn::CombatWorld> combat_;
     std::vector<cn::MapSprite> actorSprites_;
@@ -491,14 +555,13 @@ private:
     int line_ = 0, focus_ = -1;
     bool quit_ = false;
 
-    bool paused_ = false;
+    bool paused_ = false,pauseMenuOpen_=false;
     std::optional<PreviewHost> previewHost_;
 
     void setPaused(bool paused) {
         if (paused_ == paused) return;
         paused_ = paused;
-        if (sound_) sound_->setPaused(paused);
-        for (auto& [id, voice] : voices_) voice->setPaused(paused);
+        syncPauseAudio();
         if (paused) {
             if (previewHost_) previewHost_->clearKeys();
             press_.clear();
@@ -506,13 +569,50 @@ private:
         }
     }
 
-    void open(const std::string& id, const std::string& spawn = {}, bool save = true) {
-        auto next = load(project_,id,uiOverrides_,items_);
+    void syncPauseAudio() {
+        const bool paused=paused_ || pauseMenuOpen_;
+        if (sound_) sound_->setPaused(paused);
+        for (auto& [id,voice] : voices_) voice->setPaused(paused);
+    }
+
+    void closePauseMenu() {
+        if (!pauseMenuOpen_) return;
+        ui_->close("pause");
+        pauseMenuOpen_=false;
+        syncPauseAudio();
+    }
+
+    void showPauseMenu() {
+        if (pauseLayout_.empty() || pauseMenuOpen_ || !level_.map || activeNovel() || inventoryOpen_ || hasModalInterface()) return;
+        const auto override=uiOverrides_.find(fs::weakly_canonical(pauseLayout_));
+        const auto layout=override==uiOverrides_.end()?cn::uiDocument(pauseLayout_,cn::UiRole::Rpg):
+            cn::uiDocument(pauseLayout_,override->second,cn::UiRole::Rpg);
+        if (layout.version!=2 || !layout.modal) throw std::runtime_error("Pause menu requires a modal version 2 UI document");
+        ui().open("pause",layout);
+        pauseMenuOpen_=true;
+        syncPauseAudio();
+        if (previewHost_) previewHost_->clearKeys();
+        hover_.clear();
+        press_.clear();
+        worldPress_.reset();
+        level_.walkTime=0.f;
+        strikeRequested_=false;
+    }
+
+    void open(const std::string& id,const std::string& spawn={},bool save=true,std::string_view map={}) {
+        auto next=load(project_,id,uiOverrides_,items_,map);
         if (!spawn.empty()) {
             if (!next.map || !next.map->spawns.contains(spawn))
                 throw std::runtime_error("Unknown spawn " + spawn + " in " + id);
             next.player = next.map->spawns.at(spawn);
         }
+        std::optional<Level> backdrop;
+        if (!next.backgroundScene.empty()) {
+            backdrop=load(project_,next.backgroundScene,uiOverrides_,items_,next.backgroundMap);
+            if (backdrop->map && !next.backgroundSpawn.empty())
+                backdrop->player=backdrop->map->spawns.at(next.backgroundSpawn);
+        }
+        closePauseMenu();
         sceneVariables_.try_emplace(id, next.variables);
         voices_.clear();
         combat_.reset();
@@ -523,18 +623,13 @@ private:
         inventorySelected_=-1;
         if (level_.map) {
             cn::applyLightConditions(*level_.map,gameVariables_,sceneVariables_.at(id));
-            combat_=std::make_unique<cn::CombatWorld>(project_,*level_.map,level_.combatNodes,combatProgress_[id],scriptSources_,combatHealth_);
+            combat_=std::make_unique<cn::CombatWorld>(project_,*level_.map,level_.combatNodes,combatProgress_[level_.mapStateKey],scriptSources_,combatHealth_,maxHealth());
             if (!combat_->active()) combat_.reset();
         }
         level_.combatNodes.clear();
-        background_.reset();
-        if (!level_.backgroundScene.empty()) {
-            background_ = load(project_,level_.backgroundScene,uiOverrides_,items_);
-            if (background_->map && !level_.backgroundSpawn.empty())
-                background_->player = background_->map->spawns.at(level_.backgroundSpawn);
-        }
+        background_=std::move(backdrop);
         if (level_.map) {
-            const auto saved = manualDoors_.find(id);
+            const auto saved = manualDoors_.find(level_.mapStateKey);
             if (saved != manualDoors_.end()) {
                 for (auto& door : level_.map->doors) {
                     const auto found = saved->second.find(door.id);
@@ -556,9 +651,14 @@ private:
         if (save) checkpoint();
     }
 
+    bool hasModalInterface() const {
+        return pauseMenuOpen_ || std::ranges::any_of(level_.ui, [](const auto& layer) { return layer.second.modal; });
+    }
+
     void reloadUi() {
         uiNovel_.clear();
         if (ui_) { ui_->clear(); ui_->setLanguage(language_); }
+        std::ranges::stable_sort(level_.ui,{},[](const auto& layer){ return layer.second.order; });
         for (const auto& [key,document] : level_.ui) ui().open("hud:"+key,document);
         if (setupUi_) setupUi_(level_.id,ui());
     }
@@ -599,7 +699,7 @@ private:
         if (combat_ && combat_->engaged() && !cn::combatSafeAt(*level_.map,level_.player)) {
             state.hasLives=true;
             state.lives=combat_->lives();
-            state.lifeSlots.assign(5,0);
+            state.lifeSlots.assign(maxHealth(),0);
             std::fill_n(state.lifeSlots.begin(),state.lives,1);
             if (state.lives==0) state.encounter=translate("Press R to return");
         }
@@ -611,7 +711,7 @@ private:
                                                 [this](const auto& text){return translate(text);});
         state.canResume=!saveFile_.empty() && fs::is_regular_file(saveFile_);
         if (document) {
-            const auto& lines=story(*novel).at("lines");
+            const auto& lines=novelLines_;
             if (line_<int(lines.size())) {
                 const auto& line=lines.at(line_);
                 state.speaker=translate(line.value("speaker",std::string{}));
@@ -650,6 +750,10 @@ private:
                 } catch (const std::exception& error) {
                     SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot change language: %s",error.what());
                 }
+            } else if (command=="pause.open") showPauseMenu();
+            else if (command=="pause.resume") closePauseMenu();
+            else if (command=="pause.main_menu") {
+                if (pauseMenuOpen_) { checkpoint(); open(project_.startupScene()); }
             } else if (command=="inventory.toggle") toggleInventory();
             else if (command=="inventory.use") {
                 if (inventoryOpen_) useInventoryItem(inventorySelected_>=0?inventorySelected_:inventoryFocus_);
@@ -693,14 +797,18 @@ private:
         return runUiActions() || consumed;
     }
 
-    void checkpoint() const {
-        if (saveFile_.empty() || !level_.map) return;
+    bool checkpoint() const {
+        if (saveFile_.empty() || (!level_.map && !level_.saveNovel)) return true;
         try {
-            cn::writeJson(saveFile_, {{"scene",level_.id},{"player",{level_.player.x,level_.player.y}},
+            Json save={{"scene",level_.id},{"map",level_.mapId},{"player",{level_.player.x,level_.player.y}},
                 {"game",gameVariables_},{"scenes",sceneVariables_},{"doors",manualDoors_},{"combat",combatProgress_},{"health",combatHealth_},
-                {"inventory",inventory_.save()},{"speedBoost",speedBoost_}});
+                {"inventory",inventory_.save()},{"speedBoost",speedBoost_}};
+            if (level_.saveNovel && activeNovel()) save["novel"]={{"id",novel_},{"block",block_},{"line",line_}};
+            cn::writeJson(saveFile_,save);
+            return true;
         } catch (const std::exception& error) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Could not save: %s", error.what());
+            return false;
         }
     }
 
@@ -719,17 +827,32 @@ private:
             auto inventory=save.contains("inventory") && !items_.layout.empty()
                 ?cn::Inventory::restore(items_,save.at("inventory")):cn::Inventory{};
             const auto boost=std::clamp(save.value("speedBoost",0.f),0.f,300.f);
-            if (!load(project_,scene,uiOverrides_,items_).map) return false;
+            auto map=save.value("map",std::string{});
+            if (!save.contains("map")) {
+                const auto source=cn::readJson(project_.scenePath(scene));
+                if (const auto* legacy=cn::findSceneMap(source.at("objects"))) map=legacy->at("id");
+            }
+            const auto candidate=load(project_,scene,uiOverrides_,items_,map);
+            if (!candidate.map && !candidate.saveNovel) return false;
             gameVariables_ = std::move(game);
             sceneVariables_ = std::move(scenes);
             manualDoors_ = std::move(doors);
             combat_.reset();
             combatProgress_=save.value("combat",decltype(combatProgress_){});
-            combatHealth_=std::clamp(save.value("health",5),0,5);
+            combatHealth_=std::clamp(save.value("health",5),0,maxHealth());
             inventory_=std::move(inventory);
             speedBoost_=boost;
-            open(scene, {}, false);
-            if (walk(point.x, point.y)) level_.player = point;
+            open(scene,{},false,map);
+            if (level_.map && cn::canWalk(*level_.map,playerBody(point.x,point.y)) &&
+                (!combat_ || combat_->playerCanMove(point,point))) level_.player=point;
+            if (level_.saveNovel && save.contains("novel")) {
+                const auto& saved=save.at("novel");
+                if (saved.at("id")==novel_) {
+                    block_=saved.at("block");
+                    filterNovelLines(story(*activeNovel()));
+                    line_=std::clamp(saved.at("line").get<int>(),0,int(novelLines_.size()));
+                }
+            }
             syncAudio();
             checkpoint();
             return true;
@@ -752,6 +875,22 @@ private:
         return gameVariables_.value(name, false);
     }
 
+    bool meets(const Json& conditions) const {
+        const auto all=conditions.value("all",std::vector<std::string>{});
+        const auto none=conditions.value("none",std::vector<std::string>{});
+        const auto set=[this](const auto& name) { return flag(name); };
+        return std::ranges::all_of(all,set) && std::ranges::none_of(none,set);
+    }
+
+    bool playerUpgrade(std::string_view stat) const {
+        const auto config=project_.data.find("playerUpgrades");
+        if (config==project_.data.end()) return false;
+        const auto item=config->find(stat);
+        return item!=config->end() && flag(item->get<std::string>());
+    }
+
+    int maxHealth() const { return 5+int(playerUpgrade("extraHeart")); }
+
     std::vector<const Json*> choices(const Novel& novel) const {
         const auto& current = story(novel);
         const auto optionsFrom = current.value("optionsFrom", std::string{});
@@ -759,13 +898,7 @@ private:
         std::vector<const Json*> available;
         const auto options = source.find("options");
         if (options == source.end()) return available;
-        for (const auto& option : *options) {
-            const auto need = option.value("all", std::vector<std::string>{});
-            const auto exclude = option.value("none", std::vector<std::string>{});
-            const auto isSet = [&](const auto& name) { return flag(name); };
-            if (std::all_of(need.begin(), need.end(), isSet) && std::none_of(exclude.begin(), exclude.end(), isSet))
-                available.push_back(&option);
-        }
+        for (const auto& option : *options) if (meets(option)) available.push_back(&option);
         return available;
     }
 
@@ -803,15 +936,72 @@ private:
         }
     }
 
-    void openBlock(const Novel& novel, const std::string& block) {
-        block_ = block;
-        line_ = 0;
-        const auto& current = story(novel);
-        for (const auto& name : current.value("setFlags", std::vector<std::string>{})) gameVariables_.at(name) = true;
-        for (const auto& name : current.value("clearFlags", std::vector<std::string>{})) gameVariables_.at(name) = false;
+    std::string applyNovelEffects(const Json& current) {
+        const int cost=current.value("memoryCost",0);
+        const int stars=current.value("starCost",0);
+        const auto item=current.value("grantItem",std::string{});
+        const auto set=current.value("setFlags",std::vector<std::string>{});
+        const auto clear=current.value("clearFlags",std::vector<std::string>{});
+        if (cost==0 && stars==0 && item.empty() && set.empty() && clear.empty()) return {};
+        if (cost<0 || stars<0) throw std::runtime_error("Dialogue costs must be nonnegative");
+        if (cost>gameVariables_.value("orbs",0)) return "insufficient";
+        if (stars>gameVariables_.value("stars",0)) return "notEnoughStars";
+        auto inventory=inventory_;
+        if (!item.empty() && !inventory.grant(items_,item)) return "inventoryFull";
+        auto variables=gameVariables_;
+        if (cost>0) variables.at("orbs")=variables.at("orbs").get<int>()-cost;
+        if (stars>0) variables.at("stars")=variables.at("stars").get<int>()-stars;
+        for (const auto& name : set) variables.at(name)=true;
+        for (const auto& name : clear) variables.at(name)=false;
+        const auto oldMax=maxHealth();
+        const auto oldHealth=combatHealth_;
+        std::swap(variables,gameVariables_);
+        std::swap(inventory,inventory_);
+        combatHealth_+=maxHealth()-oldMax;
+        if (!checkpoint()) {
+            std::swap(variables,gameVariables_);
+            std::swap(inventory,inventory_);
+            combatHealth_=oldHealth;
+            return "saveFailed";
+        }
+        if (combat_ && combatHealth_!=oldHealth) combat_->setMaxHealth(maxHealth());
         syncWorld();
-        checkpoint();
+        return {};
+    }
+
+    void novelFailure(const Novel& novel,const Json& current,const std::string& error) {
+        const auto target=current.value("onFailure",Json::object()).value(error,std::string{});
+        if (!target.empty()) openBlock(novel,target);
+        else {
+            novel_.clear();
+            inventoryNotice(translate("Couldn’t save courtyard progress."));
+        }
+    }
+
+    void filterNovelLines(const Json& block) {
+        novelLines_=Json::array();
+        for (const auto& line : block.at("lines")) if (meets(line)) novelLines_.push_back(line);
+    }
+
+    void openBlock(const Novel& novel, const std::string& block) {
+        block_=block;
+        line_=0;
+        std::set<std::string> visited;
+        while (story(novel).contains("branches")) {
+            if (!visited.insert(block_).second) throw std::runtime_error("Dialogue branches form a cycle");
+            const auto& branches=story(novel).at("branches");
+            const auto next=std::ranges::find_if(branches,[this](const auto& branch) { return meets(branch); });
+            if (next==branches.end()) throw std::runtime_error("Dialogue branches need a matching destination");
+            block_=next->at("next");
+        }
+        const auto& current=story(novel);
+        filterNovelLines(current);
+        if (!current.value("commitOnComplete",false) || novelLines_.empty()) {
+            const auto error=applyNovelEffects(current);
+            if (!error.empty()) { novelFailure(novel,current,error); return; }
+        }
         playSound(current.value("sound", std::string{}));
+        if (novelLines_.empty() && choices(novel).empty()) nextLine();
     }
 
     void showNovel(const std::string& id) {
@@ -824,7 +1014,7 @@ private:
 
     bool choose(std::size_t index) {
         const auto* novel = activeNovel();
-        if (!novel || line_ < int(story(*novel).at("lines").size())) return false;
+        if (!novel || line_ < int(novelLines_.size())) return false;
         const auto options = choices(*novel);
         if (index >= options.size()) return false;
         const auto target = options[index]->at("next").get<std::string>();
@@ -836,8 +1026,16 @@ private:
         const auto* novel = activeNovel();
         if (!novel) return;
         const auto& current = story(*novel);
-        if (line_ < int(current.at("lines").size())) ++line_;
-        if (line_ < int(current.at("lines").size()) || !choices(*novel).empty()) return;
+        const bool finishing=line_<int(novelLines_.size());
+        if (finishing) ++line_;
+        if (line_<int(novelLines_.size())) { if (level_.saveNovel) checkpoint(); return; }
+        if (finishing && current.value("commitOnComplete",false)) {
+            const auto error=applyNovelEffects(current);
+            if (!error.empty()) { novelFailure(*novel,current,error); return; }
+        }
+        if (!choices(*novel).empty()) return;
+        const auto nextBlock=current.value("nextBlock",std::string{});
+        if (!nextBlock.empty()) { openBlock(*novel,nextBlock); return; }
         const auto next = current.value("next", std::string{});
         const auto spawn = current.value("spawn", std::string{});
         novel_.clear();
@@ -862,6 +1060,13 @@ private:
             speedBoost_=0.f;
             open(param);
         } else if (kind == "load_scene") open(param);
+        else if (kind == "main_menu") open(project_.startupScene());
+        else if (kind == "dismiss_ui") {
+            std::erase_if(level_.ui, [&](const auto& layer) { return layer.first == param; });
+            if (ui_) ui_->close("hud:"+param);
+            if (previewHost_) previewHost_->clearKeys();
+            worldPress_.reset();
+        }
         else if (kind == "start_novel") showNovel(param);
         else if (kind == "toggle_light") {
             if (!level_.map) return;
@@ -884,7 +1089,8 @@ private:
     }
 
     bool available(const Level::Trigger& trigger) const {
-        return !trigger.require || cn::variable(*trigger.require, gameVariables_, sceneVariables_.at(level_.id)).get<bool>();
+        return meets(trigger.conditions) && (!trigger.require ||
+            cn::variable(*trigger.require, gameVariables_, sceneVariables_.at(level_.id)).get<bool>());
     }
 
     void syncWorld(bool entering = false) {
@@ -895,6 +1101,10 @@ private:
         for (auto& entry : level_.map->conditionalObstacles)
             entry.active = cn::variable(entry.activeWhen, gameVariables_, local).get<bool>() == entry.activeWhenValue;
         cn::applyLightConditions(*level_.map, gameVariables_, local);
+        for (auto& light : level_.map->lights) {
+            const auto condition=level_.visibility.find(light.id);
+            if (condition!=level_.visibility.end()) light.conditionMet=light.conditionMet && meets(condition->second);
+        }
         for (auto& door : level_.map->doors) {
             if (!door.openWhen) continue;
             const bool desired = cn::variable(*door.openWhen, gameVariables_, local).get<bool>() == door.openWhenValue;
@@ -916,7 +1126,7 @@ private:
                 cn::setVariable(entry.variable, gameVariables_, local, !cn::variable(entry.variable, gameVariables_, local).get<bool>());
                 break;
             case Kind::StartNovel: showNovel(entry.target); break;
-            case Kind::LoadScene: open(entry.target, entry.spawn); break;
+            case Kind::LoadScene: open(entry.target,entry.spawn,true,entry.map); break;
             case Kind::ToggleLight: action("toggle_light " + entry.target); break;
             case Kind::PlayAudio:
                 syncAudio();
@@ -982,7 +1192,7 @@ private:
             const auto body = playerBody(level_.player.x, level_.player.y);
             if (door->open && SDL_HasRectIntersectionFloat(&body, &door->bounds)) return false;
             door->open = !door->open;
-            manualDoors_[level_.id][door->id] = door->open;
+            manualDoors_[level_.mapStateKey][door->id] = door->open;
             checkpoint();
             return true;
         }
@@ -1000,7 +1210,7 @@ private:
     }
 
     bool visible(const Element& item) const {
-        return item.id != "continue-game" || (!saveFile_.empty() && fs::is_regular_file(saveFile_));
+        return !item.requiresSave || (!saveFile_.empty() && fs::is_regular_file(saveFile_));
     }
 
     const Element* hit(SDL_FPoint location) const {
@@ -1054,8 +1264,8 @@ private:
         if (stack.count==0 || combatHealth_<=0) return;
         const auto& item=items_.item(stack.item);
         if (item.effect==cn::ItemEffect::Heal) {
-            if (combatHealth_>=5) { inventoryNotice(translate("Max is at full health.")); return; }
-            combatHealth_=std::min(5,combatHealth_+item.hearts);
+            if (combatHealth_>=maxHealth()) { inventoryNotice(translate("Max is at full health.")); return; }
+            combatHealth_=std::min(maxHealth(),combatHealth_+item.hearts);
             if (combat_) combat_->heal(item.hearts);
         } else if (item.effect==cn::ItemEffect::Speed) {
             if (speedBoost_>0.f) { inventoryNotice(translate("Speed boost is already active")); return; }
@@ -1122,13 +1332,19 @@ private:
             return;
         }
         if (event.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) restoreWorldPresentation();
+        if (pauseMenuOpen_) {
+            if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_ESCAPE)
+                closePauseMenu();
+            else handleUi(event);
+            return;
+        }
         if (inventoryOpen_) {
             if (event.type==SDL_EVENT_KEY_DOWN) inventoryKey(event.key.scancode,event.key.repeat);
             else handleUi(event);
             return;
         }
         if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_TAB &&
-            level_.map && !items_.layout.empty() && !activeNovel() &&
+            level_.map && !items_.layout.empty() && !activeNovel() && !hasModalInterface() &&
             !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
             toggleInventory();
             return;
@@ -1140,6 +1356,8 @@ private:
             }
             return;
         }
+        if (hasModalInterface() &&
+            !(event.type==SDL_EVENT_KEY_DOWN && event.key.scancode==SDL_SCANCODE_ESCAPE)) return;
         if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
             const bool motion=event.type==SDL_EVENT_MOUSE_MOTION;
             SDL_FPoint position{motion?event.motion.x:event.button.x,motion?event.motion.y:event.button.y};
@@ -1153,7 +1371,7 @@ private:
                 if (novel->ui) return;
                 if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                     const auto options = choices(*novel);
-                    if (line_ >= int(story(*novel).at("lines").size()) && !options.empty()) {
+                    if (line_ >= int(novelLines_.size()) && !options.empty()) {
                         for (std::size_t i = 0; i < options.size(); ++i) {
                             const auto choice = choiceBounds(*novel, i, options.size());
                             if (SDL_PointInRectFloat(&position, &choice)) { choose(i); break; }
@@ -1195,7 +1413,9 @@ private:
         if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return;
         const auto key = event.key.scancode;
         if (key == SDL_SCANCODE_ESCAPE) {
-            if (level_.id == project_.startupScene()) quit_ = true;
+            if (const auto* novel=activeNovel(); novel && novel->script.value("closeOnEscape",false)) novel_.clear();
+            else if (level_.id == project_.startupScene()) quit_ = true;
+            else if (!pauseLayout_.empty() && level_.map && !activeNovel() && !hasModalInterface()) showPauseMenu();
             else { checkpoint(); open(project_.startupScene()); }
             return;
         }
@@ -1211,9 +1431,16 @@ private:
             return;
         }
         if (combat_ && combat_->lives()==0 && !activeNovel() && key==SDL_SCANCODE_R) {
-            combatHealth_=5;
+            combatHealth_=maxHealth();
             speedBoost_=0.f;
-            open(level_.id);
+            const auto destinations=project_.data.value("combatRespawn",Json::array());
+            for (const auto& destination : destinations) {
+                if (!meets(destination)) continue;
+                if (!level_.combatClearedFlag.empty()) gameVariables_.at("orbs")=0;
+                open(destination.at("scene"),destination.value("spawn",std::string{}));
+                return;
+            }
+            open(level_.id,{},true,level_.mapId);
             return;
         }
         if (level_.map && !items_.layout.empty() && !activeNovel() && combatHealth_>0) {
@@ -1265,7 +1492,7 @@ private:
     }
 
     void update(float elapsed) {
-        if (inventoryOpen_) return;
+        if (inventoryOpen_ || hasModalInterface()) return;
         inventoryNoticeTime_=std::max(0.f,inventoryNoticeTime_-elapsed);
         if (toastTimeout_ > 0) { toastTimeout_ -= elapsed; if (toastTimeout_ <= 0) novel_.clear(); }
         if (!level_.map) return;
@@ -1277,10 +1504,15 @@ private:
             bool changed=false;
             while (combatTime_>=tick) {
                 combatTime_-=tick;
-                if (std::exchange(strikeRequested_,false)) combat_->strike(level_.player,level_.facing);
+                if (std::exchange(strikeRequested_,false)) combat_->strike(level_.player,level_.facing,1+int(playerUpgrade("heavyStrike")));
                 changed|=combat_->step(tick,level_.player,gameVariables_);
             }
             combatHealth_=combat_->lives();
+            if (!level_.combatClearedFlag.empty() && combat_->cleared() && !flag(level_.combatClearedFlag)) {
+                gameVariables_.at(level_.combatClearedFlag)=true;
+                if (level_.clearStars>0) gameVariables_.at("stars")=gameVariables_.at("stars").get<int>()+level_.clearStars;
+                changed=true;
+            }
             if (changed) checkpoint();
             if (combat_->lives()==0) { level_.walkTime=0; return; }
         }
@@ -1292,11 +1524,12 @@ private:
                        static_cast<float>(down(SDL_SCANCODE_W) || down(SDL_SCANCODE_UP));
         const auto length = std::hypot(dx,dy);
         if (length == 0) { level_.walkTime = 0; return; }
-        const auto distance = elapsed*level_.map->playerSpeed*(speedBoost_>0.f?1.25f:1.f);
+        const auto distance=elapsed*level_.map->playerSpeed*(speedBoost_>0.f?1.25f:1.f)*(playerUpgrade("lightBoots")?1.1f:1.f);
         move(dx / length * distance, dy / length * distance, elapsed);
     }
 
     bool move(float dx, float dy, float elapsed) {
+        if (hasModalInterface()) return false;
         level_.facing = {(dx > 0) - (dx < 0), (dy > 0) - (dy < 0)};
         const auto before = level_.player;
         const auto x = before.x + dx;
@@ -1321,16 +1554,8 @@ private:
     }
 
     void text(const std::string& content, float x, float y, float width, bool centered=false, bool large=false) {
-        if (content.empty()) return;
-        std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
-            TTF_RenderText_Blended_Wrapped(large?heading_.get():font_.get(),content.c_str(),content.size(),
-                                           {244,231,211,255},static_cast<int>(std::max(1.f,width))),SDL_DestroySurface);
-        if (!surface) return;
-        std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)> texture(
-            SDL_CreateTextureFromSurface(renderer_.get(),surface.get()),SDL_DestroyTexture);
-        if (!texture) return;
-        SDL_FRect target{x+(centered?(width-surface->w)/2:0),y,static_cast<float>(surface->w),static_cast<float>(surface->h)};
-        SDL_RenderTexture(renderer_.get(),texture.get(),nullptr,&target);
+        cn::drawUiText(renderer_.get(),large?heading_.get():font_.get(),content,x,y,width,
+                       centered?cn::TextAlignment::Center:cn::TextAlignment::Left);
     }
 
     std::string translate(const std::string& source) const { return strings_.value(source, source); }
@@ -1378,29 +1603,24 @@ private:
             if (combat_) combat_->submitSprites(actorSprites_);
             std::vector<std::string_view> picked;
             for (const auto& id : inventory_.pickups(level_.id)) picked.push_back(id);
+            for (const auto& [id,condition] : level_.visibility) if (!meets(condition)) picked.push_back(id);
+            std::ranges::sort(picked);
             world_.draw(renderer_.get(),map,{origin,level_.width,level_.height,1.f,level_.visibleLayers,{},picked},
                         level_.player,level_.facing,true,level_.walkTime,actorSprites_,playerLights());
             if (combat_) combat_->drawEffects(renderer_.get(),origin);
         }
         for (std::size_t i=0;i<level_.elements.size();++i) {
             const auto& item = level_.elements[i];
+            if (!visible(item)) continue;
             if (item.tag == "img") {
                 if (!item.text.empty()) picture(item.text, item.bounds);
                 continue;
             }
-            if (!visible(item)) continue;
-            if (item.background) fill(item.bounds, *item.background);
-            const bool button = item.tag == "button";
-            if (button) {
-                const auto color = press_ == item.id ? SDL_Color{157,103,64,255} :
-                      (hover_ == item.id || focus_ == static_cast<int>(i) ? SDL_Color{106,75,58,255} : SDL_Color{62,47,49,255});
-                fill(item.bounds,color);
-            }
-            auto label = item.text;
-            if (item.id == "new-game") label = strings_.value("new_game",label);
-            text(translate(label),item.bounds.x + (button?2:0),item.bounds.y + (button?5:0),item.bounds.w - (button?4:0),button || item.tag=="h1",item.tag=="h1");
+            const auto label=item.localizationKey.empty() || item.text.empty()?item.text:strings_.value(item.localizationKey,item.text);
+            cn::drawLegacyUiElement(renderer_.get(),item.tag,item.bounds,item.background,translate(label),font_.get(),heading_.get(),
+                                    item.alignment,hover_==item.id || focus_==static_cast<int>(i),press_==item.id);
         }
-        if (level_.map && !inventoryOpen_ && !activeNovel() && project_.data.value("interactionHints", false)) {
+        if (level_.map && !pauseMenuOpen_ && !inventoryOpen_ && !activeNovel() && project_.data.value("interactionHints", false)) {
             std::string label;
             float best = std::numeric_limits<float>::max();
             for (const auto& candidate : level_.triggers) {
@@ -1423,8 +1643,7 @@ private:
             }
         }
         if (const auto* novel = activeNovel()) {
-            const auto& current = story(*novel);
-            const auto& lines = current.at("lines");
+            const auto& lines=novelLines_;
             const auto box = novelBox(*novel);
             if (line_ < int(lines.size())) {
                 const auto& line = lines.at(line_);

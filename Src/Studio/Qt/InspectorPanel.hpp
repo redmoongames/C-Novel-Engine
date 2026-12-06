@@ -14,6 +14,9 @@ public:
     void setSelection(const Project* project,const Document* document, bool force=false);
     std::function<void(const std::vector<std::string>&,const InspectorEdit&)> onEdit;
     std::function<void(bool redo)> onHistory;
+    std::function<void(bool canvas)> onAddSceneRoot;
+    std::function<void()> onOpenTiles;
+    std::function<void(const std::string&)> onCreateLua,onSavePrefab;
 
 protected:
     bool eventFilter(QObject* watched,QEvent* event) override;

@@ -56,7 +56,7 @@ Json StudioWindow::agentRequest(const Json& request,const std::string& token) {
     const auto scene=request.value("scene",std::string{});
     const auto value=request.value("value",std::string{});
     if (action=="open-panel") {
-        if (id!="hierarchy" && id!="ui-hierarchy" && id!="inspector" && id!="assets" && id!="console" && id!="tiles" && id!="asset-store")
+        if (id!="hierarchy" && id!="inspector" && id!="assets" && id!="console" && id!="tiles" && id!="asset-store")
             throw std::runtime_error("Unknown Studio panel");
         openPanel(id);
     } else if (action=="reset-layout") resetWorkspace();
@@ -74,6 +74,11 @@ Json StudioWindow::agentRequest(const Json& request,const std::string& token) {
                 throw std::runtime_error("Save or close the modified scene in Studio");
             if (const auto asset=assetEditors_.find(id);asset!=assetEditors_.end() && asset->second->dirty())
                 throw std::runtime_error("Save or close the modified asset in Studio");
+            for (const auto& tab : tabsClosingWithUiAssets({id})) {
+                const auto asset=assetEditors_.find(tab);
+                if (asset!=assetEditors_.end() && asset->second->dirty())
+                    throw std::runtime_error("Save or close the modified interface in Studio");
+            }
             closeTabs({id});
         } else {
             const bool center=value=="center";
@@ -110,16 +115,17 @@ Json StudioWindow::agentRequest(const Json& request,const std::string& token) {
                 const auto component=Json::parse(value);
                 setObjectComponent(*project_,*document_,id,component.at("component"),component.at("value"));
                 refreshMap();
-            } else if (action=="rename" || action=="enabled") {
-                if (id=="scene" || value.empty() || (action=="enabled" && value!="true" && value!="false"))
+            } else if (action=="rename") {
+                renameSceneObject(id,QString::fromStdString(value));
+            } else if (action=="enabled") {
+                if (id=="scene" || (value!="true" && value!="false"))
                     throw std::runtime_error("Specify an object and a valid value");
                 document_->change([&](Json& data) {
                     auto& node=*findNode(data.at("objects"),id);
-                    if (action=="rename") node["name"]=value;
-                    else node["enabled"]=value=="true";
+                    node["enabled"]=value=="true";
                 });
                 refreshMap();
-            } else throw std::runtime_error("This command is not yet available in Qt Studio: "+action);
+            } else throw std::runtime_error("Unknown Studio command: "+action);
         }
     }
     return {{"ok",true},{"state",agentState()}};

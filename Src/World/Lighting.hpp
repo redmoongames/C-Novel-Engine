@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct SceneLight {
   SDL_Point direction{0, 1};
   int edgeSoftness = defaultLightEdgeSoftness;
   bool castsShadows = true;
+  std::optional<float> floorEdge;  // A wall-mounted light only emits below this edge.
 };
 
 struct WallLightReceiver {
@@ -87,8 +89,9 @@ class SceneLighting {
   std::vector<int> indices_;
 
   bool draw_light(SDL_Renderer* renderer, const SceneLight& light, const SDL_FRect& viewport);
-  bool draw_sample(SDL_Renderer* renderer, SDL_Texture* shape, const SDL_FRect& bounds,
-                   SDL_FPoint origin, SDL_FColor color, std::span<const SDL_FRect> blockers);
+  bool draw_sample(SDL_Renderer* renderer, SDL_Texture* shape, const SDL_FRect& shapeBounds,
+                   const SDL_FRect& bounds, SDL_FPoint origin, SDL_FColor color,
+                   std::span<const SDL_FRect> blockers);
   bool draw_wall_receivers(SDL_Renderer* renderer, const SDL_FRect& view);
   bool ensure_target(SDL_Renderer* renderer, Texture& texture, int width, int height);
 };

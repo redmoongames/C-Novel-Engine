@@ -11,6 +11,7 @@
 #include "Studio/Qt/AssetStorePanel.hpp"
 #include "Studio/Qt/MapCanvas.hpp"
 #include "Studio/Qt/Workspace.hpp"
+#include "Studio/Qt/UiEditor.hpp"
 #include "Studio/Qt/ProjectLauncher.hpp"
 #include "Studio/Qt/TileAtlasModel.hpp"
 
@@ -38,6 +39,8 @@
 #include <QHBoxLayout>
 #include <QPainter>
 #include <QTemporaryDir>
+#include <QTabWidget>
+#include <QTabBar>
 #include <QToolButton>
 #include <QKeySequence>
 #include <QMenuBar>
@@ -57,6 +60,7 @@
 #include <QDesktopServices>
 #include <QStackedWidget>
 
+#include <cmath>
 #include <stdexcept>
 
 namespace cn::studio::qt {
@@ -125,16 +129,59 @@ bool tileMapSelected(const Document& document) {
 }
 
 std::optional<Map2D> loadWorld(const Project& project, const Document& document) {
-    const auto* node=findMap2D(document.data.at("objects"));
+    const auto* node=editingMap(document);
     if (!node) return std::nullopt;
     auto map=loadMap2D(project,*node);
     applyPlacementVariables(map,variableDefaults(project.data),variableDefaults(document.data));
     return map;
 }
+
+const Json* sceneCamera(const Json& nodes) {
+    const Json* camera=nullptr;
+    for (const auto& node : nodes) {
+        if (!node.value("enabled",true)) continue;
+        if (sceneObjectType(node)=="Camera") camera=&node;
+        if (node.contains("children"))
+            if (const auto* child=sceneCamera(node.at("children"))) camera=child;
+    }
+    return camera;
+}
+
+QSize sceneResolution(const Json* camera) {
+    if (!camera) return {480,270};
+    return {std::clamp(camera->value("width",480),64,4096),
+            std::clamp(camera->value("height",270),64,4096)};
+}
+
+using UiBackground=std::function<void(SDL_Renderer*,QSize)>;
+
+UiBackground uiBackground(const Project& project,const Json& scene,const Json& background) {
+    const auto* node=sceneMap(background,scene.value("backgroundMap",std::string{}));
+    if (!node) return {};
+    auto map=std::make_shared<const Map2D>(loadMap2D(project,*node));
+    auto player=map->spawn;
+    const auto spawn=scene.value("backgroundSpawn",std::string{});
+    if (!spawn.empty()) player=map->spawns.at(spawn);
+    const auto* camera=sceneCamera(background.at("objects"));
+    const auto frame=sceneResolution(camera);
+    const auto size=sceneResolution(sceneCamera(scene.at("objects")));
+    const auto* sceneView=sceneCamera(scene.at("objects"));
+    const auto visible=sceneView?readLayerMask(*sceneView,"cullingMask"):allLayers;
+    const auto center=camera && !camera->value("follow",true)?
+        SDL_FPoint{camera->value("x",frame.width()/2.f),camera->value("y",frame.height()/2.f)}:player;
+    const SDL_FPoint origin{cameraOffset(center.x,frame.width(),map->columns*map->tileWidth),
+                            cameraOffset(center.y,frame.height(),map->rows*map->tileHeight)};
+    return [map=std::move(map),origin,player,size,visible](SDL_Renderer* renderer,QSize output) {
+        MapRenderer world;
+        const auto scale=std::min(float(output.width())/size.width(),float(output.height())/size.height());
+        world.draw(renderer,*map,{origin,output.width(),output.height(),scale,visible},player,map->playerFacing);
+    };
+}
+
 }
 
 StudioWindow::StudioWindow() {
-    setWindowTitle(tr("C-Novel-Studio · Qt Preview"));
+    setWindowTitle(tr("C-Novel Studio"));
     resize(1180,720);
     screens_=new QStackedWidget(this);
     launcher_=new ProjectLauncher(screens_);
@@ -158,36 +205,74 @@ StudioWindow::StudioWindow() {
     };
 
     rpgHierarchy_=new HierarchyPanel(HierarchyKind::RPG,workspace_);
-    uiHierarchy_=new HierarchyPanel(HierarchyKind::UI,workspace_);
-    for (auto* hierarchy : {rpgHierarchy_,uiHierarchy_}) {
-        hierarchy->onSelection=[this,hierarchy](const auto& ids){ selectFromHierarchy(hierarchy,ids); };
-        hierarchy->onCommand=[this](auto command,const auto& ids,const auto& parent){
-            run([&]{ editHierarchy(command,ids,parent); });
-        };
-        hierarchy->canPaste=[this]{ return hasObjectClipboard(); };
-    }
-    auto* addObject=rpgHierarchy_->addButton(tr("Добавить Object"));
-    connect(addObject,&QPushButton::clicked,this,[this]{ run([this]{ addSceneNode("Object","Object"); }); });
+    rpgHierarchy_->onSelection=[this](const auto& ids){ selectFromHierarchy(ids); };
+    rpgHierarchy_->onCommand=[this](auto command,const auto& ids,const auto& parent){
+        run([&]{ editHierarchy(command,ids,parent); });
+    };
+    rpgHierarchy_->onRename=[this](const auto& id,const QString& name){
+        run([&]{ renameSceneObject(id,name); });
+    };
+    rpgHierarchy_->onMove=[this](const auto& ids,const auto& parent,auto drop){
+        run([&]{
+            if (!document_) return;
+            moveSceneHierarchy(*document_,ids,parent,drop);
+            refreshMap();
+        });
+    };
+    rpgHierarchy_->canPaste=[this]{ return hasObjectClipboard(); };
+    auto* addObject=rpgHierarchy_->addButton(tr("Object…"));
+    auto* presets=new QMenu(addObject);
+    const auto preset=[&](const QString& name,Json components) {
+        presets->addAction(name,this,[this,name,components]{ run([&]{ addSceneNode("Object",name.toStdString(),components); }); });
+    };
+    preset(tr("Пустой Object"),Json::object());
+    preset(tr("Светильник"),{{"lightSource",{{"radius",56},{"color","#FFDDA6"}}},{"sprite",Json::object()}});
+    preset(tr("Радио"),{{"sprite",Json::object()},{"audioSource",Json::object()},{"on_interaction",Json::array()}});
+    preset(tr("Дверь"),{{"door",Json::object()},{"width",16},{"height",16}});
+    preset(tr("Кровать"),{{"sprite",Json::object()},{"collider",true}});
+    preset(tr("Стена"),{{"wall",{{"columns",1},{"faceRows",1},{"capRows",1}}},{"snapToGrid",true}});
+    addObject->setMenu(presets);
     auto* maps=rpgHierarchy_->addButton(tr("Карты…"));
     maps->setObjectName("hierarchyMaps");
     connect(maps,&QPushButton::clicked,this,[this,maps]{ run([this,maps]{ showMapScenes(maps); }); });
 
-    auto* addUi=uiHierarchy_->addButton(tr("Добавить UI…"));
+    auto* addUi=rpgHierarchy_->addButton(tr("Добавить…"));
     addUi->setObjectName("hierarchyAddUi");
     auto* uiMenu=new QMenu(addUi);
-    uiMenu->addAction(tr("Добавить RPG UI…"),this,[this]{ run([this]{ selectInterfaceLayout(true); }); });
+    uiMenu->addAction(tr("Добавить Canvas…"),this,[this]{ run([this]{ selectInterfaceLayout(true); }); });
     uiMenu->addAction(tr("Назначить Visual Novel UI…"),this,[this]{ run([this]{ selectInterfaceLayout(false,"modal"); }); });
     uiMenu->addAction(tr("Назначить Radio UI…"),this,[this]{ run([this]{ selectInterfaceLayout(false,"overlay"); }); });
+    uiMenu->addAction(tr("Добавить Map 2D…"),this,[this]{ run([this]{ addMapRoot(); }); });
     addUi->setMenu(uiMenu);
-    workspace_->registerTab("hierarchy",tr("RPG-иерархия"),rpgHierarchy_,Workspace::TabType::Panel);
-    workspace_->registerTab("ui-hierarchy",tr("UI-иерархия"),uiHierarchy_,Workspace::TabType::Panel);
+    workspace_->registerTab("hierarchy",tr("Иерархия"),rpgHierarchy_,Workspace::TabType::Panel);
+    rpgHierarchy_->onElementSelected=[this](const std::string& id,const QString& path){ selectUiElement(id,path); };
+    addUiElement_=rpgHierarchy_->addButton(tr("Добавить элемент"));
+    addUiElement_->setObjectName("uiAddElement");
+    addUiElement_->hide();
+    auto* elements=new QMenu(addUiElement_);
+    addUiElement_->setMenu(elements);
+    connect(elements,&QMenu::aboutToShow,this,[this,elements]{
+        elements->clear();
+        if (auto* editor=rpgHierarchy_->selectedCanvas()) {
+            editor->selectElement(rpgHierarchy_->currentElementPath());
+            editor->populateAddMenu(*elements);
+        }
+    });
 
-    inspector_=new InspectorPanel(workspace_);
-    workspace_->registerTab("inspector",tr("Инспектор"),inspector_,Workspace::TabType::Panel);
+    inspectorDock_=new QStackedWidget(workspace_);
+    inspectorDock_->setObjectName("sceneInspectorDock");
+    inspector_=new InspectorPanel(inspectorDock_);
+    inspectorDock_->addWidget(inspector_);
+    workspace_->registerTab("inspector",tr("Инспектор"),inspectorDock_,Workspace::TabType::Panel);
+    inspector_->onAddSceneRoot=[this](bool canvas){ run([&]{ if (canvas) selectInterfaceLayout(true); else addMapRoot(); }); };
+    inspector_->onOpenTiles=[this]{ openTilePalette(); };
+    inspector_->onCreateLua=[this](const std::string& id){ run([&]{ createLuaScript(id); }); };
+    inspector_->onSavePrefab=[this](const std::string& id){ run([&]{ saveObjectPrefab(id); }); };
     inspector_->onEdit=[this](const std::vector<std::string>& ids,const InspectorEdit& edit){
         if (!project_ || !document_) return;
         try {
-            editInspector(*project_,*document_,canvas_ && canvas_->world()?&*canvas_->world():nullptr,ids,edit);
+            if (edit.section=="prefab" && edit.field=="refresh") refreshObjectPrefab(*project_,*document_,ids.front());
+            else editInspector(*project_,*document_,canvas_ && canvas_->world()?&*canvas_->world():nullptr,ids,edit);
             if (edit.section=="editor") {
                 const auto folder=project_->root()/".cnovels"/"QtEditor";
                 const auto file=folder/(QUrl::toPercentEncoding(string(sceneId_)).toStdString()+".json");
@@ -200,15 +285,24 @@ StudioWindow::StudioWindow() {
         }
     };
 
-    uiHierarchy_->onUiEnabled=[this](const std::string& id,bool enabled){
+    rpgHierarchy_->onUiEnabled=[this](const std::string& id,bool enabled){
         inspector_->onEdit({id},{"","enabled",enabled});
     };
-    uiHierarchy_->onOpenUi=[this](const std::string& path){
+    rpgHierarchy_->onOpenUi=[this](const std::string& path){
         run([&]{
             if (!project_) return;
             const auto file=project_->asset(path);
             if (!fs::is_regular_file(file) || (file.extension()!=".ui" && file.extension()!=".rml"))
                 throw std::runtime_error("Выберите .ui или .rml для интерфейса");
+            if (document_) {
+                auto& entry=documents_.at(sceneId_);
+                const auto tab="asset:"+file.lexically_relative(project_->root()).generic_string();
+                const auto found=std::ranges::find_if(entry.canvasAssets,[&](const auto& canvas){ return canvas.second==tab; });
+                if (found!=entry.canvasAssets.end()) {
+                    selectUiElement(found->first,{});
+                    return;
+                }
+            }
             openAsset(path);
         });
     };
@@ -261,6 +355,18 @@ StudioWindow::StudioWindow() {
     tileGid_->setValue(1);
     tileForm->addRow(tr("Слой тайлов"),tileLayer_);
     tileForm->addRow(tr("Набор тайлов"),tileset_);
+    auto* openTileset=new QPushButton(tr("Открыть файл Tileset…"),tilePanel);
+    openTileset->setObjectName("openSelectedTileset");
+    tileForm->addRow(openTileset);
+    connect(openTileset,&QPushButton::clicked,this,[this]{
+        run([this]{
+            const auto index=tileset_->currentIndex();
+            if (!canvas_ || !canvas_->world() || index<0) return;
+            const auto& file=canvas_->world()->atlases.at(index).definition;
+            if (!QDesktopServices::openUrl(QUrl::fromLocalFile(pathString(file))))
+                throw std::runtime_error("Система не открыла исходный Tileset: "+file.filename().string());
+        });
+    });
     tileForm->addRow(tileList_);
     tileForm->addRow(tr("ID тайла"),tileGid_);
     connect(tileset_,&QComboBox::currentIndexChanged,this,[this]{ chooseAtlas(); });
@@ -296,7 +402,7 @@ StudioWindow::StudioWindow() {
     connect(recent_,&QMenu::aboutToShow,this,[this]{ recentProjects(); });
     auto* open=file->addAction(tr("Открыть проект…"),this,[this]{ run([this]{ chooseProject(); }); });
     open->setShortcut(QKeySequence::Open);
-    save_=file->addAction(tr("Сохранить"),this,[this]{ run([this]{ if (activeAsset_) activeAsset_->save(); else saveScene(); }); });
+    save_=file->addAction(tr("Сохранить"),this,[this]{ run([this]{ saveCurrent(); }); });
     save_->setObjectName("saveScene");
     save_->setShortcut(QKeySequence::Save);
     file->addAction(tr("Закрыть проект"),this,[this]{ run([this]{ closeProject(); }); });
@@ -304,6 +410,7 @@ StudioWindow::StudioWindow() {
     saveAll_->setShortcut(QKeySequence(Qt::CTRL|Qt::SHIFT|Qt::Key_S));
     closeTab_=file->addAction(tr("Закрыть вкладку"),this,[this]{ run([this]{ closeFocusedTab(); }); });
     closeTab_->setShortcut(QKeySequence::Close);
+    file->addAction(tr("Создать скрипт Lua…"),this,[this]{ run([this]{ createLuaScript(); }); });
     file->addAction(tr("Создать документ UI…"),this,[this]{ run([this]{ createUiAsset(); }); });
     auto* build=file->addAction(tr("Собрать игру…"),this,[this]{ run([this]{ buildProject(); }); });
     build->setObjectName("buildProject");
@@ -312,10 +419,10 @@ StudioWindow::StudioWindow() {
     auto* settingsAction=edit->addAction(tr("Настройки…"),this,[this]{ editSettings(); });
     settingsAction->setMenuRole(QAction::PreferencesRole);
     settingsAction->setShortcut(QKeySequence(Qt::CTRL|Qt::Key_Comma));
-    undo_=edit->addAction(tr("Отменить"),this,[this]{ run([this]{ if (activeAsset_) activeAsset_->history(false); else if (document_ && document_->undo()) refreshMap(); }); });
+    undo_=edit->addAction(tr("Отменить"),this,[this]{ run([this]{ editHistory(false); }); });
     undo_->setObjectName("undoScene");
     undo_->setShortcut(QKeySequence::Undo);
-    redo_=edit->addAction(tr("Повторить"),this,[this]{ run([this]{ if (activeAsset_) activeAsset_->history(true); else if (document_ && document_->redo()) refreshMap(); }); });
+    redo_=edit->addAction(tr("Повторить"),this,[this]{ run([this]{ editHistory(true); }); });
     redo_->setObjectName("redoScene");
     redo_->setShortcut(QKeySequence::Redo);
     inspector_->onHistory=[this](bool redo){
@@ -324,9 +431,8 @@ StudioWindow::StudioWindow() {
     };
     auto* find=edit->addAction(tr("Найти"),this,[this]{
         if (!project_) { launcher_->focusSearch(); return; }
-        auto* hierarchy=uiHierarchy_->isVisible()?uiHierarchy_:rpgHierarchy_;
-        openPanel(hierarchy==uiHierarchy_?"ui-hierarchy":"hierarchy");
-        hierarchy->focusSearch();
+        openPanel("hierarchy");
+        rpgHierarchy_->focusSearch();
     });
     find->setShortcut(QKeySequence::Find);
     auto* view=menuBar()->addMenu(tr("Вид"));
@@ -410,7 +516,7 @@ StudioWindow::~StudioWindow() {
 
 void StudioWindow::openProject(const fs::path& path, std::string scene) {
     auto project=Project::open(path);
-    if (project.locked()) throw std::runtime_error("Для проектов со старым рантаймом используйте Studio на AppKit");
+    if (project.locked()) throw std::runtime_error("Studio открывает проекты с рантаймом cnovels. Сборка проектов со старым рантаймом доступна через Tools/cnovels build.");
     if (project_ && project_->manifest==project.manifest) {
         if (!scene.empty()) openScene(scene);
         return;
@@ -456,11 +562,11 @@ void StudioWindow::openProject(const fs::path& path, std::string scene) {
                 try { loadSceneTab(id); return true; }
                 catch (const std::exception& error) { reportError(error.what()); return false; }
             });
-            if (!state.value("separateHierarchies",false) && !layout.groupWith("ui-hierarchy")) {
-                if (const auto group=layout.groupWith("hierarchy"); group) {
-                    const auto selected=layout.group(group)->selected;
-                    layout.open("ui-hierarchy",group);
-                    if (!selected.empty()) layout.activate(selected);
+            if (!layout.groupWith("hierarchy")) {
+                if (const auto group=layout.groupWith("assets");group) {
+                    const auto selection=layout.group(group)->selected;
+                    layout.open("hierarchy",group);
+                    layout.activate(selection);
                 }
             }
             focus=state.value("activeScene",std::string{});
@@ -524,7 +630,7 @@ void StudioWindow::loadProjectList() {
     std::vector<fs::path> recent;
     for (const auto& path : settings.value("recentProjects").toStringList())
         recent.emplace_back(path.toStdU16String());
-    const auto old=appKitRecentProjects();
+    const auto old=legacyRecentProjects();
     recent.insert(recent.end(),old.begin(),old.end());
     projectList_->setFuture(QtConcurrent::run([recent=std::move(recent)]{
         const auto directory=defaultProjectsDirectory();
@@ -668,23 +774,25 @@ void StudioWindow::loadAssetTab(const std::string& tab) {
 UiSources StudioWindow::uiSourceOverrides() const {
     UiSources result;
     for (const auto& [id,editor] : assetEditors_)
-        if (editor->dirty() && (editor->path.extension()==".ui" || editor->path.extension()==".rcss"))
+        if (editor->dirty() && (editor->path.extension()==".ui" || editor->path.extension()==".rml" || editor->path.extension()==".rcss"))
             result.emplace(fs::weakly_canonical(editor->path),editor->source());
     return result;
 }
 
 void StudioWindow::refreshUiEditors() {
     for (const auto& [id,editor] : assetEditors_) editor->refreshUi();
+    for (const auto& [id,entry] : documents_) if (entry.uiPage)
+        for (int i=0;i<entry.uiPage->count();++i) static_cast<UiEditor*>(entry.uiPage->widget(i))->refresh();
 }
 
 void StudioWindow::createUiAsset() {
     if (!project_) throw std::runtime_error("Откройте проект");
-    const QStringList names{tr("RPG UI"),tr("Visual Novel UI"),tr("Radio UI")};
+    const QStringList names{tr("RPG UI"),tr("Visual Novel UI"),tr("Radio UI"),tr("Главное меню")};
     bool accepted=false;
     const auto type=QInputDialog::getItem(this,tr("Документ UI"),tr("Роль"),names,0,false,&accepted);
     if (!accepted) return;
     const auto index=names.indexOf(type);
-    const std::array<std::string,3> templates{"hud","dialogue","radio"};
+    const std::array<std::string,4> templates{"hud","dialogue","radio","start-menu"};
     const auto folder=project_->root()/"Assets"/"UI";
     const auto selected=QFileDialog::getSaveFileName(this,tr("Создать документ UI"),
         pathString(folder/(templates.at(index)+".ui")),tr("Документ UI (*.ui)"),nullptr,QFileDialog::DontUseNativeDialog);
@@ -694,11 +802,79 @@ void StudioWindow::createUiAsset() {
     const auto name=file.lexically_relative(project_->root()).generic_string();
     file=project_->asset(name);
     if (fs::exists(file)) throw std::runtime_error("Выберите новое имя документа UI");
-    const auto source=resourceRoot()/"Starter/Assets/UI";
+    const auto source=resourceRoot()/"Ui-Templates";
     const auto stylesheet=file.parent_path()/"game-ui.rcss";
     if (!fs::exists(stylesheet)) writeText(stylesheet,readText(source/"game-ui.rcss"));
     writeText(file,readText(source/(templates.at(index)+".ui")));
     openAsset(name);
+}
+
+void StudioWindow::createLuaScript(const std::string& target) {
+    if (!project_) throw std::runtime_error("Откройте проект");
+    const auto root=project_->root()/scriptAssetsDirectory;
+    fs::create_directories(root);
+    const auto selected=QFileDialog::getSaveFileName(this,tr("Создать скрипт Lua"),
+        pathString(root/"Behavior.lua"),tr("Lua (*.lua)"),nullptr,QFileDialog::DontUseNativeDialog);
+    if (selected.isEmpty()) return;
+    auto file=fs::path(selected.toStdU16String());
+    if (file.extension()!=".lua") file+=".lua";
+    const auto relative=file.lexically_relative(project_->root()).generic_string();
+    file=project_->asset(relative);
+    if (!containsPath(root,file) || fs::exists(file)) throw std::runtime_error("Выберите новое имя в Assets/Scripts");
+    writeText(file,R"(local behavior = {}
+
+function behavior:on_start()
+end
+
+function behavior:on_player_detected(event)
+end
+
+function behavior:on_damage(event)
+end
+
+function behavior:on_death(event)
+end
+
+function behavior:fixed_update(context, dt)
+    return "wait"
+end
+
+return behavior
+)");
+    if (!target.empty()) {
+        setObjectComponent(*project_,*document_,target,"script",{{"asset",relative}});
+        refreshMap();
+    }
+    openAsset(relative);
+}
+
+void StudioWindow::saveObjectPrefab(const std::string& target) {
+    if (!project_ || !document_) return;
+    const auto* node=findNode(document_->data.at("objects"),target);
+    if (!node) throw std::runtime_error("Выберите Object");
+    const auto definition=prefabFromObject(*node);
+    const auto folder=project_->root()/"Assets"/"Prefabs";
+    fs::create_directories(folder);
+    const auto selected=QFileDialog::getSaveFileName(this,tr("Сохранить Prefab"),
+        pathString(folder/"Object.prefab"),tr("Prefab (*.prefab)"),nullptr,QFileDialog::DontUseNativeDialog);
+    if (selected.isEmpty()) return;
+    auto file=fs::path(selected.toStdU16String());
+    if (file.extension()!=".prefab") file+=".prefab";
+    const auto asset=file.lexically_relative(project_->root()).generic_string();
+    file=project_->asset(asset);
+    if (fs::exists(file)) throw std::runtime_error("Выберите новое имя Prefab");
+    writeJson(file,definition);
+    document_->change([&](Json& scene){
+        (*findNode(scene.at("objects"),target))["prefab"]={{"asset",asset},{"baseline",definition.at("object")}};
+    });
+    refreshMap();
+}
+
+void StudioWindow::addObjectPrefab(const std::string& asset) {
+    const auto definition=objectPrefab(*project_,asset);
+    Json fields=definition;
+    fields["prefab"]={{"asset",asset},{"baseline",definition}};
+    addSceneNode("Object",definition.value("name",fs::path(asset).stem().string()),std::move(fields));
 }
 
 void StudioWindow::loadSceneTab(const std::string& id) {
@@ -722,15 +898,28 @@ void StudioWindow::loadSceneTab(const std::string& id) {
         document.editorLocked=state.at("locked").get<std::set<std::string>>();
     } catch (const std::exception& error) { reportError(error.what()); }
     auto map=loadWorld(*project_,document);
-    auto* canvas=new MapCanvas(workspace_);
+    auto* page=new QStackedWidget(workspace_);
+    auto* canvas=new MapCanvas(page);
+    page->addWidget(canvas);
     canvas->setProperty("sceneId",string(id));
     canvas->showCombatGuides(combatGuides_->isChecked());
     if (id==previewCombatScene_) canvas->setCombatPreview(previewCombat_);
-    const auto* mapNode=findMap2D(document.data.at("objects"));
+    const auto* mapNode=editingMap(document);
+    if (mapNode) document.editorMap=mapNode->at("id");
     const auto empty=Json::array();
     canvas->setMap(std::move(map),mapNode && mapNode->contains("children")?mapNode->at("children"):empty,true,document.editorHidden,document.editorLocked);
     canvas->onSelect=[this,id](const std::string& node){ activateTab(sceneTab(id)); selectObject(node); };
     canvas->onToggleSelect=[this,id](const std::string& node){ activateTab(sceneTab(id)); toggleObjectSelection(node); };
+    canvas->onDeleteSelection=[this,id]{
+        run([&]{
+            activateTab(sceneTab(id));
+            const auto* map=editingMap(*document_);
+            if (!map || !map->contains("children")) return;
+            auto selected=document_->selection();
+            std::erase_if(selected,[&](const auto& object){ return !findNode(map->at("children"),object); });
+            if (!selected.empty()) editHierarchy(HierarchyCommand::Delete,selected,"scene");
+        });
+    };
     canvas->onPrepareMove=[this,id,canvas](const std::string& node)->std::optional<SceneObjectMove> {
         const auto scene=documents_.find(id);
         if (!project_ || scene==documents_.end() || !canvas->world()) return std::nullopt;
@@ -766,13 +955,122 @@ void StudioWindow::loadSceneTab(const std::string& id) {
         });
         return true;
     };
-    workspace_->registerTab(sceneTab(id),QFileInfo(pathString(document.path)).completeBaseName(),canvas);
-    documents_.emplace(id,SceneTab{std::move(document),canvas});
+    workspace_->registerTab(sceneTab(id),QFileInfo(pathString(document.path)).completeBaseName(),page);
+    auto& entry=documents_.emplace(id,SceneTab{std::move(document),canvas,page}).first->second;
+    refreshSceneUi(entry);
+}
+
+void StudioWindow::refreshSceneUi(SceneTab& entry) {
+    const auto& scene=entry.document.data;
+    std::vector<std::string> tabs;
+    entry.canvasAssets.clear();
+    {
+        const auto visit=[&](auto& self,const Json& nodes)->void {
+            for (const auto& node : nodes) {
+                const auto asset=node.value("asset",std::string{});
+                if (sceneObjectType(node)=="Interface" && !asset.empty()) {
+                    const auto extension=fs::path(asset).extension();
+                    if (extension==".ui" || extension==".rml") run([&]{
+                        const auto file=project_->asset(asset);
+                        const auto tab="asset:"+file.lexically_relative(project_->root()).generic_string();
+                        loadAssetTab(tab);
+                        entry.canvasAssets.emplace(node.at("id").get<std::string>(),tab);
+                        if (std::ranges::find(tabs,tab)==tabs.end()) tabs.push_back(tab);
+                    });
+                }
+                if (node.contains("children")) self(self,node.at("children"));
+            }
+        };
+        visit(visit,scene.at("objects"));
+    }
+    if (tabs==entry.uiAssets) return;
+    const bool showingUi=entry.uiPage && entry.page->currentWidget()==entry.uiPage;
+    delete std::exchange(entry.uiPage,nullptr);
+    entry.uiAssets=std::move(tabs);
+    if (entry.uiAssets.empty()) return;
+
+    auto* editors=new QTabWidget(entry.page);
+    editors->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
+    editors->setObjectName("sceneUiDocuments");
+    editors->tabBar()->hide();
+    const auto resolution=sceneResolution(sceneCamera(scene.at("objects")));
+    UiBackground background;
+    const auto backdrop=scene.value("backgroundScene",std::string{});
+    if (!backdrop.empty()) run([&]{
+        const auto found=documents_.find(backdrop);
+        background=uiBackground(*project_,scene,found==documents_.end()?
+            readJson(project_->scenePath(backdrop)):found->second.document.data);
+    });
+    for (const auto& tab : entry.uiAssets) {
+        auto* asset=assetEditors_.at(tab);
+        auto* view=asset->createUiView(*project_,resourceRoot()/"Fonts/UI",editors);
+        view->setScenePreview(resolution,background);
+        view->attachInspector(*inspectorDock_);
+        view->canvasSelection=[this,view](const QString& path){
+            if (!document_) return;
+            const auto& scene=documents_.at(sceneId_);
+            if (!scene.uiPage || scene.uiPage->currentWidget()!=view) return;
+            const auto& asset=scene.uiAssets.at(scene.uiPage->currentIndex());
+            const auto selected=scene.canvasAssets.find(document_->selected);
+            if (selected!=scene.canvasAssets.end() && selected->second==asset) {
+                selectUiElement(selected->first,path);
+                return;
+            }
+            const auto found=std::ranges::find_if(scene.canvasAssets,[&](const auto& canvas){ return canvas.second==asset; });
+            if (found!=scene.canvasAssets.end()) selectUiElement(found->first,path);
+        };
+        view->hierarchyChanged=[this,view](const QString& path){
+            if (!document_ || activeAsset_) return;
+            const auto selected=rpgHierarchy_->selectedElement();
+            for (const auto& [id,asset] : documents_.at(sceneId_).canvasAssets) {
+                if (canvasEditor(id)!=view) continue;
+                rpgHierarchy_->refreshCanvas(id);
+                if (selected.first==id || (document_->selected==id && !path.isEmpty())) selectUiElement(id,path);
+            }
+        };
+        editors->addTab(view,QFileInfo(pathString(asset->path)).fileName());
+    }
+    entry.uiPage=editors;
+    entry.page->addWidget(editors);
+    if (showingUi || !entry.canvas->world()) entry.page->setCurrentWidget(editors);
+}
+
+UiEditor* StudioWindow::canvasEditor(const std::string& id) const {
+    if (!document_) return nullptr;
+    const auto& scene=documents_.at(sceneId_);
+    const auto asset=scene.canvasAssets.find(id);
+    if (!scene.uiPage || asset==scene.canvasAssets.end()) return nullptr;
+    const auto tab=std::ranges::find(scene.uiAssets,asset->second);
+    return tab==scene.uiAssets.end()?nullptr:static_cast<UiEditor*>(scene.uiPage->widget(tab-scene.uiAssets.begin()));
+}
+
+void StudioWindow::selectUiElement(const std::string& id,const QString& path) {
+    auto* view=canvasEditor(id);
+    if (!view) return;
+    activateTab(sceneTab(sceneId_));
+    document_->selectObject(id);
+    auto& scene=documents_.at(sceneId_);
+    scene.page->setCurrentWidget(scene.uiPage);
+    scene.uiPage->setCurrentWidget(view);
+    const bool elementSelected=!path.isEmpty() && rpgHierarchy_->selectElement(id,path);
+    if (!elementSelected) rpgHierarchy_->setSelection(document_->selection(),true);
+    view->selectElement(elementSelected?path:QString{});
+    syncUiDocks();
+    refreshInspector();
+}
+
+AssetEditor* StudioWindow::editingAsset() const {
+    if (activeAsset_) return activeAsset_;
+    if (!document_) return nullptr;
+    const auto& entry=documents_.at(sceneId_);
+    if (!entry.uiPage || entry.page->currentWidget()!=entry.uiPage || entry.uiPage->currentIndex()<0) return nullptr;
+    return assetEditors_.at(entry.uiAssets.at(entry.uiPage->currentIndex()));
 }
 
 void StudioWindow::activateTab(const std::string& tab) {
     if (const auto asset=assetEditors_.find(tab);asset!=assetEditors_.end()) {
         activeAsset_=asset->second;
+        syncUiDocks();
         refreshInspector();
         layoutSave_.start();
         return;
@@ -780,8 +1078,11 @@ void StudioWindow::activateTab(const std::string& tab) {
     const auto id=sceneOf(tab);
     const auto found=documents_.find(id);
     if (found==documents_.end()) return;
-    if (activeAsset_) { activeAsset_=nullptr; refreshInspector(); layoutSave_.start(); }
-    if (sceneId_==id) return;
+    const bool wasAsset=std::exchange(activeAsset_,nullptr)!=nullptr;
+    if (sceneId_==id) {
+        if (wasAsset) { syncHierarchy(); layoutSave_.start(); }
+        return;
+    }
     document_=&found->second.document;
     canvas_=found->second.canvas;
     sceneId_=id;
@@ -796,22 +1097,43 @@ void StudioWindow::syncSceneMenu() {
 
 void StudioWindow::syncHierarchy() {
     const auto name=document_?string(document_->data.value("name",sceneId_)):QString{};
-    rpgHierarchy_->setDocument(document_,name);
-    uiHierarchy_->setDocument(document_,name);
+    HierarchyPanel::Canvases canvases;
+    if (document_) for (const auto& [id,asset] : documents_.at(sceneId_).canvasAssets)
+        if (auto* editor=canvasEditor(id)) canvases.emplace(id,editor);
+    rpgHierarchy_->setDocument(document_,name,std::move(canvases));
     if (document_) canvas_->selectObjects(document_->selection());
     else syncSceneMenu();
+    syncUiDocks();
     refreshTiles();
     refreshInspector();
 }
 
-void StudioWindow::selectFromHierarchy(HierarchyPanel* source,const std::vector<std::string>& ids) {
+void StudioWindow::syncUiDocks() {
+    addUiElement_->setVisible(!activeAsset_ && rpgHierarchy_->selectedCanvas());
+    const auto [id,path]=rpgHierarchy_->selectedElement();
+    auto* editor=!activeAsset_ && !id.empty()?canvasEditor(id):nullptr;
+    if (editor) editor->showInspector(*inspectorDock_);
+    else inspectorDock_->setCurrentWidget(inspector_);
+
+}
+void StudioWindow::showSelectedSceneView() {
+    auto& tab=documents_.at(sceneId_);
+    if (auto* editor=canvasEditor(document_->selected)) {
+        tab.page->setCurrentWidget(tab.uiPage);
+        tab.uiPage->setCurrentWidget(editor);
+        editor->selectElement({});
+    } else if (tab.canvas->world() || !tab.uiPage) tab.page->setCurrentWidget(tab.canvas);
+}
+
+void StudioWindow::selectFromHierarchy(const std::vector<std::string>& ids) {
     if (!document_) return;
     activateTab(sceneTab(sceneId_));
     document_->selectObject(ids.empty()?"scene":ids.front());
     if (!ids.empty()) document_->additionalSelected.assign(ids.begin()+1,ids.end());
-    auto* other=source==rpgHierarchy_?uiHierarchy_:rpgHierarchy_;
-    other->setSelection(document_->selection());
-    canvas_->selectObjects(document_->selection());
+    showSelectedSceneView();
+    if (const auto* map=editingMap(*document_);map && map->at("id")!=document_->editorMap) refreshMap();
+    else canvas_->selectObjects(document_->selection());
+    syncUiDocks();
     refreshInspector();
     if (tileMapSelected(*document_)) openTilePalette();
 }
@@ -819,6 +1141,21 @@ void StudioWindow::selectFromHierarchy(HierarchyPanel* source,const std::vector<
 bool StudioWindow::hasObjectClipboard() const {
     const auto* mime=QApplication::clipboard()->mimeData();
     return project_ && mime && mime->hasFormat(objectClipboard);
+}
+
+void StudioWindow::renameSceneObject(const std::string& id,const QString& name) {
+    if (!document_) return;
+    document_->change([&](Json& data) {
+        if (editorFolder(data,id)) {
+            data.at("editorFolders").at(id)["name"]=name.trimmed().toStdString();
+            return;
+        }
+        auto* node=findNode(data.at("objects"),id);
+        if (!node) throw std::runtime_error("Объект исчез из открытой сцены");
+        setObjectEditorName(*node,name.trimmed().toStdString());
+    });
+    syncHierarchy();
+    draftSave_.start();
 }
 
 void StudioWindow::editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent) {
@@ -840,7 +1177,13 @@ void StudioWindow::editHierarchy(HierarchyCommand command,const std::vector<std:
         auto data=Json::parse(QApplication::clipboard()->mimeData()->data(objectClipboard).toStdString());
         if (data.at("project")!=project_->manifest.generic_string())
             throw std::runtime_error("Буфер содержит объекты из другого проекта");
-        inserted=pasteSceneObjects(*project_,*document_,parent,std::move(data.at("objects")));
+        auto target=parent;
+        const auto& nodes=data.at("objects");
+        if (target=="scene" && std::ranges::all_of(nodes,[](const Json& node){
+                return !sceneRoot(node) && sceneObjectType(node)!="VisualNovel";
+            }))
+            if (const auto* map=editingMap(*document_)) target=map->at("id");
+        inserted=pasteSceneObjects(*project_,*document_,target,std::move(data.at("objects")));
         break;
     }
     case HierarchyCommand::Duplicate:
@@ -848,6 +1191,16 @@ void StudioWindow::editHierarchy(HierarchyCommand command,const std::vector<std:
         break;
     case HierarchyCommand::Delete:
         deleteSceneObjects(*document_,ids);
+        break;
+    case HierarchyCommand::CreateFolder:
+    case HierarchyCommand::Group: {
+        const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        createEditorFolder(*document_,id,parent,tr("Папка").toStdString(),ids);
+        inserted.push_back(id);
+        break;
+    }
+    case HierarchyCommand::Ungroup:
+        deleteEditorFolder(*document_,parent);
         break;
     case HierarchyCommand::Copy:
         return;
@@ -859,7 +1212,6 @@ void StudioWindow::editHierarchy(HierarchyCommand command,const std::vector<std:
     refreshMap();
     if (!inserted.empty()) {
         rpgHierarchy_->setSelection(document_->selection(),true);
-        uiHierarchy_->setSelection(document_->selection(),true);
     }
 }
 
@@ -881,6 +1233,21 @@ void StudioWindow::showMapScenes(QPushButton* anchor) {
     }
     if (menu->actions().isEmpty()) menu->addAction(tr("В проекте нет карт"))->setEnabled(false);
     menu->popup(anchor->mapToGlobal(QPoint(0,anchor->height())));
+}
+
+void StudioWindow::addMapRoot() {
+    if (!project_ || !document_) return;
+    const auto selected=QFileDialog::getOpenFileName(this,tr("Добавить Map 2D"),
+        pathString(project_->root()/"Assets"),tr("Карта (*.map *.tmj)"),nullptr,QFileDialog::DontUseNativeDialog);
+    if (selected.isEmpty()) return;
+    const auto file=fs::path(selected.toStdU16String());
+    const auto relative=file.lexically_relative(project_->root()).generic_string();
+    project_->asset(relative);
+    const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const Json node={{"id",id},{"name",file.stem().string()},{"type","Map2D"},{"asset",relative},{"children",Json::array()}};
+    loadMap2D(*project_,node);
+    document_->change([&](Json& data) { data.at("objects").push_back(node); });
+    selectObject(id);
 }
 
 void StudioWindow::selectInterfaceLayout(bool createInterface,const std::string& novelMode) {
@@ -909,7 +1276,7 @@ void StudioWindow::selectInterfaceLayout(bool createInterface,const std::string&
     document_->change([&](Json& data) {
         auto& root=data.at("objects");
         if (createInterface)
-            root.push_back({{"id",id},{"name","RPG UI"},{"type","Interface"},{"asset",relative}});
+            root.push_back({{"id",id},{"name","Canvas"},{"type","Interface"},{"asset",relative}});
         else if (auto* node=findNode(root,id)) {
             (*node)["layout"]=relative;
             (*node)["mode"]=novelMode;
@@ -918,7 +1285,7 @@ void StudioWindow::selectInterfaceLayout(bool createInterface,const std::string&
     activateTab(sceneTab(sceneId_));
     document_->selectObject(id);
     refreshMap();
-    uiHierarchy_->setSelection(document_->selection(),true);
+    selectObject(id);
 }
 
 std::vector<std::string> StudioWindow::sceneTabs() const {
@@ -931,6 +1298,23 @@ std::vector<std::string> StudioWindow::documentTabs() const {
     auto result=sceneTabs();
     for (const auto& [tab,editor] : assetEditors_) result.push_back(tab);
     return result;
+}
+
+std::vector<std::string> StudioWindow::tabsClosingWithUiAssets(const std::vector<std::string>& tabs) const {
+    std::vector<std::string> closing;
+    const auto requested=[&](const std::string& tab){ return std::ranges::find(tabs,tab)!=tabs.end(); };
+    for (const auto& tab : tabs) if (!tab.starts_with("asset:")) closing.push_back(tab);
+    for (const auto& [tab,asset] : assetEditors_) {
+        bool retained=workspace_->layout().groupWith(tab) && !requested(tab);
+        bool touched=requested(tab);
+        for (const auto& [id,entry] : documents_) {
+            if (std::ranges::find(entry.uiAssets,tab)==entry.uiAssets.end()) continue;
+            if (requested(sceneTab(id))) touched=true;
+            else retained=true;
+        }
+        if (touched && !retained) closing.push_back(tab);
+    }
+    return closing;
 }
 
 bool StudioWindow::confirmClose(const std::vector<std::string>& tabs) {
@@ -963,9 +1347,14 @@ bool StudioWindow::confirmClose(const std::vector<std::string>& tabs) {
 }
 
 void StudioWindow::closeTabs(const std::vector<std::string>& tabs) {
-    if (!confirmClose(tabs)) return;
+    const auto closing=tabsClosingWithUiAssets(tabs);
+    if (!confirmClose(closing)) return;
+    if (activeAsset_) for (const auto& tab : tabs) {
+        const auto asset=assetEditors_.find(tab);
+        if (asset!=assetEditors_.end() && asset->second==activeAsset_) activeAsset_=nullptr;
+    }
     const auto oldGroup=workspace_->layout().groupWith(sceneTab(sceneId_));
-    for (const auto& tab : tabs) {
+    for (const auto& tab : closing) {
         if (const auto asset=assetEditors_.find(tab); asset!=assetEditors_.end()) {
             if (activeAsset_==asset->second) activeAsset_=nullptr;
             workspace_->forgetTab(tab);
@@ -985,13 +1374,14 @@ void StudioWindow::closeTabs(const std::vector<std::string>& tabs) {
         if (!document_ && !documents_.empty()) workspace_->activate(sceneTab(documents_.begin()->first));
         if (!document_) syncHierarchy();
     }
+    syncUiDocks();
     refreshInspector();
 }
 
 void StudioWindow::resetWorkspace() {
     auto layout=WorkspaceLayout::defaults();
     const int center=layout.editorGroup();
-    for (const auto& tab : documentTabs()) layout.open(tab,center);
+    for (const auto& tab : documentTabs()) if (workspace_->layout().groupWith(tab)) layout.open(tab,center);
     if (!sceneId_.empty()) layout.activate(sceneTab(sceneId_));
     if (activeAsset_) for (const auto& [tab,editor] : assetEditors_)
         if (editor==activeAsset_) layout.activate(tab);
@@ -1005,7 +1395,7 @@ void StudioWindow::openPanel(const std::string& id) {
         workspace_->open(id,layout.editorGroup());
         return;
     }
-    auto group=layout.groupWith(id=="hierarchy" || id=="ui-hierarchy" || id=="inspector"?sceneTab(sceneId_):id=="assets"?"console":"assets");
+    auto group=layout.groupWith(id=="hierarchy" || id=="inspector"?sceneTab(sceneId_):id=="assets"?"console":"assets");
     if (!group) group=layout.editorGroup();
     workspace_->open(id,group);
 }
@@ -1045,6 +1435,8 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
     QAction* use=nullptr;
     if (!directory && file.extension()==".tsj")
         use=menu->addAction(tr("Подключить к открытой карте"),this,[this,relative]{ run([&]{ addTileset(relative); }); });
+    if (!directory && file.extension()==".prefab")
+        use=menu->addAction(tr("Создать экземпляр на карте"),this,[this,relative]{ run([&]{ addObjectPrefab(relative); }); });
     if (!directory && file.extension()==".furniture")
         use=menu->addAction(tr("Добавить на карту"),this,[this,relative]{ run([&]{ addFurniture(relative); }); });
     if (use) {
@@ -1108,7 +1500,7 @@ void StudioWindow::addTileset(const std::string& asset) {
     if (!document_) throw std::runtime_error("Откройте карту, чтобы подключить тайлсет");
     if (attachTileset(*project_,*document_,asset)) refreshMap();
     if (!canvas_->world()) return;
-    if (const auto* map=findMap2D(document_->data.at("objects"))) selectObject(map->at("id"));
+    if (const auto* map=editingMap(*document_)) selectObject(map->at("id"));
     const auto canonical=fs::weakly_canonical(project_->asset(asset));
     for (const auto& entry : canvas_->world()->atlases)
         if (fs::weakly_canonical(entry.definition)==canonical) {
@@ -1134,7 +1526,6 @@ void StudioWindow::saveWorkspace() {
     fs::create_directories(directory);
     auto state=workspace_->layout().save();
     state["activeScene"]=sceneId_;
-    state["separateHierarchies"]=true;
     if (activeAsset_) for (const auto& [tab,editor] : assetEditors_)
         if (editor==activeAsset_) state["activeAsset"]=tab;
     QSaveFile file(pathString(directory/layoutFile));
@@ -1145,10 +1536,15 @@ void StudioWindow::saveWorkspace() {
 
 void StudioWindow::refreshMap() {
     auto world=loadWorld(*project_,*document_);
-    const auto* map=findMap2D(document_->data.at("objects"));
+    const auto* map=editingMap(*document_);
+    const auto mapId=map?map->at("id").get<std::string>():std::string{};
+    const auto switched=mapId!=document_->editorMap;
+    document_->editorMap=mapId;
     const auto empty=Json::array();
-    canvas_->setMap(std::move(world),map && map->contains("children")?map->at("children"):empty,false,document_->editorHidden,document_->editorLocked);
+    canvas_->setMap(std::move(world),map && map->contains("children")?map->at("children"):empty,switched,document_->editorHidden,document_->editorLocked);
     document_->retainExistingSelection();
+    refreshSceneUi(documents_.at(sceneId_));
+    if (switched) showSelectedSceneView();
     syncHierarchy();
     draftSave_.start();
 }
@@ -1156,8 +1552,10 @@ void StudioWindow::refreshMap() {
 void StudioWindow::selectObject(const std::string& id) {
     document_->selectObject(id);
     rpgHierarchy_->setSelection(document_->selection(),true);
-    uiHierarchy_->setSelection(document_->selection(),true);
-    canvas_->selectObject(id);
+    showSelectedSceneView();
+    syncUiDocks();
+    if (const auto* map=editingMap(*document_);map && map->at("id")!=document_->editorMap) refreshMap();
+    else canvas_->selectObject(id);
     refreshInspector();
     if (tileMapSelected(*document_)) openTilePalette();
 }
@@ -1177,13 +1575,13 @@ void StudioWindow::toggleObjectSelection(const std::string& id) {
         document_->selected=id;
     }
     rpgHierarchy_->setSelection(document_->selection());
-    uiHierarchy_->setSelection(document_->selection());
     canvas_->selectObjects(document_->selection());
     refreshInspector();
 }
 
 void StudioWindow::refreshInspector() {
-    const bool dirty=document_ && document_->dirty();
+    const bool dirty=document_ && (document_->dirty() || std::ranges::any_of(documents_.at(sceneId_).uiAssets,
+        [this](const auto& tab){ return assetEditors_.at(tab)->dirty(); }));
     const bool painting=document_ && !activeAsset_ && tileMapSelected(*document_) && tileLayer_->count()>1;
     tileLayer_->setEnabled(painting);
     tileset_->setEnabled(painting);
@@ -1200,8 +1598,8 @@ void StudioWindow::refreshInspector() {
         workspace_->setTitle(sceneTab(sceneId_),QFileInfo(pathString(document_->path)).completeBaseName()+(dirty?" *":""));
     undo_->setEnabled(activeAsset_?activeAsset_->canUndo():document_!=nullptr);
     redo_->setEnabled(activeAsset_?activeAsset_->canRedo():document_!=nullptr);
-    setWindowTitle(project_?tr("C-Novel-Studio · Qt Preview — %1%2").arg(string(project_->name()),dirty?" *":""):
-                            tr("C-Novel-Studio · Qt Preview"));
+    setWindowTitle(project_?tr("C-Novel Studio — %1%2").arg(string(project_->name()),dirty?" *":""):
+                            tr("C-Novel Studio"));
 }
 
 void StudioWindow::refreshTiles() {
@@ -1232,26 +1630,69 @@ void StudioWindow::chooseAtlas() {
     else tileModel_->setAtlas(nullptr);
 }
 
-std::string StudioWindow::addSceneNode(const std::string& type,const std::string& name) {
+std::string StudioWindow::addSceneNode(const std::string& type,const std::string& name,Json components) {
     if (!document_) throw std::runtime_error("Откройте сцену");
-    if (type!="Object" && type!="Group") throw std::runtime_error("Qt Studio can add Object and Group");
+    if (type!="Object" && type!="Group") throw std::runtime_error("Studio can add Object and Group");
+    const auto& scene=documents_.at(sceneId_);
+    if (scene.uiPage && scene.page->currentWidget()==scene.uiPage)
+        throw std::runtime_error("Выберите Map 2D, чтобы добавить объект карты");
     const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto* map=editingMap(*document_);
+    if (!map || !canvas_->world()) throw std::runtime_error("Выберите Map 2D");
+    const auto mapId=map->at("id").get<std::string>();
+    const auto* folder=editorFolder(document_->data,document_->selected);
+    const auto folderId=folder?document_->selected:std::string{};
+    if (type=="Group") {
+        createEditorFolder(*document_,id,folder?folderId:mapId,name.empty()?tr("Папка").toStdString():name,{});
+        document_->selectObject(id);
+        refreshMap();
+        return id;
+    }
+    const auto anchor=canvas_->world()->spawn;
     document_->change([&](Json& data) {
         auto& root=data.at("objects");
-        Json node={{"id",id},{"name",name.empty()?type:name},{"type",type}};
+        Json node=std::move(components);
+        node["id"]=id;
+        node["name"]=name.empty()?type:name;
+        node["type"]=type;
+        auto* target=findNode(root,mapId);
         if (type=="Object") {
-            const auto* map=findMap2D(root);
-            if (!map || !canvas_->world()) throw std::runtime_error("Откройте сцену с 2D-картой");
-            auto* target=findNode(root,map->at("id").get<std::string>());
-            const auto anchor=canvas_->world()->spawn;
             node["x"]=anchor.x;
             node["y"]=anchor.y;
-            (*target)["children"].push_back(std::move(node));
-        } else root.push_back(std::move(node));
+            if (node.contains("wall")) {
+                node["x"]=std::floor(anchor.x/canvas_->world()->tileWidth)*canvas_->world()->tileWidth;
+                node["y"]=std::floor(anchor.y/canvas_->world()->tileHeight)*canvas_->world()->tileHeight;
+            }
+            const auto* owner=sceneOwner(root,document_->selected);
+            auto* selection=findNode(root,document_->selected);
+            if (selection && owner==target && selection->at("type")=="Group") target=selection;
+        }
+        (*target)["children"].push_back(std::move(node));
+        if (!folderId.empty()) data.at("editorFolders").at(folderId).at("members").push_back(id);
+        const auto* owner=sceneOwner(root,id);
+        loadMap2D(*project_,*owner);
+        validateObjectAudio(*project_,*findNode(root,id),data);
     });
     document_->selectObject(id);
     refreshMap();
     return id;
+}
+
+void StudioWindow::editHistory(bool redo) {
+    auto* editor=editingAsset();
+    const auto* focus=QApplication::focusWidget();
+    const bool sceneControls=focus && (inspector_->isAncestorOf(focus) ||
+        (rpgHierarchy_->isAncestorOf(focus) && rpgHierarchy_->selectedElement().first.empty()));
+    if (editor && (activeAsset_ || (!sceneControls && (redo?editor->canRedo():editor->canUndo())))) {
+        editor->history(redo);
+    } else if (document_ && (redo?document_->redo():document_->undo())) refreshMap();
+}
+
+void StudioWindow::saveCurrent() {
+    if (activeAsset_) { activeAsset_->save(); return; }
+    if (!document_) return;
+    if (document_->dirty()) saveScene();
+    for (const auto& tab : documents_.at(sceneId_).uiAssets) assetEditors_.at(tab)->save();
 }
 
 void StudioWindow::saveAll() {
@@ -1463,10 +1904,10 @@ void StudioWindow::clearPreview() {
 }
 
 void StudioWindow::playScene(const std::string& novel) {
-    if (document_ && player_.state()==QProcess::NotRunning) launchPreview(sceneId_,novel);
+    if (document_ && player_.state()==QProcess::NotRunning) launchPreview(sceneId_,novel,true);
 }
 
-void StudioWindow::launchPreview(const std::string& scene,const std::string& novel) {
+void StudioWindow::launchPreview(const std::string& scene,const std::string& novel,bool editing) {
     const auto directory=fs::path(QCoreApplication::applicationDirPath().toStdU16String());
 #ifdef Q_OS_WIN
     const auto executable=directory/"cnovels_player.exe";
@@ -1501,6 +1942,10 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
     previewStateStamp_={};
     QStringList args{"--project",pathString(project_->manifest),"--scene",string(scene),"--state",pathString(state),
                      "--preview",pathString(session),"--embedded-preview","1"};
+    if (editing && document_) {
+        if (const auto* map=editingMap(*document_))
+            args << "--map" << string(map->at("id").get<std::string>());
+    }
     if (!novel.empty()) args << "--novel" << string(novel);
     if (!fs::is_regular_file(project_->root()/"Assets/Fonts/Montserrat-Regular.ttf")) {
 #ifdef Q_OS_MACOS

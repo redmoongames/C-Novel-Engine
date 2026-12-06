@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <unordered_set>
 
 namespace cn {
 
@@ -59,6 +60,7 @@ struct MapDoor {
 
 struct MapLight {
     std::string id;
+    SDL_FPoint position;
     SceneLight emitter;
     bool enabled;
     std::optional<VariableRef> enabledWhen;
@@ -67,6 +69,7 @@ struct MapLight {
     bool conditionMet = true;
     std::optional<SDL_FRect> combatSafeArea;
 
+    void translate(SDL_FPoint delta);
     bool active() const { return enabled && conditionMet; }
 };
 
@@ -117,11 +120,16 @@ struct Map2D {
     std::vector<MapPlaceholder> placeholders;
     std::vector<MapDoor> doors;
     std::vector<MapObstacle> conditionalObstacles;
+    std::unordered_set<std::uint32_t> unlitWallTiles;
+    std::map<int,bool> wallComponents;
     std::vector<WallLightReceiver> wallReceivers;
     std::vector<MapLight> lights;
 };
 
-const Json* findMap2D(const Json& nodes);
+const Json* findMap2D(const Json& nodes,std::string_view id={});
+const Json* sceneMap(const Json& scene,std::string_view requested={});
+const Json* editingMap(const Document& document);
+std::optional<bool> wallFace(const Map2D& map,int column,int row);
 Map2D loadMap2D(const Project& project, const Json& mapNode, std::string_view omittedObject = {});
 MapLight readMapLight(const Json& node);
 MapLight readObjectLight(const Json& object);

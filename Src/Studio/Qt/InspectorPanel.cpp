@@ -1,8 +1,10 @@
 #include "Studio/Qt/InspectorPanel.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 #include "Studio/MapPlacement.hpp"
+#include "Studio/HierarchyEditing.hpp"
 #include "Studio/Qt/InteractionEditor.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/Interface.hpp"
 
 #include <QColorDialog>
 #include <QDoubleSpinBox>
@@ -137,10 +139,11 @@ struct Form {
         return [edit=edit,section=section,key](const Json& value){ edit({section,key,value}); };
     }
 
-    enum class InputKind { Text, Asset, Color };
+    enum class InputKind { Text, Asset, Script, Color };
 
     void text(const QString& label,const std::string& key,const std::optional<std::string>& value,
               InputKind kind=InputKind::Text) {
+        const bool asset=kind==InputKind::Asset || kind==InputKind::Script;
         auto* input=new QLineEdit(content);
         input->setObjectName(string("inspector."+section+"."+key));
         input->setAccessibleName(label);
@@ -148,7 +151,7 @@ struct Form {
         if (value) {
             input->setText(string(*value));
             input->setToolTip(string(*value));
-            if (kind!=InputKind::Asset) input->setCursorPosition(0);
+            if (!asset) input->setCursorPosition(0);
         } else input->setPlaceholderText(QObject::tr("Разные значения"));
         const auto commit=submit(key);
         QObject::connect(input,&QLineEdit::editingFinished,input,[input,commit]{
@@ -159,19 +162,22 @@ struct Form {
         auto* box=new QHBoxLayout(controls);
         box->setContentsMargins(0,0,0,0);
         box->setSpacing(4);
-        auto* pick=new QPushButton(kind==InputKind::Asset?QStringLiteral("…"):QString{},controls);
+        auto* pick=new QPushButton(asset?QStringLiteral("…"):QString{},controls);
         pick->setFixedWidth(27);
         box->addWidget(input,1);
         box->addWidget(pick);
-        if (kind==InputKind::Asset) {
+        if (asset) {
             pick->setObjectName("inspectorAssetPick");
             pick->setAccessibleName(QObject::tr("Выбрать файл"));
             pick->setToolTip(pick->accessibleName());
-            QObject::connect(pick,&QPushButton::clicked,pick,[pick,root=project.root(),commit]{
+            QObject::connect(pick,&QPushButton::clicked,pick,[pick,root=project.root(),kind,commit]{
                 QFileDialog dialog(pick);
                 dialog.setOption(QFileDialog::DontUseNativeDialog);
                 dialog.setWindowTitle(QObject::tr("Ассет проекта"));
-                dialog.setDirectory(pathString(root/"Assets"));
+                const bool script=kind==InputKind::Script;
+                const auto scripts=root/scriptAssetsDirectory;
+                dialog.setDirectory(pathString(script && fs::is_directory(scripts)?scripts:root/"Assets"));
+                if (script) dialog.setNameFilter(QObject::tr("Скрипты Lua (*.lua)"));
                 dialog.setFileMode(QFileDialog::ExistingFile);
                 dialog.setAcceptMode(QFileDialog::AcceptOpen);
                 styleInspector(dialog);
@@ -349,6 +355,11 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     std::vector<std::string> ids;
     if (document) for (const auto& id : document->selection()) {
         const auto* node=id=="scene"?&document->data:findNode(document->data.at("objects"),id);
+        if (!node) if (const auto* folder=editorFolder(document->data,id)) {
+            selected.push_back({{"type","EditorFolder"},{"name",folder->at("name")}});
+            ids.push_back(id);
+            continue;
+        }
         if (!node) continue;
         auto fields=Json::object();
         for (const auto& [key,value] : node->items())
@@ -392,9 +403,21 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         if (generation_==generation && onEdit) onEdit(ids,change);
     };
     Form form{.content=body,.layout=layout,.section={},.collapsed=collapsedSections_,.edit=send,.project=*project};
-    form.summary(multiple?tr("Выбрано объектов · %1").arg(selected.size()):root?tr("Сцена"):string(type=="Map2D"?"Tile Map":type));
-    form.text(tr("Название"),"name",common<std::string>(selected,[](const auto& item){ return item.value("name",std::string{}); }));
+    const auto title=type=="Map2D"?QStringLiteral("Map 2D"):type=="Interface"?QStringLiteral("Canvas"):
+        type=="EditorFolder"?tr("Папка редактора"):string(type);
+    form.summary(multiple?tr("Выбрано объектов · %1").arg(selected.size()):root?tr("Сцена"):title);
+    form.text(tr("Название"),"name",common<std::string>(selected,[](const auto& item){ return objectEditorName(item); }));
+    if (std::ranges::any_of(selected,[](const Json& item){ return item.value("type","")=="EditorFolder"; })) {
+        layout->addStretch();
+        return;
+    }
     if (!root) {
+        if (std::ranges::all_of(selected,[](const auto& item){
+                return sceneObjectType(item)=="Trigger" || item.contains("on_interaction") || item.contains("on_enter");
+            }))
+            form.text(tr("Подпись взаимодействия"),"label",common<std::string>(selected,[](const auto& item){
+                return item.value("label",item.value("name",std::string{}));
+            }));
         form.flag(tr("Активен в игре"),"enabled",common<bool>(selected,[](const auto& item){ return item.value("enabled",true); }));
         const auto metadata=objectMetadata(project->data);
         Choices tags{{tr("Без тега"),""}},layers;
@@ -423,6 +446,25 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.group(tr("В редакторе"),"editor","editor");
         form.flag(tr("Скрыт"),"hidden",common<bool>(selected,[](const auto& item){return item.value("editorHidden",false);}));
         form.flag(tr("Заблокирован"),"locked",common<bool>(selected,[](const auto& item){return item.value("editorLocked",false);}));
+    }
+    if (root) {
+        form.group(tr("Корни сцены"),"sceneRoots");
+        form.button(tr("Добавить Map 2D…"),[this]{ if (onAddSceneRoot) onAddSceneRoot(false); });
+        form.button(tr("Добавить Canvas…"),[this]{ if (onAddSceneRoot) onAddSceneRoot(true); });
+        Choices choices{{tr("Первая активная карта"),""}};
+        const auto addMaps=[&](auto& self,const Json& nodes)->void {
+            for (const auto& item : nodes) {
+                if (!item.value("enabled",true)) continue;
+                if (item.value("type","")=="Map2D" && !item.value("asset","").empty())
+                    choices.emplace_back(string(objectEditorName(item)),item.at("id"));
+                if (item.contains("children")) self(self,item.at("children"));
+            }
+        };
+        addMaps(addMaps,document->data.at("objects"));
+        if (choices.size()>1) {
+            form.group(tr("Сцена"),"");
+            form.choose(tr("Стартовая карта"),"defaultMap",choices,node.value("defaultMap",std::string{}));
+        }
     }
     if (multiple || root) {
         for (auto* editor : body->findChildren<QLineEdit*>()) editor->installEventFilter(this);
@@ -492,7 +534,11 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         fields(data);
     };
     combatComponent("Script","script",[&](const Json& data) {
-        form.text(tr("Файл Lua"),"asset",data.value("asset",std::string{}),Form::InputKind::Asset);
+        form.text(tr("Файл Lua"),"asset",data.value("asset",std::string{}),Form::InputKind::Script);
+        if (!node.contains("health"))
+            form.row(tr("Запуск"),new QLabel(tr("Модуль поведения запускается у актёров с Health."),body));
+        if (data.value("asset","").empty())
+            form.button(tr("Создать из шаблона…"),[this,id=ids.front()]{ if (onCreateLua) onCreateLua(id); });
     });
     combatComponent("Health","health",[&](const Json& data) {
         form.number(tr("Макс. здоровье"),"max",data.value("max",2.),1,1000,0);
@@ -542,6 +588,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.number(tr("Количество"),"count",data.value("count",1.),1,99,0);
         form.number(tr("Дальность подбора"),"reach",data.value("reach",20.),1,128);
     }
+    if (type=="Object" && node.contains("wall")) {
+        const auto wall=readWallComponent(node);
+        component("Wall","wall");
+        form.number(tr("Ширина в клетках"),"columns",wall.columns,1,4096,0);
+        form.number(tr("Ряды фасада"),"faceRows",wall.faceRows,0,4096,0);
+        form.number(tr("Ряды верхушки"),"capRows",wall.capRows,0,4096,0);
+    }
     if (type=="Light2D" || type=="Light") {
         form.group("Light Source","lightSource");
         lightForm(form,node,false);
@@ -550,6 +603,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.group(tr("Карта"),"tileMap");
         form.text(tr("Файл карты"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
         form.flag(tr("Освещение 2D"),"lighting",node.value("lighting",true));
+        form.button(tr("Открыть палитру тайлов"),[this]{ if (onOpenTiles) onOpenTiles(); });
         form.text(tr("Фоновый свет"),"ambient",node.value("ambient",std::string{"#504858"}),Form::InputKind::Color);
     }
     if (type=="Furniture") {
@@ -565,8 +619,27 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             form.number(tr("Высота"),"height",node.value("height",type=="Camera"?270.:16.),1,4096);
         }
         if (type=="Camera") form.flag(tr("Следовать за игроком"),"follow",node.value("follow",true));
-        if (type=="Interface")
-            form.text(tr("Документ RPG UI"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
+        if (type=="Interface") {
+            const auto asset=node.value("asset",std::string{});
+            form.text(tr("Файл интерфейса"),"asset",asset,Form::InputKind::Asset);
+            if (fs::path(asset).extension()==".ui") {
+                try {
+                    const auto doc=uiDocument(project->asset(asset),UiRole::Rpg);
+                    if (doc.version==2) {
+                        const auto canvas=node.value("canvas",Json::object());
+                        form.group(tr("Экземпляр Canvas"),"canvas");
+                        form.choose(tr("Ввод"),"input",{{tr("Из документа"),""},{tr("Модальный"),"modal"},
+                                    {tr("Поверх игры"),"overlay"}},canvas.value("input",std::string{}));
+                        form.number(tr("Порядок отрисовки"),"order",canvas.value("order",doc.order),-100000,100000,0);
+                        form.text(tr("ID начального фокуса"),"focus",canvas.value("focus",doc.focus));
+                        if (!canvas.empty())
+                            form.button(tr("Восстановить настройки документа"),[send]{ send({"canvas","reset",nullptr}); });
+                    }
+                } catch (const std::exception& failure) {
+                    form.row(tr("Документ"),new QLabel(QString::fromUtf8(failure.what()),body));
+                }
+            }
+        }
         if (type=="Player" || type=="Door2D" || type=="Interaction2D" || type=="VisualNovel")
             form.text(tr("Ассет"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
         if (type=="Player") {
@@ -601,7 +674,14 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         });
     }
 
-    if (type=="Object") {
+    if (node.value("type","")=="Object") {
+        form.group(tr("Prefab"),"prefab");
+        if (node.contains("prefab")) {
+            form.row(tr("Источник"),new QLabel(string(node.at("prefab").at("asset")),body));
+            form.button(tr("Обновить из Prefab"),[send]{ send({"prefab","refresh",nullptr}); });
+        } else form.button(tr("Сохранить как Prefab…"),[this,id=ids.front()]{ if (onSavePrefab) onSavePrefab(id); });
+    }
+    if (node.value("type","")=="Object") {
         auto* add=new QPushButton(tr("+ Добавить компонент"),body);
         add->setObjectName("inspectorAddComponent");
         layout->addWidget(add);
@@ -610,8 +690,8 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 {"sprite",Json::object()},{"collider",true},{"audioSource",Json::object()},
                 {"lightSource",{{"offsetX",8},{"offsetY",8},{"radius",56},{"intensity",.65},{"color","#FFDDA6"}}},
                 {"on_interaction",Json::array()},{"script",Json::object()},{"health",{{"max",2}}},
-                {"navigationAgent",Json::object()},{"attack",Json::object()},{"loot",Json::object()},{"spawner",Json::object()}};
-            const QStringList labels={"Sprite","Collider 2D","Audio Source","Light Source","Interaction","Script","Health","Navigation Agent","Attack","Loot","Spawner"};
+                {"navigationAgent",Json::object()},{"attack",Json::object()},{"loot",Json::object()},{"spawner",Json::object()},{"wall",Json::object()}};
+            const QStringList labels={"Sprite","Collider 2D","Audio Source","Light Source","Interaction","Script","Health","Navigation Agent","Attack","Loot","Spawner","Wall"};
             QMenu menu(add);
             for (std::size_t i=0;i<std::size(definitions);++i) {
                 const auto& [key,value]=definitions[i];

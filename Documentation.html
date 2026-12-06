@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>C-Novel-Studio — быстрый старт</title>
+  <style>
+    :root { color-scheme: dark; --bg:#11141b; --panel:#191e28; --line:#363d4d; --text:#f2f4f9; --muted:#b7c0d0; --accent:#ffac94; }
+    *, *::before, *::after { box-sizing:border-box; }
+    html { scroll-padding-top:1rem; }
+    body { margin:0; background:var(--bg); color:var(--text); font:1rem/1.6 system-ui,sans-serif; }
+    main { max-width:76rem; margin:auto; padding:clamp(1rem, 4vw, 3rem); }
+    header { background:linear-gradient(115deg,#272338,var(--panel) 70%); padding:clamp(1.25rem, 4vw, 3rem); border:1px solid var(--line); border-radius:1rem; }
+    h1 { font-size:clamp(2rem, 5vw, 3.5rem); line-height:1.04; letter-spacing:-.045em; margin:.2rem 0 .7rem; }
+    h2 { font-size:clamp(1.25rem, 2.5vw, 1.65rem); line-height:1.22; margin:0; }
+    p { margin:.6rem 0; }
+    .release { color:var(--accent); font-weight:700; font-size:.875rem; }
+    .platform, figcaption, footer { color:var(--muted); }
+    nav { display:flex; flex-wrap:wrap; gap:.3rem 1.1rem; margin-top:1rem; }
+    a { color:var(--accent); text-underline-offset:.2em; }
+    a:focus-visible { outline:2px solid var(--accent); outline-offset:3px; border-radius:.2rem; }
+    .steps { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1rem; margin-top:1rem; }
+    section { padding:clamp(1rem, 2vw, 1.4rem); background:var(--panel); border:1px solid var(--line); border-radius:.85rem; }
+    section p { max-width:60ch; }
+    figure { margin:1rem 0 0; }
+    figure a { display:block; }
+    img { display:block; width:100%; height:auto; border:1px solid var(--line); border-radius:.4rem; }
+    figcaption { margin-top:.4rem; font-size:.875rem; }
+    kbd, code { padding:.08rem .3rem; background:var(--bg); border:1px solid var(--line); border-radius:.25rem; font-size:.9em; }
+    footer { margin:1.15rem 0 0; font-size:.9rem; }
+    @media (max-width:48rem) { .steps { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="release">0.1.1 · macOS Preview</p>
+      <h1>C-Novel-Studio</h1>
+      <p>Редактор визуальных новелл и 2D RPG с видом сверху.</p>
+      <p class="platform">Билд для macOS 27.2+ и Apple Silicon.</p>
+      <nav aria-label="Разделы инструкции">
+        <a href="#start">Проект</a><a href="#scene">Сцена</a><a href="#assets">Ресурсы</a><a href="#ui">Интерфейс</a><a href="#build">Сборка</a>
+      </nav>
+    </header>
+
+    <div class="steps">
+      <section id="start">
+        <h2>Откройте проект</h2>
+        <p>Распакуйте ZIP и запустите <strong>C-Novel-Studio.app</strong>. Нажмите <strong>Создать проект</strong> для старта с шаблоном или <strong>Открыть проект</strong> и выберите <code>.cnproj</code>.</p>
+        <figure>
+          <a href="Documentation/Images/launcher.webp"><img src="Documentation/Images/launcher.webp" width="1300" height="820" alt="Стартовый экран с командами «Создать проект» и «Открыть проект»"></a>
+          <figcaption>Стартовый экран Studio.</figcaption>
+        </figure>
+      </section>
+
+      <section id="scene">
+        <h2>Измените сцену и проверьте</h2>
+        <p>Дважды щёлкните по сцене в «Ассетах». Выберите объект на карте и измените его свойства в «Инспекторе». <kbd>⌘S</kbd> сохраняет, <kbd>⌘Z</kbd> отменяет правку. Нажмите ▶ для проверки в панели «Игра».</p>
+        <p>В инспекторе сцены можно добавить Map 2D или Canvas. Организуйте объекты карты в папки и выбирайте нужную карту для Play. Чтобы переименовать строку дерева, нажмите <kbd>F2</kbd>.</p>
+        <figure>
+          <a href="Documentation/Images/workspace.webp"><img src="Documentation/Images/workspace.webp" width="1300" height="820" alt="Карта особняка с выбранной кроватью и её компонентами в инспекторе"></a>
+          <figcaption>Объект и его компоненты во «Взаперти».</figcaption>
+        </figure>
+      </section>
+
+      <section id="assets">
+        <h2>Добавьте ресурсы</h2>
+        <p>Откройте <strong>Окно → Asset Store</strong>. Выберите пакет и нажмите <strong>Импортировать в проект</strong>. Двойной щелчок по <code>.furniture</code> в «Ассетах» добавляет предмет на карту.</p>
+        <figure>
+          <a href="Documentation/Images/asset-store.webp"><img src="Documentation/Images/asset-store.webp" width="950" height="410" alt="Четыре встроенных пакета в Asset Store и кнопка импорта"></a>
+          <figcaption>Тайлы, мебель, спрайты и фоны.</figcaption>
+        </figure>
+      </section>
+
+      <section id="ui">
+        <h2>Настройте игровой интерфейс</h2>
+        <p>Раскройте Canvas в панели «Иерархия». Выберите элемент в дереве или на холсте и меняйте его свойства в инспекторе. Файлы <code>.ui</code> и <code>.rcss</code> также можно редактировать как текст.</p>
+        <figure>
+          <a href="Documentation/Images/ui.webp"><img src="Documentation/Images/ui.webp" width="1120" height="700" alt="Редактор UI с деревом элементов, предпросмотром инвентаря и инспектором"></a>
+          <figcaption>Предпросмотр игрового инвентаря.</figcaption>
+        </figure>
+      </section>
+
+      <section id="build">
+        <h2>Соберите игру</h2>
+        <p>Для экспорта установите инструменты сборки из репозитория движка. Откройте <strong>Файл → Собрать игру…</strong> и укажите <code>Tools/cnovels</code>.</p>
+        <p><a href="https://github.com/redmoongames/C-Novel-Engine#запуск-и-сборка-игры">Инструменты сборки на GitHub</a></p>
+      </section>
+    </div>
+
+    <footer>Redmoon Games · <a href="https://github.com/redmoongames/C-Novel-Engine">Исходный код</a></footer>
+  </main>
+</body>
+</html>

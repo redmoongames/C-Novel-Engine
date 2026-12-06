@@ -86,7 +86,7 @@ struct LayoutReader {
 
 WorkspaceLayout WorkspaceLayout::defaults() {
     WorkspaceLayout result;
-    auto left=split(WorkspacePane{1,{"hierarchy","ui-hierarchy"},"hierarchy"},
+    auto left=split(WorkspacePane{1,{"hierarchy"},"hierarchy"},
                     WorkspacePane{4,{"assets"},"assets"},false,.55);
     auto center=split(WorkspacePane{2,{"game"},"game"},WorkspacePane{5,{"console"},"console"},false,.76);
     auto right=WorkspacePane{3,{"inspector"},"inspector"};

@@ -6,6 +6,7 @@
 #include <QDomDocument>
 #include <QMap>
 #include <QPoint>
+#include <QPointer>
 #include <QTimer>
 #include <QWidget>
 
@@ -18,23 +19,44 @@ class QGraphicsScene;
 class QGraphicsView;
 class QLabel;
 class QPlainTextEdit;
+class QMenu;
+class QTreeWidgetItem;
+class QStackedWidget;
 class QTreeWidget;
 
 namespace cn::studio::qt {
 
+class TreeNameEditor;
+
 class UiEditor final : public QWidget {
 public:
     UiEditor(const std::filesystem::path& file,const Project& project,const std::filesystem::path& font,
-             QPlainTextEdit* source,QWidget* parent=nullptr);
+             QPlainTextEdit* source,QWidget* parent=nullptr,bool docked=false);
     void refresh();
+    void setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background);
+    void attachInspector(QStackedWidget& inspector);
+    void showInspector(QStackedWidget& inspector);
+    void appendCanvasElements(QTreeWidgetItem& root,int pathRole) const;
+    void populateAddMenu(QMenu& menu);
+    void populateElementMenu(QMenu& menu);
+    void selectElement(const QString& path);
+    void renameElement(const QString& path,const QString& name);
+    void setElementEnabled(const QString& path,bool active);
+    void removeElement();
+    void moveElement(const QString& from,const QString& to,bool inside,bool after);
+    std::function<void(const QString&)> canvasSelection, hierarchyChanged;
+
     std::function<UiSources()> sourceOverrides;
     std::function<void(const std::filesystem::path&)> openStyle;
 
 private:
     struct Preview;
     void reload();
+    bool syncDocument();
     void render();
     void paintPreview(Preview& preview,bool replace);
+    void drawLegacy(Preview& preview);
+    void selectPath(const QString& path);
     void previewInput(const SDL_Event& event,QPointF position,SDL_Keymod modifiers);
     void canvasSettings();
     void showSelection();
@@ -42,29 +64,39 @@ private:
     void selectProjectFont(const QString& elementPath);
     void showError(const QString& message);
     void rebuildTree();
+    void appendElement(QTreeWidgetItem& parent,const QDomElement& element,int pathRole) const;
     void inspect();
+    void inspectComponents(const QDomElement& element);
+    QFormLayout* componentForm(const QString& name,const QString& id,std::function<void()> remove={});
+    void editComponent(const QString& path,const std::function<void(QDomElement&)>& edit);
+    void inspectFlex(const QDomElement& element);
+    QString flexDirection(const QDomElement& element) const;
+    QString effectiveStyle(const QDomElement& element,const char* key) const;
+    void setFlexComponent(const QString& path,bool enabled);
     void commit();
     void addElement(const QString& kind);
-    void moveElement(const QString& from,const QString& to,bool inside,bool after);
     QDomElement selected() const;
     void openStyleSheet(const QString& location);
+    void chooseUiLink(const QString& type,const QString& elementPath={});
 
     std::filesystem::path path_,root_,font_;
     Json gameVariables_,translations_;
     ItemCatalog inventoryCatalog_;
     std::optional<Json> previewRpgVariables_;
-    std::string language_;
+    std::string language_, projectName_;
     QPlainTextEdit* source_;
     QDomDocument markup_;
-    QString selection_;
+    QString documentSource_,selection_,editState_{"normal"};
     QMap<QString,bool> previewVisibility_;
     QSize customSize_{960,540};
     QColor background_{40,39,44};
     QString backgroundImage_;
     float customDensity_=1.f;
     std::unique_ptr<Preview> preview_;
-    QTimer update_;
+    QTimer update_,animation_;
+    QPointer<QWidget> inspectorPanel_;
     QTreeWidget* tree_;
+    TreeNameEditor* nameEditor_=nullptr;
     QFormLayout* fields_;
     QGraphicsScene* scene_;
     QGraphicsView* view_;
@@ -74,7 +106,9 @@ private:
     QGraphicsPixmapItem* pixmap_=nullptr;
     QGraphicsRectItem* outline_=nullptr;
     QLabel* status_;
-    bool valid_=false;
+    bool valid_=false, legacy_=false;
+    QSize sceneResolution_;
+    std::function<void(SDL_Renderer*,QSize)> sceneBackground_;
 
 public:
     ~UiEditor() override;

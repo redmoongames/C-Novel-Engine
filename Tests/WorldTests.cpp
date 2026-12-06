@@ -1,6 +1,7 @@
 #include "World/Map2D.hpp"
 #include "Studio/MapPlacement.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -52,6 +53,103 @@ void wallReceivers(const cn::fs::path& directory) {
     require(!receiver(16,0),"A flipped cutaway tile must stop the wall projection");
     require(receiver(32,32) && receiver(32,32)->floorSample.y==49,
             "An empty cell must separate the facades above and below it");
+}
+
+void wallLights(const cn::fs::path& directory, SDL_Renderer* renderer, SDL_Surface* canvas) {
+    using cn::Json;
+    constexpr int columns = 10, rows = 12, tileWidth = 16, tileHeight = 8, floorRow = 9;
+    constexpr int lightX = 52, floorY = floorRow * tileHeight;
+    // A white pixel for each tile lets the assertions read the rendered light directly.
+    const unsigned char atlas[]{
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,1,8,2,0,0,0,123,64,232,221,
+        0,0,0,11,73,68,65,84,120,156,99,248,15,6,0,20,242,5,251,164,13,124,94,0,0,0,0,73,69,78,68,174,66,96,130};
+    cn::writeText(directory/"wall-light.png", {reinterpret_cast<const char*>(atlas), sizeof(atlas)});
+    cn::writeJson(directory/"wall-light.tsj", {{"columns",2},{"tilecount",2},{"tilewidth",1},
+        {"tileheight",1},{"image","wall-light.png"},
+        {"tiles",Json::array({{{"id",1},{"properties",Json::array({
+            {{"name","receivesWallLight"},{"type","bool"},{"value",false}}})}}})}});
+    const auto project = cn::Project::open(directory);
+    cn::MapRenderer world;
+    auto frame = [&](cn::Map2D& map, cn::MapLight light) {
+        map.lights.assign(1, std::move(light));
+        world.draw(renderer, map, {{0,0},160,96}, {}, {0,1});
+        SDL_RenderPresent(renderer);
+    };
+    const auto point = [&](float y, bool shadows = false) {
+        return cn::readMapLight({{"id","lamp"},{"x",lightX},{"y",y},{"radius",80},
+            {"softness",4},{"color","#FF0000"},{"castsShadows",shadows}});
+    };
+    for (const int height : {1, 2, 3, 5}) for (const int caps : {0, 1, 2, 3}) {
+        const int facadeTop = floorRow - height;
+        const int wallTop = facadeTop - caps;
+        std::vector<std::uint32_t> wall(columns * rows);
+        for (int row = wallTop; row < floorRow; ++row)
+            std::fill_n(wall.begin() + row * columns, columns, row < facadeTop ? 0x80000002u : 1u);
+        cn::writeJson(directory/"wall-light.tmj", {{"width",columns},{"height",rows},
+            {"tilewidth",tileWidth},{"tileheight",tileHeight},
+            {"tilesets",Json::array({{{"firstgid",1},{"source","wall-light.tsj"}}})},
+            {"layers",Json::array({
+                {{"name","floor"},{"type","tilelayer"},{"width",columns},{"height",rows},
+                 {"data",std::vector<int>(columns * rows,1)}},
+                {{"name","walls"},{"type","tilelayer"},{"width",columns},{"height",rows},{"data",wall}},
+                {{"name","collision"},{"type","objectgroup"},{"objects",Json::array({
+                    {{"id",1},{"type","wall"},{"x",0},{"y",wallTop*tileHeight},
+                     {"width",columns*tileWidth},{"height",(height+caps)*tileHeight}}})}}
+            })}});
+        auto map = cn::loadMap2D(project, {{"asset","wall-light.tmj"},{"ambient","#191919"}});
+        map.drawPlayer = false;
+        const int behindWall = wallTop * tileHeight - 4;
+        frame(map, point(floorY - 1));
+        const auto low = sample(canvas, lightX, floorY + 4).r;
+        require(low > 170 && sample(canvas, lightX, floorY - 2).r > 110,
+                "A mounted lamp must illuminate the floor and the facade from its foot");
+        require(sample(canvas, lightX, behindWall).r == 25,
+                "A wall-mounted lamp must stay on the room side even with shadows disabled");
+        frame(map, point(facadeTop * tileHeight + 1));
+        const auto high = sample(canvas, lightX, floorY + 4).r;
+        require(high > 55 && high + 28 < low,
+                "Raising a lamp within the same facade must reduce its floor brightness");
+        frame(map, point(behindWall, true));
+        require(sample(canvas, lightX, behindWall).r > 170 && sample(canvas, lightX, floorY - 2).r == 25 &&
+                sample(canvas, lightX, floorY + 4).r == 25,
+                "The room behind a wall must be lit independently of the visible facade");
+        for (int row = wallTop; row < facadeTop; ++row) {
+            const auto y = row * tileHeight + 4;
+            const auto window = cn::readObjectLight({{"id","window"},{"x",lightX},{"y",y-1},
+                {"lightSource",{{"offsetY",1},{"shape","window"},{"radius",80},{"castsShadows",false}}}});
+            frame(map, window);
+            require(sample(canvas, lightX, floorY + 4).r == 25 && sample(canvas, lightX, behindWall).r == 25,
+                    "A window emitter anchored in any cutaway course must be dark despite its beam offset");
+        }
+        const auto object=Json{{"id","wall-object"},{"type","Object"},{"x",0},{"y",wallTop*tileHeight},
+            {"wall",{{"columns",columns},{"faceRows",height},{"capRows",caps}}}};
+        auto mapAsset=cn::readJson(directory/"wall-light.tmj");
+        mapAsset.at("layers").at(1).at("data")=std::vector<int>(columns*rows,0);
+        mapAsset.at("layers").erase(2);
+        cn::writeJson(directory/"component-wall.tmj",mapAsset);
+        auto component=cn::loadMap2D(project,{{"asset","component-wall.tmj"},{"ambient","#191919"},{"children",Json::array({object})}});
+        component.drawPlayer=false;
+        frame(component,point(floorY-1));
+        require(sample(canvas,lightX,floorY+4).r==low &&
+                cn::wallFace(component,lightX/tileWidth,floorRow-1)==true,
+                "The Wall component must project the same floor light as an imported facade");
+        if (caps) {
+            frame(component,point(wallTop*tileHeight+3));
+            require(sample(canvas,lightX,floorY+4).r==25 && cn::wallFace(component,lightX/tileWidth,wallTop)==false,
+                    "Wall caps must extinguish emitters and reject wall fixtures");
+        }
+        if (height == 2 && caps == 1) {
+            auto lamp = point(floorY - 1);
+            lamp.translate({0.f,-float(tileHeight)});
+            frame(map, lamp);
+            require(sample(canvas, lightX, floorY + 4).r + 25 < low,
+                    "Moving a mounted light in a preview must update its projection");
+            map.back.front().cells[floorRow * columns + lightX / tileWidth] = 0;
+            frame(map, point(floorY - 1));
+            require(sample(canvas, lightX, floorY + tileHeight + 2).r == 25,
+                    "A lamp must not jump over a missing floor tile to a more distant room");
+        }
+    }
 }
 
 void importedAssets(const cn::fs::path& directory) {
@@ -350,6 +448,7 @@ int main(int argc, char** argv) {
         require(argc==3,"Expected starter and scratch project paths");
         importedAssets(argv[2]);
         wallReceivers(argv[2]);
+        wallLights(argv[2], renderer.get(), surface.get());
         const unsigned char png[]={
             137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,
             0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,

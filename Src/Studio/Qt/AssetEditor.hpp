@@ -24,13 +24,13 @@ public:
     bool canRedo() const;
     void history(bool redo);
     void refreshUi();
+    UiEditor* createUiView(const Project& project,const fs::path& fallbackFont,QWidget* parent);
     std::function<void()> changed;
     std::function<UiSources()> sourceOverrides;
     std::function<void(const fs::path&)> openStyle;
 
 private:
     void preview();
-    void drawRml();
     void drawNovel();
 
     fs::path root_;

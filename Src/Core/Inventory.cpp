@@ -86,15 +86,22 @@ bool Inventory::picked(std::string_view scene,std::string_view id) const { retur
 
 bool Inventory::collect(const ItemCatalog& catalog,const ItemPickup& pickup,std::string_view scene,std::string_view id) {
     if (!pickup.enabled || pickup.item.empty() || pickup.count<1 || picked(scene,id)) return false;
-    const auto& item=catalog.item(pickup.item);
-    int owned=pickup.count;
-    for (const auto& slot : slots_) if (slot.item==pickup.item) owned+=slot.count;
+    if (!grant(catalog,pickup.item,pickup.count)) return false;
+    picked_[std::string(scene)].insert(std::string(id));
+    return true;
+}
+
+bool Inventory::grant(const ItemCatalog& catalog,std::string_view id,int count) {
+    if (count<1) return false;
+    const auto& item=catalog.item(id);
+    int owned=count;
+    for (const auto& slot : slots_) if (slot.item==id) owned+=slot.count;
     if (owned>item.carryLimit) return false;
     auto next=slots_;
-    int remaining=pickup.count;
+    int remaining=count;
     for (int i=0;i<carried && remaining>0;++i) {
         auto& slot=next[i];
-        if (slot.item!=pickup.item) continue;
+        if (slot.item!=id) continue;
         const int added=std::min(item.stackLimit-slot.count,remaining);
         slot.count+=added;
         remaining-=added;
@@ -102,11 +109,10 @@ bool Inventory::collect(const ItemCatalog& catalog,const ItemPickup& pickup,std:
     for (int i=0;i<carried && remaining>0;++i) {
         if (next[i].count>0) continue;
         const int added=std::min(item.stackLimit,remaining);
-        next[i]={pickup.item,added};
+        next[i]={std::string(id),added};
         remaining-=added;
     }
     if (remaining!=0) return false;
-    picked_[std::string(scene)].insert(std::string(id));
     slots_=std::move(next);
     return true;
 }

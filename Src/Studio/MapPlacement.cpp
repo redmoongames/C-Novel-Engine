@@ -65,10 +65,11 @@ std::string_view placementProblem(const Map2D& map, const MoveObject& object, SD
     const int lastY = int(std::ceil((box.y + box.h) / map.tileHeight));
     bool anyWall = intersects(box, map.walls) || intersects(box, map.wallCollision);
     bool completeFloor = true;
-    bool wallAnchor = hasTile(walls, firstX, firstY);
+    const auto surface=wallFace(map,firstX,firstY);
+    bool wallAnchor = surface.value_or(false);
     const SDL_FRect anchorCell{float(firstX * map.tileWidth), float(firstY * map.tileHeight),
                               float(map.tileWidth), float(map.tileHeight)};
-    wallAnchor = wallAnchor || intersects(anchorCell, map.walls) || intersects(anchorCell, map.wallCollision);
+    if (!surface) wallAnchor = intersects(anchorCell,map.walls) || intersects(anchorCell,map.wallCollision);
     for (int row = firstY; row < lastY; ++row) for (int col = firstX; col < lastX; ++col) {
         anyWall = anyWall || hasTile(walls, col, row);
         completeFloor = completeFloor && (!floor || hasTile(floor, col, row));
@@ -176,6 +177,12 @@ MoveObject movingObject(const Map2D& map, const Json& node, bool includeSprites)
         for (const auto& sprite : map.sprites)
             if (sprite.objectId == id) result.sprites.push_back(sprite);
 
+    if (node.contains("wall")) {
+        const auto shape=readWallComponent(node);
+        result.footprint={x,y,float(shape.columns*map.tileWidth),float((shape.faceRows+shape.capRows)*map.tileHeight)};
+        result.snap=MoveObject::Snap::TileOrigin;
+        return result;
+    }
     if (const auto furniture = map.furniture.find(id); furniture != map.furniture.end() && type != "Door2D" && type != "Player") {
         const auto& item = furniture->second;
         result.footprint = item.footprint;
@@ -230,7 +237,8 @@ MovePosition movePosition(const Map2D& map, const MoveObject& object, double x, 
 SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& document,
                                        const Map2D& visible, const std::string& id) {
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
-    const auto* map=findMap2D(document.data.at("objects"));
+    const auto* map=sceneOwner(document.data.at("objects"),id);
+    if (map && map->at("type")!="Map2D") map=nullptr;
     const auto* node=map && map->contains("children")?findNode(map->at("children"),id):nullptr;
     if (!node || !node->contains("x") || !node->contains("y"))
         throw std::runtime_error("Укажите объект на карте");
@@ -242,7 +250,8 @@ SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& d
 }
 
 bool moveSceneObject(const Project& project, Document& document, const std::string& idName, double x, double y) {
-    const auto* map=findMap2D(document.data.at("objects"));
+    const auto* map=sceneOwner(document.data.at("objects"),idName);
+    if (map && map->at("type")!="Map2D") map=nullptr;
     if (!map) throw std::runtime_error("Откройте редактируемую 2D-карту");
     auto world=loadMap2D(project,*map);
     applyPlacementVariables(world,variableDefaults(project.data),variableDefaults(document.data));
@@ -255,6 +264,10 @@ bool moveSceneObject(const Project& project, Document& document, const std::stri
     document.change([&](Json& data) {
         auto& current=*cn::findNode(data.at("objects"),idName);
         cn::studio::setObjectPosition(current,target.position.x,target.position.y);
+        if (current.contains("wall")) {
+            const auto* owner=sceneOwner(data.at("objects"),idName);
+            loadMap2D(project,*owner);
+        }
     });
     return true;
 }

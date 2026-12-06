@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "id": "startup",
+  "name": "Startup",
+  "objects": [
+    {
+      "id": "room",
+      "name": "Room",
+      "type": "Map2D",
+      "asset": "Assets/Maps/room.map",
+      "lighting": false,
+      "children": [
+        {"id": "camera", "name": "Camera", "type": "Camera", "x": 240, "y": 136, "width": 480, "height": 270, "follow": false},
+        {"id": "player", "name": "Player", "type": "Player", "x": 240, "y": 192}
+      ]
+    },
+    {"id": "start-menu", "name": "Start Menu", "type": "Interface", "asset": "Assets/UI/start-menu.ui"}
+  ]
+}

@@ -6,7 +6,7 @@
 namespace cn {
 
 std::filesystem::path defaultProjectsDirectory();
-std::vector<std::filesystem::path> appKitRecentProjects();
+std::vector<std::filesystem::path> legacyRecentProjects();
 std::filesystem::path ensureProjectsDirectory(const std::filesystem::path& directory = defaultProjectsDirectory());
 
 }

@@ -1,0 +1,34 @@
+<rml version="2" role="rpg" input="modal" focus="start-playing">
+  <head>
+    <title>Start Menu</title>
+    <style>
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background-color: #11182766;
+        font-family: cnovel;
+        font-size: 18dp;
+      }
+      button {
+        min-width: 144dp;
+        padding: 12dp 20dp;
+        border: 1dp #6f9bc2;
+        background-color: #223b55;
+        color: #ffffff;
+        text-align: center;
+        tab-index: auto;
+      }
+      button:hover, button:focus {
+        border-color: #d3ecff;
+        background-color: #315476;
+      }
+    </style>
+  </head>
+  <body>
+    <button id="start-playing" data-action="dismiss_ui start-menu" data-key="Return" data-loc="Start playing">Start playing</button>
+  </body>
+</rml>

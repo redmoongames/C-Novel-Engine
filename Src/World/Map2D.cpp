@@ -7,7 +7,6 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
-#include <unordered_set>
 
 namespace cn {
 namespace {
@@ -39,8 +38,7 @@ Json properties(const Json& source) {
     return result;
 }
 
-void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::path& file, const Json& node,
-               std::unordered_set<std::uint32_t>& unlitWallTiles) {
+void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::path& file, const Json& node) {
     if (data.value("orientation", std::string("orthogonal")) != "orthogonal" || data.value("infinite", false))
         throw std::runtime_error("Map2D requires a finite orthogonal Tiled map");
     map.floor = {0, 0, 0, 255};
@@ -64,7 +62,7 @@ void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::p
             if (properties(tile).value("receivesWallLight", true)) continue;
             const auto id = tile.at("id").get<std::uint32_t>();
             if (id >= std::uint32_t(count)) throw std::runtime_error("Invalid tile ID: " + definition.string());
-            unlitWallTiles.insert(first + id);
+            map.unlitWallTiles.insert(first + id);
         }
         map.atlases.push_back({first, count, columns, width, height, atlas.value("spacing", 0), atlas.value("margin", 0),
                                projectFile(project, definition.parent_path(), atlas.at("image")), definition});
@@ -155,50 +153,120 @@ void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::p
     }
 }
 
-void collectWallReceivers(Map2D& map, const std::unordered_set<std::uint32_t>& unlitWallTiles) {
-    const auto find = [&](std::string_view name) {
-        return std::find_if(map.back.begin(), map.back.end(), [&](const auto& layer) { return layer.name == name; });
+struct WallTiles {
+    const Map2D& map;
+    const TileLayer* floor;
+    const TileLayer* walls;
+
+    static std::uint32_t tile(const TileLayer* layer, int x, int y) {
+        if (!layer || x < 0 || y < 0 || x >= layer->width || y >= layer->height) return 0;
+        return layer->cells[y * layer->width + x] & gidMask;
+    }
+
+    std::optional<bool> surface(int x,int y) const {
+        if (x<0 || y<0 || x>=map.columns || y>=map.rows) return {};
+        const auto cell=map.wallComponents.find(y*map.columns+x);
+        if (cell!=map.wallComponents.end()) return cell->second;
+        if (const auto gid=tile(walls,x,y);gid) return !map.unlitWallTiles.contains(gid);
+        return {};
+    }
+
+    bool open(int x,int y) const {
+        if (x<0 || y<0 || x>=map.columns || y>=map.rows || surface(x,y)) return false;
+        if (map.tiled) return tile(floor,x,y)!=0;
+        const SDL_FPoint point{(x+.5f)*map.tileWidth,(y+.5f)*map.tileHeight};
+        return std::ranges::none_of(map.walls,[&](const auto& wall){ return SDL_PointInRectFloat(&point,&wall); });
+    }
+    bool receivesLight(int x,int y) const { return surface(x,y).value_or(false); }
+};
+
+WallTiles wallTiles(const Map2D& map) {
+    const auto find = [&](std::string_view name) -> const TileLayer* {
+        const auto layer = std::ranges::find(map.back, name, &TileLayer::name);
+        return layer == map.back.end() ? nullptr : &*layer;
     };
-    const auto floor = find("floor"), walls = find("walls");
-    if (floor == map.back.end() || walls == map.back.end()) return;
-    const auto cell = [&](const TileLayer& layer, int x, int y) {
-        if (x < 0 || y < 0 || x >= map.columns || y >= map.rows) return 0u;
-        return layer.cells[y * map.columns + x] & gidMask;
-    };
-    const auto open = [&](int x, int y) { return cell(*floor, x, y) && !cell(*walls, x, y); };
-    const auto receivesLight = [&](int x, int y) {
-        const auto gid = cell(*walls, x, y);
-        return gid && !unlitWallTiles.contains(gid);
-    };
+    return {map,find("floor"),find("walls")};
+}
+
+float wallLightFalloff(float heightInTiles) {
+    return 1.f / (1.f + .65f * heightInTiles);
+}
+
+std::optional<SceneLight> projectWallLight(const Map2D& map, const WallTiles& tiles, const MapLight& light) {
+    const auto [x, y] = light.position;
+    if (!(x >= 0.f && x < map.columns * map.tileWidth &&
+                          y >= 0.f && y < map.rows * map.tileHeight)) return light.emitter;
+    const int column = int(x / map.tileWidth), row = int(y / map.tileHeight);
+    const auto surface=tiles.surface(column,row);
+    if (!surface) return light.emitter;
+    if (!*surface) return std::nullopt;
+    if (map.tiled && !tiles.floor && map.wallComponents.empty()) return light.emitter;
+
+    int base = row + 1;
+    while (tiles.receivesLight(column, base)) ++base;
+    if (!tiles.open(column, base)) return std::nullopt;
+
+    const float floorY = float(base * map.tileHeight);
+    const float height = floorY - y;
+    auto emitter = light.emitter;
+    // Keep the shape's center offset (e.g. the downward window beam) from the authored position.
+    emitter.center.y += height + .5f;
+    emitter.shadowOrigin = {x, floorY + .5f};
+    emitter.floorEdge = floorY;
+    emitter.color.a *= wallLightFalloff(height / map.tileHeight);
+    return emitter;
+}
+
+void collectWallReceivers(Map2D& map) {
+    const auto tiles = wallTiles(map);
+    if (map.wallComponents.empty() && (!tiles.floor || !tiles.walls)) return;
     const float w = map.tileWidth, h = map.tileHeight;
     for (int x = 0; x < map.columns; ++x) {
         const float left = x * w;
         for (int y = map.rows - 1; y >= 0;) {
-            if (!receivesLight(x, y)) {
+            if (!tiles.receivesLight(x, y)) {
                 --y;
                 continue;
             }
             const float top = y * h;
-            if (open(x, y + 1)) {
+            if (tiles.open(x, y + 1)) {
                 // Every course of a front-facing wall shares the same room-side floor sample.
-                const SDL_FRect sample{left, top + h + 1, w, 1};
-                const auto strength = [](int courses) { return .86f / (1.f + .65f * courses); };
+                const SDL_FRect sample{left, top + h + std::min(1.f, h - 1.f), w, 1};
                 const int bottom = y;
                 do {
                     const int course = bottom - y;
                     map.wallReceivers.push_back({{left, y * h, w, h}, sample, WallSide::South,
-                                                 strength(course), strength(course + 1)});
+                                                 .86f * wallLightFalloff(course), .86f * wallLightFalloff(course + 1)});
                     --y;
-                } while (receivesLight(x, y));
+                } while (tiles.receivesLight(x, y));
                 continue;
             }
             const SDL_FRect wall{left, top, w, h};
-            if (open(x - 1, y)) map.wallReceivers.push_back({wall, {left - 2, top, 1, h}, WallSide::West, .80f, .54f});
-            else if (open(x + 1, y)) map.wallReceivers.push_back({wall, {left + w + 1, top, 1, h}, WallSide::East, .80f, .54f});
-            else if (open(x, y - 1)) map.wallReceivers.push_back({wall, {left, top - 2, w, 1}, WallSide::North, .80f, .40f});
+            if (tiles.open(x - 1, y)) map.wallReceivers.push_back({wall, {left - 2, top, 1, h}, WallSide::West, .80f, .54f});
+            else if (tiles.open(x + 1, y)) map.wallReceivers.push_back({wall, {left + w + 1, top, 1, h}, WallSide::East, .80f, .54f});
+            else if (tiles.open(x, y - 1)) map.wallReceivers.push_back({wall, {left, top - 2, w, 1}, WallSide::North, .80f, .40f});
             --y;
         }
     }
+}
+
+void addWall(Map2D& map,const Json& node) {
+    const auto shape=readWallComponent(node);
+    const auto x=node.value("x",0.f),y=node.value("y",0.f);
+    const auto width=shape.columns*map.tileWidth,height=(shape.faceRows+shape.capRows)*map.tileHeight;
+    if (!std::isfinite(x) || !std::isfinite(y) || x<0 || y<0 ||
+        std::fmod(x,map.tileWidth)!=0 || std::fmod(y,map.tileHeight)!=0 ||
+        x+width>map.columns*map.tileWidth || y+height>map.rows*map.tileHeight || height==0)
+        throw std::runtime_error("Wall must occupy complete cells within its map: "+node.at("id").get<std::string>());
+    const auto column=int(x/map.tileWidth),row=int(y/map.tileHeight);
+    for (int dy=0;dy<shape.capRows+shape.faceRows;++dy)
+        for (int dx=0;dx<shape.columns;++dx) {
+            const auto [cell,added]=map.wallComponents.emplace((row+dy)*map.columns+column+dx,dy>=shape.capRows);
+            if (!added) throw std::runtime_error("Overlapping Wall components: "+node.at("id").get<std::string>());
+        }
+    const SDL_FRect bounds{x,y,float(width),float(height)};
+    map.wallCollision.push_back(bounds);
+    if (!map.tiled) map.walls.push_back(bounds);
 }
 
 std::optional<SDL_FRect> spriteRegion(const Json& node) {
@@ -237,6 +305,7 @@ void loadObjects(Map2D& map, const Project& project, const Json& nodes, std::map
         const auto spriteStart = map.sprites.size();
         const auto layer=objectLayer(node);
         if (objectLight) map.lights.push_back(readObjectLight(node));
+        if (object && node.contains("wall")) addWall(map,node);
         if (type == "Player") {
             const auto rect = bounds(node);
             map.spawn = {rect.x, rect.y};
@@ -413,14 +482,30 @@ void cutDoorOpenings(Map2D& map) {
 
 }
 
-const Json* findMap2D(const Json& nodes) {
-    for (const auto& node : nodes) {
-        if (!node.value("enabled", true)) continue;
-        if (node.value("type", std::string{}) == "Map2D" && !node.value("asset", std::string{}).empty()) return &node;
-        if (node.contains("children"))
-            if (const auto* found = findMap2D(node.at("children"))) return found;
-    }
-    return nullptr;
+const Json* findMap2D(const Json& nodes,std::string_view id) {
+    return findSceneMap(nodes,id);
+}
+
+const Json* sceneMap(const Json& scene,std::string_view requested) {
+    const auto configured=scene.value("defaultMap",std::string{});
+    const auto id=requested.empty()?std::string_view(configured):requested;
+    const auto* map=findMap2D(scene.at("objects"),id);
+    if (!map && !id.empty()) throw std::runtime_error("Map 2D недоступна: "+std::string(id));
+    return map;
+}
+
+const Json* editingMap(const Document& document) {
+    const auto& nodes=document.data.at("objects");
+    if (document.data.contains("editorFolders") && document.data.at("editorFolders").contains(document.selected))
+        if (const auto* map=findMap2D(nodes,document.data.at("editorFolders").at(document.selected).at("owner").get_ref<const std::string&>())) return map;
+    if (const auto* owner=sceneOwner(nodes,document.selected); owner && owner->at("type")=="Map2D")
+        if (const auto* map=findMap2D(nodes,owner->at("id").get_ref<const std::string&>())) return map;
+    if (!document.editorMap.empty())
+        if (const auto* map=findMap2D(nodes,document.editorMap)) return map;
+    const auto configured=document.data.value("defaultMap",std::string{});
+    if (!configured.empty())
+        if (const auto* map=findMap2D(nodes,configured)) return map;
+    return findMap2D(nodes);
 }
 
 std::string_view spritePlacementName(FurnitureKind kind) {
@@ -523,7 +608,7 @@ MapLight readMapLight(const Json& node) {
     const auto dx = std::cos(angle), dy = std::sin(angle);
     const SDL_Point direction{int(std::lround(dx)), int(std::lround(dy))};
     const auto centerY = shape == "window" ? y + radiusY * .36f : y;
-    MapLight light{node.at("id"), {{x, centerY}, {x, node.value("shadow_origin_y", y)}, {radius, radiusY},
+    MapLight light{node.at("id"), {x, y}, {{x, centerY}, {x, node.value("shadow_origin_y", y)}, {radius, radiusY},
             {ink.r / 255.f, ink.g / 255.f, ink.b / 255.f, intensity}, softness, lightShape, direction, edge,
             node.value("castsShadows", true)}, node.value("enabled", true),
             node.contains("enabledWhen") ? std::optional{readVariableRef(node.at("enabledWhen"))} : std::nullopt,
@@ -540,6 +625,19 @@ MapLight readMapLight(const Json& node) {
     return light;
 }
 
+void MapLight::translate(SDL_FPoint delta) {
+    position.x += delta.x;
+    position.y += delta.y;
+    emitter.center.x += delta.x;
+    emitter.center.y += delta.y;
+    emitter.shadowOrigin.x += delta.x;
+    emitter.shadowOrigin.y += delta.y;
+    if (combatSafeArea) {
+        combatSafeArea->x += delta.x;
+        combatSafeArea->y += delta.y;
+    }
+}
+
 MapLight readObjectLight(const Json& object) {
     auto source = object.at("lightSource");
     const auto offsetX = source.value("offsetX", 0.f);
@@ -550,15 +648,7 @@ MapLight readObjectLight(const Json& object) {
     source["x"] = offsetX;
     source["y"] = offsetY;
     auto light = readMapLight(source);
-    const auto x = object.at("x").get<float>(), y = object.at("y").get<float>();
-    light.emitter.center.x += x;
-    light.emitter.center.y += y;
-    light.emitter.shadowOrigin.x += x;
-    light.emitter.shadowOrigin.y += y;
-    if (light.combatSafeArea) {
-        light.combatSafeArea->x+=x;
-        light.combatSafeArea->y+=y;
-    }
+    light.translate({object.at("x").get<float>(), object.at("y").get<float>()});
     light.layer = objectLayer(object);
     return light;
 }
@@ -573,6 +663,10 @@ void applyLightConditions(Map2D& map, const Json& game, const Json& scene) {
     for (auto& light : map.lights)
         light.conditionMet = !light.enabledWhen ||
             variable(*light.enabledWhen, game, scene).get<bool>() == light.enabledWhenValue;
+}
+
+std::optional<bool> wallFace(const Map2D& map,int column,int row) {
+    return wallTiles(map).surface(column,row);
 }
 
 Map2D loadMap2D(const Project& project, const Json& node, std::string_view omittedObject) {
@@ -590,9 +684,8 @@ Map2D loadMap2D(const Project& project, const Json& node, std::string_view omitt
     map.layer=objectLayer(node);
     map.lighting = node.value("lighting", true);
     map.ambient = color(node.value("ambient", std::string("#504858")));
-    std::unordered_set<std::uint32_t> unlitWallTiles;
     if (map.tiled) {
-        loadTiled(map, project, data, file, node, unlitWallTiles);
+        loadTiled(map, project, data, file, node);
     } else {
         map.floor = color(data.value("floor", std::string("#403232")));
         const auto cells = wallCells(data, node.value("wallCells", Json::object()));
@@ -620,7 +713,17 @@ Map2D loadMap2D(const Project& project, const Json& node, std::string_view omitt
             throw std::runtime_error("Door opening is outside the map: " + door.id);
     }
     cutDoorOpenings(map);
-    if (map.tiled) collectWallReceivers(map, unlitWallTiles);
+    if (!map.wallComponents.empty()) {
+        for (const auto& door : map.doors) {
+            if (!door.cutsWall) continue;
+            std::erase_if(map.wallComponents,[&](const auto& cell){
+                const SDL_FPoint center{(cell.first%map.columns+.5f)*map.tileWidth,
+                                        (cell.first/map.columns+.5f)*map.tileHeight};
+                return SDL_PointInRectFloat(&center,&door.bounds);
+            });
+        }
+    }
+    if (map.tiled || !map.wallComponents.empty()) collectWallReceivers(map);
     map.obstacles.insert(map.obstacles.end(), map.wallCollision.begin(), map.wallCollision.end());
     map.casters.insert(map.casters.end(), map.wallCollision.begin(), map.wallCollision.end());
     return map;
@@ -780,13 +883,16 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
         const auto origin = projectRect({emitter.shadowOrigin.x, emitter.shadowOrigin.y, 0, 0});
         emitter.center = {center.x, center.y};
         emitter.shadowOrigin = {origin.x, origin.y};
+        if (emitter.floorEdge) *emitter.floorEdge = (*emitter.floorEdge - view.origin.y) * view.scale;
         emitter.radius.x *= view.scale;
         emitter.radius.y *= view.scale;
         emitter.softness *= view.scale;
         lighting_.add_light(emitter);
     };
+    const auto wallLayout = wallTiles(map);
     for (const auto& light : map.lights) {
-        if (light.active() && included(light.layer)) emit(light.emitter);
+        if (!light.active() || !included(light.layer)) continue;
+        if (const auto emitter = projectWallLight(map, wallLayout, light)) emit(*emitter);
     }
     for (const auto& light : playerLights) emit(light);
     if (playerLights.empty() && map.lamp) {

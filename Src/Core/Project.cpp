@@ -51,6 +51,18 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
         if (metadata.layers[objectLayer(node)].empty())
             throw std::runtime_error(id+" references an unnamed layer");
         if (type=="Camera") readLayerMask(node,"cullingMask");
+        if (type=="Interface" && node.contains("canvas")) {
+            const auto& canvas=node.at("canvas");
+            const auto input=canvas.value("input",std::string{});
+            const auto asset=node.value("asset",std::string{});
+            if ((canvas.contains("order") && !canvas.at("order").is_number_integer()) ||
+                (canvas.contains("focus") && !canvas.at("focus").is_string()) ||
+                (!input.empty() && input!="modal" && input!="overlay"))
+                throw std::runtime_error(id+" has invalid Canvas settings");
+            const auto file=project.asset(asset);
+            if (file.extension()!=".ui" || uiDocument(file,UiRole::Rpg).version!=2)
+                throw std::runtime_error(id+" requires a version 2 .ui asset for Canvas settings");
+        }
         for (const auto key : {"asset", "layout", "style"}) {
             if (!node.contains(key)) continue;
             const auto file = node.at(key).get<std::string>();
@@ -69,6 +81,7 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
             if (!file.empty() && !fs::is_regular_file(project.asset(file)))
                 throw std::runtime_error(id + " references missing Sprite asset");
         }
+        if (node.contains("wall")) readWallComponent(node);
         validateCombatComponents(project,node);
         if (node.contains("itemPickup")) readItemPickup(node,items);
         if (node.contains("spawner")) {
@@ -78,7 +91,13 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
         const bool enabled = parentEnabled && node.value("enabled", true);
         if (enabled)
             for (const auto* field : {"on_interaction", "on_enter"})
-                if (node.contains(field)) readInteraction(project, node, game, scene, field);
+                if (node.contains(field))
+                    for (const auto& action : readInteraction(project,node,game,scene,field)) {
+                        if (action.kind!=InteractionAction::Kind::LoadScene || action.map.empty()) continue;
+                        const auto target=readJson(project.scenePath(action.target));
+                        if (!findSceneMap(target.at("objects"),action.map))
+                            throw std::runtime_error(id+" references unavailable map "+action.map+" in "+action.target);
+                    }
         if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,enabled);
     }
 }
@@ -128,6 +147,50 @@ bool containsPath(const fs::path& base, const fs::path& candidate) {
 Json* findNode(Json& nodes, std::string_view id) { return findIn(nodes, id); }
 const Json* findNode(const Json& nodes, std::string_view id) { return findIn(nodes, id); }
 
+WallComponent readWallComponent(const Json& object) {
+    const auto& wall=object.at("wall");
+    const auto rows=[&](const char* key,int fallback,int minimum) {
+        const auto value=wall.value(key,Json(fallback));
+        if (!value.is_number_integer() || value<minimum || value>4096)
+            throw std::runtime_error(std::string("Wall has invalid ")+key);
+        return value.get<int>();
+    };
+    if (object.value("type","")!="Object" || !wall.is_object())
+        throw std::runtime_error("Wall requires an Object component");
+    return {rows("columns",1,1),rows("faceRows",1,0),rows("capRows",0,0)};
+}
+
+bool sceneRoot(const Json& node) {
+    const auto type=node.value("type",std::string{});
+    return type=="Map2D" || type=="Interface";
+}
+
+const Json* sceneOwner(const Json& nodes,std::string_view id) {
+    const auto locate=[&](auto& self,const Json& children,const Json* owner)->std::pair<bool,const Json*> {
+        for (const auto& node : children) {
+            const auto* root=sceneRoot(node)?&node:owner;
+            if (node.at("id")==id) return {true,root};
+            if (node.contains("children")) {
+                const auto result=self(self,node.at("children"),root);
+                if (result.first) return result;
+            }
+        }
+        return {false,nullptr};
+    };
+    return locate(locate,nodes,nullptr).second;
+}
+
+const Json* findSceneMap(const Json& nodes,std::string_view id) {
+    for (const auto& node : nodes) {
+        if (!node.value("enabled",true)) continue;
+        if (node.value("type","")=="Map2D" && !node.value("asset","").empty() &&
+            (id.empty() || node.at("id")==id)) return &node;
+        if (node.contains("children"))
+            if (const auto* found=findSceneMap(node.at("children"),id)) return found;
+    }
+    return nullptr;
+}
+
 std::string sceneObjectType(const Json& node) {
     auto type=node.value("type",std::string{});
     if (type!="Object") return type;
@@ -136,6 +199,7 @@ std::string sceneObjectType(const Json& node) {
     if (node.contains("door")) return "Door2D";
     if (node.contains("shadowCaster")) return "ShadowCaster2D";
     if (node.contains("trigger")) return "Trigger";
+    if (node.contains("interaction2D")) return "Interaction2D";
     return type;
 }
 
@@ -180,6 +244,7 @@ Project Project::create(const fs::path& directory, const std::string& name, cons
     if (!fs::create_directory(staging)) throw std::runtime_error("Cannot create project staging directory");
     try {
         fs::copy(starter, staging, fs::copy_options::recursive);
+        fs::create_directories(staging / scriptAssetsDirectory);
         const auto manifest = staging / "project.cnproj";
         auto config = readJson(manifest);
         config["name"] = name;
@@ -207,11 +272,25 @@ fs::path Project::scenePath(std::string_view id) const {
 Json Project::validate() const {
     Json issues = Json::array();
     try {
-        const auto source = data.at("startup").at("source").get<std::string>();
-        if (!fs::is_regular_file(asset(source))) throw std::runtime_error("Missing startup source: " + source);
+        const auto& startup = data.at("startup");
+        if (startup.contains("source")) {
+            const auto source = startup.at("source").get<std::string>();
+            if (!fs::is_regular_file(asset(source))) throw std::runtime_error("Missing startup source: " + source);
+        }
         if (!fs::is_regular_file(scenePath(startupScene()))) throw std::runtime_error("Missing startup scene");
     } catch (const std::exception& error) {
         issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
+    }
+    try {
+        const auto pause=data.value("pauseMenu",std::string{});
+        if (!pause.empty()) {
+            const auto file=asset(pause);
+            const auto layout=uiDocument(file,UiRole::Rpg);
+            if (file.extension()!=".ui" || layout.version!=2 || !layout.modal)
+                throw std::runtime_error("Pause menu requires a modal version 2 .ui document");
+        }
+    } catch (const std::exception& error) {
+        issues.push_back({{"path",manifest.filename().string()},{"message",error.what()}});
     }
     ObjectMetadata metadata;
     ItemCatalog items;
@@ -226,6 +305,15 @@ Json Project::validate() const {
         try {
             const auto scene = readJson(scenePath(id));
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
+            const auto defaultMap=scene.value("defaultMap",std::string{});
+            if (!defaultMap.empty() && !findSceneMap(scene.at("objects"),defaultMap))
+                throw std::runtime_error("Unavailable default map: "+defaultMap);
+            const auto backgroundMap=scene.value("backgroundMap",std::string{});
+            if (!backgroundMap.empty()) {
+                const auto background=readJson(scenePath(scene.at("backgroundScene").get_ref<const std::string&>()));
+                if (!findSceneMap(background.at("objects"),backgroundMap))
+                    throw std::runtime_error("Unavailable background map: "+backgroundMap);
+            }
             std::set<std::string> ids{"scene"};
             validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),true);
         } catch (const std::exception& error) {
@@ -256,8 +344,11 @@ void Document::selectObject(std::string id) {
 
 void Document::retainExistingSelection() {
     const auto& nodes = data.at("objects");
-    std::erase_if(additionalSelected, [&](const auto& id) { return !findNode(nodes, id); });
-    if (selected == "scene" || findNode(nodes, selected)) return;
+    const auto exists=[&](const std::string& id){
+        return findNode(nodes,id) || (data.contains("editorFolders") && data.at("editorFolders").contains(id));
+    };
+    std::erase_if(additionalSelected, [&](const auto& id) { return !exists(id); });
+    if (selected == "scene" || exists(selected)) return;
     if (additionalSelected.empty()) selected = "scene";
     else {
         selected = std::move(additionalSelected.back());

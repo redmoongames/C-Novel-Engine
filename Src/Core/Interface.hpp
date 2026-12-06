@@ -27,11 +27,18 @@ UiDocument uiDocument(const std::filesystem::path& file,std::string source,std::
 
 std::string renderableUiMarkup(const UiDocument& document);
 
+enum class TextAlignment { Automatic, Left, Center, Right };
+
 struct InterfaceElement {
     std::string id, tag, text, click, hover, down, up;
     std::array<float,4> bounds;
     std::optional<std::array<std::uint8_t,4>> background;
     bool editableText;
+    std::optional<std::size_t> parent;
+    std::array<float,2> parentOffset{};
+    std::string localizationKey;
+    TextAlignment alignment=TextAlignment::Automatic;
+    std::array<float,4> padding{};
 };
 std::vector<InterfaceElement> interfaceElements(const std::filesystem::path& file,
                                                 std::optional<UiRole> expectedRole={});

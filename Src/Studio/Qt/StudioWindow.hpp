@@ -23,6 +23,7 @@ class QPushButton;
 class QSpinBox;
 class QStackedWidget;
 class QToolBar;
+class QTabWidget;
 class QTemporaryDir;
 template<class T> class QFutureWatcher;
 
@@ -31,6 +32,7 @@ namespace cn { struct ProjectCatalog; }
 namespace cn::studio::qt {
 
 class MapCanvas;
+class UiEditor;
 class GameView;
 class ProjectLauncher;
 class InspectorPanel;
@@ -70,9 +72,16 @@ private:
     void openAsset(const std::string& id);
     void loadAssetTab(const std::string& tab);
     void createUiAsset();
+    void createLuaScript(const std::string& target={});
+    void saveObjectPrefab(const std::string& target);
+    void addObjectPrefab(const std::string& asset);
     void refreshUiEditors();
     UiSources uiSourceOverrides() const;
+    struct SceneTab;
     void loadSceneTab(const std::string& id);
+    void refreshSceneUi(SceneTab& entry);
+    AssetEditor* editingAsset() const;
+    std::vector<std::string> tabsClosingWithUiAssets(const std::vector<std::string>& tabs) const;
     void activateTab(const std::string& tab);
     void closeTabs(const std::vector<std::string>& tabs);
     bool confirmClose(const std::vector<std::string>& tabs);
@@ -80,6 +89,9 @@ private:
     std::vector<std::string> documentTabs() const;
     void saveWorkspace();
     void syncHierarchy();
+    void syncUiDocks();
+    void selectUiElement(const std::string& id,const QString& path);
+    UiEditor* canvasEditor(const std::string& id) const;
     void syncSceneMenu();
     void openPanel(const std::string& id);
     void revealAsset(const std::string& path);
@@ -92,8 +104,11 @@ private:
     void openTilePalette();
     void refreshTiles();
     void chooseAtlas();
-    std::string addSceneNode(const std::string& type,const std::string& name);
-    void selectFromHierarchy(HierarchyPanel* source,const std::vector<std::string>& ids);
+    std::string addSceneNode(const std::string& type,const std::string& name,Json components=Json::object());
+    void selectFromHierarchy(const std::vector<std::string>& ids);
+    void showSelectedSceneView();
+    void addMapRoot();
+    void renameSceneObject(const std::string& id,const QString& name);
     void editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent);
     bool hasObjectClipboard() const;
     void showMapScenes(QPushButton* anchor);
@@ -102,10 +117,12 @@ private:
     void selectObject(const std::string& id);
     void toggleObjectSelection(const std::string& id);
     void refreshInspector();
+    void editHistory(bool redo);
+    void saveCurrent();
     void saveScene();
     void saveAll();
     void closeFocusedTab();
-    void launchPreview(const std::string& scene,const std::string& novel={});
+    void launchPreview(const std::string& scene,const std::string& novel={},bool editing=false);
     void playScene(const std::string& novel={});
     void playNovel();
     void setupPreviewControls();
@@ -126,6 +143,10 @@ private:
     struct SceneTab {
         Document document;
         MapCanvas* canvas;
+        QStackedWidget* page;
+        QTabWidget* uiPage=nullptr;
+        std::vector<std::string> uiAssets;
+        std::map<std::string,std::string,std::less<>> canvasAssets;
     };
     std::map<std::string,SceneTab> documents_;
     std::map<std::string,AssetEditor*> assetEditors_;
@@ -142,9 +163,11 @@ private:
     QFileSystemModel* assetsModel_;
     QTreeView* assets_;
     QPushButton* assetsHome_;
+    QPushButton* addUiElement_;
     AssetStorePanel* assetStore_;
     QPlainTextEdit* console_;
     InspectorPanel* inspector_;
+    QStackedWidget* inspectorDock_;
     QComboBox *tileLayer_, *tileset_;
     QListView* tileList_;
     TileAtlasModel* tileModel_;
@@ -153,7 +176,7 @@ private:
     Json lastAgentState_;
     QMenu* recent_;
     QProcess builder_;
-    HierarchyPanel *rpgHierarchy_, *uiHierarchy_;
+    HierarchyPanel* rpgHierarchy_;
     QMenu* scenes_;
     QAction *save_, *undo_, *redo_, *play_, *stop_, *pause_, *playProject_, *closeTab_, *saveAll_;
     QProcess player_;

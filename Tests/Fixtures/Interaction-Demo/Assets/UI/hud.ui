@@ -9,7 +9,7 @@
         <span id="hearts" data-if="has_lives">Lives {{ lives }}</span>
         <span id="orbs" data-if="has_orbs">Orbs {{ orbs }}</span>
       </div>
-      <button id="menu" data-action="load_scene start">Menu</button>
+      <button id="menu" data-action="main_menu">Menu</button>
     </div>
     <p id="controls" class="controls">WASD / arrows to move · E to interact · R for radio</p>
   </body>

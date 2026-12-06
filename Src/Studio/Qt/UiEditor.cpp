@@ -1,6 +1,10 @@
 #include "Studio/Qt/UiEditor.hpp"
+#include "Studio/Qt/InspectorControls.hpp"
+#include "Studio/Qt/TreeNameEditor.hpp"
 
 #include "Core/Gameplay.hpp"
+#include "UI/LegacyUi.hpp"
+#include "World/Map2D.hpp"
 
 #include <QCheckBox>
 #include <QColorDialog>
@@ -10,6 +14,7 @@
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
+#include <QFrame>
 #include <QDropEvent>
 #include <QFormLayout>
 #include <QGraphicsPixmapItem>
@@ -27,14 +32,18 @@
 #include <QRegularExpression>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QTextBlock>
 #include <QTreeWidget>
 #include <QWheelEvent>
 #include <QVBoxLayout>
+
+#include <cmath>
 
 namespace cn::studio::qt {
 namespace {
@@ -63,6 +72,48 @@ QDomElement elementAt(const QDomDocument& markup,const QString& path) {
     return element;
 }
 
+template<class Visitor>
+void visitElements(const QDomElement& element,const Visitor& visit) {
+    if (element.isNull()) return;
+    visit(element);
+    for (auto child=element.firstChildElement();!child.isNull();child=child.nextSiblingElement())
+        visitElements(child,visit);
+}
+
+bool interactiveTag(const QString& tag) {
+    return tag=="button" || tag=="input" || tag=="select" || tag=="textarea";
+}
+
+bool acceptsChild(const QDomElement& parent,bool interactive) {
+    const auto tag=parent.tagName();
+    if (tag!="body" && tag!="div" && tag!="button" && tag!="template") return false;
+    for (auto node=parent;interactive && !node.isNull();node=node.parentNode().toElement())
+        if (node.tagName()=="button") return false;
+    return true;
+}
+
+const InterfaceElement* legacyElement(const QDomElement& node,const std::vector<InterfaceElement>& layout) {
+    auto item=layout.begin();
+    const InterfaceElement* result=nullptr;
+    visitElements(node.ownerDocument().documentElement(),[&](const QDomElement& element){
+        if (item==layout.end() || element.tagName()!=string(item->tag)) return;
+        if (element==node) result=&*item;
+        ++item;
+    });
+    return result;
+}
+
+QPointF legacyPosition(const QDomElement& node,const std::vector<InterfaceElement>& layout,bool content=false) {
+    for (auto current=node;!current.isNull();current=current.parentNode().toElement()) {
+        if (const auto* item=legacyElement(current,layout)) {
+            QPointF result(item->bounds[0],item->bounds[1]);
+            if (content) result+=QPointF(item->padding[3],item->padding[0]);
+            return result;
+        }
+    }
+    return {};
+}
+
 QStringList declarations(const QString& style) {
     QStringList items;
     int start=0,depth=0;
@@ -89,26 +140,56 @@ QStringList declarations(const QString& style) {
     return items;
 }
 
-QString styleValue(const QDomElement& element,const QString& name) {
-    const auto items=declarations(element.attribute("style"));
+void setXmlAttribute(QDomElement& element,const QString& name,const QString& value);
+
+QString declarationValue(const QString& style,const QString& name) {
+    const auto items=declarations(style);
     for (auto iter=items.crbegin();iter!=items.crend();++iter)
         if (iter->section(':',0,0).trimmed()==name) return iter->section(':',1).trimmed();
     return {};
 }
 
-void setInlineStyle(QDomElement& element,const QString& name,const QString& value) {
-    auto items=declarations(element.attribute("style"));
+QString changeDeclaration(const QString& style,const QString& name,const QString& value) {
+    auto items=declarations(style);
     items.removeIf([&](const auto& item){ return item.section(':',0,0).trimmed()==name; });
     if (!value.isEmpty()) items.append(name+": "+value);
-    if (items.isEmpty()) element.removeAttribute("style");
-    else element.setAttribute("style",items.join("; ")+';');
+    return items.isEmpty()?QString{}:items.join("; ")+';';
+}
+
+QString styleValue(const QDomElement& element,const QString& name) {
+    return declarationValue(element.attribute("style"),name);
+}
+
+void setInlineStyle(QDomElement& element,const QString& name,const QString& value) {
+    setXmlAttribute(element,"style",changeDeclaration(element.attribute("style"),name,value));
+}
+
+void linkUiAsset(QDomElement root,const QString& value,const QString& type) {
+    if (value.isEmpty()) return;
+    auto markup=root.ownerDocument();
+    auto head=root.firstChildElement("head");
+    if (head.isNull()) {
+        head=markup.createElement("head");
+        root.insertBefore(head,root.firstChild());
+    }
+    for (auto link=head.firstChildElement("link");!link.isNull();link=link.nextSiblingElement("link"))
+        if (link.attribute("href")==value && link.attribute("type")==type) return;
+    auto link=markup.createElement("link");
+    link.setAttribute("type",type);
+    link.setAttribute("href",value);
+    head.appendChild(link);
 }
 
 class LayoutTree final : public QTreeWidget {
 public:
     using QTreeWidget::QTreeWidget;
     std::function<void(const QString&,const QString&,bool,bool)> move;
+    std::function<void()> remove;
 protected:
+    void keyPressEvent(QKeyEvent* event) override {
+        if (event->key()==Qt::Key_Delete || event->key()==Qt::Key_Backspace) { if (remove) remove(); return; }
+        QTreeWidget::keyPressEvent(event);
+    }
     void dropEvent(QDropEvent* event) override {
         const auto* from=currentItem();
         const auto* to=itemAt(event->position().toPoint());
@@ -258,6 +339,11 @@ struct UiEditor::Preview {
     std::unique_ptr<SDL_Renderer,decltype(&SDL_DestroyRenderer)> renderer;
     ResponsiveUi ui;
     std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)> background{nullptr,SDL_DestroyTexture};
+    struct LegacyElement {
+        InterfaceElement element;
+        QString path;
+    };
+    std::vector<LegacyElement> elements;
 
     Preview(QSize resolution,const fs::path& root,const fs::path& font)
         :target(SDL_CreateSurface(resolution.width(),resolution.height(),SDL_PIXELFORMAT_RGBA32),SDL_DestroySurface),
@@ -270,12 +356,17 @@ struct UiEditor::Preview {
     }
 };
 
-UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& font,QPlainTextEdit* source,QWidget* parent)
+UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& font,QPlainTextEdit* source,QWidget* parent,bool docked)
     :QWidget(parent),path_(file),root_(project.root()),font_(font),
      gameVariables_(variableDefaults(project.data)),
-     language_(project.data.value("language",std::string{})),source_(source),tree_(new LayoutTree(this)),
+     language_(project.data.value("language",std::string{})),projectName_(project.name()),source_(source),tree_(docked?nullptr:new LayoutTree(this)),
      fields_(new QFormLayout),scene_(new QGraphicsScene(this)),view_(new PreviewView(scene_,this)),
      size_(new QComboBox(this)),state_(new QComboBox(this)),interactive_(new QCheckBox(tr("Проверка ввода"),this)),status_(new QLabel(this)) {
+    legacy_=path_.extension()==".rml";
+    if (!legacy_) {
+        try { legacy_=uiDocument(path_,source_->toPlainText().toStdString()).version==1; }
+        catch (const std::exception&) {}
+    }
     try { translations_=uiTranslations(root_,language_); }
     catch (const std::exception&) { translations_=Json::object(); }
     if (project.data.contains("inventory") &&
@@ -289,55 +380,43 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     auto* designLayout=new QVBoxLayout(design);
     designLayout->setContentsMargins(3,3,3,3);
     auto* split=new QSplitter(Qt::Horizontal,design);
-    auto* hierarchy=new QWidget(split);
-    auto* hierarchyLayout=new QVBoxLayout(hierarchy);
-    hierarchyLayout->setContentsMargins(0,0,0,0);
-    auto* add=new QPushButton(tr("Добавить элемент"),hierarchy);
-    add->setObjectName("uiAddElement");
-    auto* menu=new QMenu(add);
-    for (const auto* kind : {"Container","Label","Image","Button","Progress Bar","Scroll View","Template"})
-        menu->addAction(tr(kind),this,[this,kind]{ addElement(kind); });
-    add->setMenu(menu);
-    hierarchyLayout->addWidget(add);
-    tree_->setObjectName("uiElementTree");
-    tree_->setColumnCount(2);
-    tree_->setHeaderLabels({tr("Элемент"),tr("В игре")});
-    tree_->setColumnWidth(0,120);
-    tree_->setDragDropMode(QAbstractItemView::InternalMove);
-    hierarchyLayout->addWidget(tree_);
-    static_cast<LayoutTree*>(tree_)->move=[this](const QString& from,const QString& to,bool inside,bool after){
-        moveElement(from,to,inside,after);
-    };
-    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(tree_,&QTreeWidget::customContextMenuRequested,this,[this](const QPoint& point){
-        auto* item=tree_->itemAt(point);
-        if (!item) return;
-        tree_->setCurrentItem(item);
-        auto* actions=new QMenu(tree_);
-        actions->setAttribute(Qt::WA_DeleteOnClose);
-        const auto part=selected();
-        if (part.tagName()!="rml") {
-            const auto key=previewKeyFor(part);
-            auto* show=actions->addAction(tr("Показать в предпросмотре"),this,[this,key]{ previewVisibility_[key]=true; rebuildTree(); refresh(); });
-            auto* hide=actions->addAction(tr("Скрыть в предпросмотре"),this,[this,key]{ previewVisibility_[key]=false; rebuildTree(); refresh(); });
-            auto* clear=actions->addAction(tr("Видимость по документу"),this,[this,key]{ previewVisibility_.remove(key); rebuildTree(); refresh(); });
-            show->setObjectName("uiPreviewShow");
-            hide->setObjectName("uiPreviewHide");
-            clear->setObjectName("uiPreviewReset");
-            clear->setEnabled(previewVisibility_.contains(key));
-            actions->addSeparator();
-        }
-        auto* remove=actions->addAction(tr("Удалить элемент"),this,[this]{
-            const auto part=selected();
-            auto parent=part.parentNode();
-            parent.removeChild(part);
-            selection_=nodePath(parent.toElement());
-            commit();
+    if (tree_) {
+        auto* hierarchy=new QWidget(split);
+        auto* hierarchyLayout=new QVBoxLayout(hierarchy);
+        hierarchyLayout->setContentsMargins(0,0,0,0);
+        auto* add=new QPushButton(tr("Добавить элемент"),hierarchy);
+        add->setObjectName("uiAddElement");
+        auto* menu=new QMenu(add);
+        populateAddMenu(*menu);
+        add->setMenu(menu);
+        hierarchyLayout->addWidget(add);
+        tree_->setObjectName("uiElementTree");
+        tree_->setColumnCount(legacy_?1:2);
+        tree_->setHeaderLabels(legacy_?QStringList{tr("Элемент")}:QStringList{tr("Элемент"),tr("В игре")});
+        tree_->setColumnWidth(0,120);
+        tree_->setDragDropMode(QAbstractItemView::InternalMove);
+        hierarchyLayout->addWidget(tree_);
+        static_cast<LayoutTree*>(tree_)->move=[this](const QString& from,const QString& to,bool inside,bool after){
+            moveElement(from,to,inside,after);
+        };
+        static_cast<LayoutTree*>(tree_)->remove=[this]{ removeElement(); };
+        nameEditor_=new TreeNameEditor(tree_,[this](const QModelIndex& index,const QString& name){
+            const auto path=index.data(roleKey).toString();
+            QTimer::singleShot(0,this,[this,path,name]{ renameElement(path,name); });
         });
-        remove->setEnabled(!part.isNull() && part.tagName()!="rml" && part.tagName()!="body");
-        actions->popup(tree_->viewport()->mapToGlobal(point));
-    });
-    split->addWidget(hierarchy);
+        tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(tree_,&QTreeWidget::customContextMenuRequested,this,[this](const QPoint& point){
+            auto* item=tree_->itemAt(point);
+            if (!item) return;
+            tree_->setCurrentItem(item);
+            auto* actions=new QMenu(tree_);
+            actions->setAttribute(Qt::WA_DeleteOnClose);
+            nameEditor_->addAction(*actions,item);
+            populateElementMenu(*actions);
+            actions->popup(tree_->viewport()->mapToGlobal(point));
+        });
+        split->addWidget(hierarchy);
+    }
 
     auto* canvas=new QWidget(split);
     auto* canvasLayout=new QVBoxLayout(canvas);
@@ -366,14 +445,19 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     }
     auto* viewportTools=new QHBoxLayout;
     viewportTools->addWidget(size_);
+    size_->setVisible(!legacy_);
     state_->setObjectName("uiPreviewState");
     state_->addItem(tr("Обычное"),QString{});
     state_->addItem(tr("Наведение"),"hover");
     state_->addItem(tr("Фокус"),"focus");
     state_->addItem(tr("Нажатие"),"active");
+    state_->addItem(tr("Выбран"),"selected");
+    state_->addItem(tr("Недоступен"),"disabled");
     state_->setToolTip(tr("Состояние выделенного элемента в предпросмотре"));
     viewportTools->addWidget(state_);
+    state_->setVisible(!legacy_);
     auto* options=new QPushButton(tr("Холст…"),canvas);
+    options->setVisible(!legacy_);
     options->setObjectName("uiCanvasSettings");
     viewportTools->addWidget(options);
     viewportTools->addStretch();
@@ -381,6 +465,7 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     interactive_->setObjectName("uiInteractivePreview");
     interactive_->setToolTip(tr("Проверять кнопки и прокрутку на холсте"));
     canvasLayout->addWidget(interactive_,0,Qt::AlignLeft);
+    interactive_->setVisible(!legacy_);
     connect(options,&QPushButton::clicked,this,[this]{ canvasSettings(); });
     view_->setObjectName("uiPreview");
     view_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -390,16 +475,20 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     canvasLayout->addWidget(view_,1);
     split->addWidget(canvas);
 
-    auto* inspector=new QScrollArea(split);
+    auto* inspector=new QScrollArea(this);
+    inspectorPanel_=inspector;
     inspector->setObjectName("uiElementInspector");
     inspector->setWidgetResizable(true);
+    styleInspector(*inspector);
     auto* content=new QWidget(inspector);
     content->setLayout(fields_);
     fields_->setRowWrapPolicy(QFormLayout::WrapLongRows);
     inspector->setWidget(content);
-    split->addWidget(inspector);
-    split->setStretchFactor(1,1);
-    split->setSizes({164,500,260});
+    if (!docked) {
+        split->addWidget(inspector);
+        split->setStretchFactor(1,1);
+        split->setSizes({146,550,200});
+    }
     designLayout->addWidget(split,1);
     tabs->addTab(design,tr("Вёрстка"));
     tabs->addTab(source_,tr("XML"));
@@ -413,76 +502,170 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     update_.setSingleShot(true);
     update_.setInterval(160);
     connect(&update_,&QTimer::timeout,this,[this]{ reload(); });
+    animation_.setInterval(33);
+    connect(&animation_,&QTimer::timeout,this,[this]{
+        if (legacy_ || !preview_ || !isVisible()) return;
+        try { paintPreview(*preview_,false); }
+        catch (const std::exception& error) { animation_.stop(); showError(QString::fromUtf8(error.what())); }
+    });
     connect(source_,&QPlainTextEdit::textChanged,this,[this]{ refresh(); });
     connect(size_,&QComboBox::currentIndexChanged,this,[this]{ saveCanvasSettings(); refresh(); });
     connect(interactive_,&QCheckBox::toggled,this,[this](bool on){
         auto* view=static_cast<PreviewView*>(view_);
         view->interactive=on;
         state_->setEnabled(!on && !selected().attribute("id").isEmpty());
-        if (on) view->setFocus();
+        if (on) {
+            view->setFocus();
+            if (!legacy_) animation_.start();
+        } else animation_.stop();
         refresh();
     });
     static_cast<PreviewView*>(view_)->input=[this](const SDL_Event& event,QPointF position,SDL_Keymod modifiers){
         previewInput(event,position,modifiers);
     };
-    connect(tree_,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
-        const auto path=item->data(0,roleKey).toString();
-        if (column!=1 || !valid_ || path.isEmpty()) return;
-        auto element=elementAt(markup_,path);
-        if (element.isNull()) return;
-        const bool active=item->checkState(1)==Qt::Checked;
-        if (active==enabled(element)) return;
-        if (active) element.removeAttribute("data-cn-enabled");
-        else element.setAttribute("data-cn-enabled","false");
-        selection_=path;
-        // Recreate tree items after Qt has finished processing the checkbox event.
-        const auto selectedPath=selection_;
-        QTimer::singleShot(0,this,[this,selectedPath]{ selection_=selectedPath; commit(); });
-    });
+    if (tree_) {
+        connect(tree_,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
+            if (column==1) setElementEnabled(item->data(0,roleKey).toString(),item->checkState(1)==Qt::Checked);
+        });
+        connect(tree_,&QTreeWidget::currentItemChanged,this,[this](const QTreeWidgetItem* item){
+            if (item) selectElement(item->data(0,roleKey).toString());
+        });
+    }
     connect(state_,&QComboBox::currentIndexChanged,this,[this]{ refresh(); });
-    connect(tree_,&QTreeWidget::currentItemChanged,this,[this](const QTreeWidgetItem* item){
-        if (!item) return;
-        selection_=item->data(0,roleKey).toString();
-        QTimer::singleShot(0,this,[this]{ inspect(); });
-        if (state_->currentIndex()) refresh();
-    });
     static_cast<PreviewView*>(view_)->select=[this](QPointF position){
         if (!preview_) return;
-        const auto id=preview_->ui.hitId({float(position.x()),float(position.y())},true);
-        if (!id) return;
-        for (QTreeWidgetItemIterator iter(tree_);*iter;++iter) {
-            const auto path=(*iter)->data(0,roleKey).toString();
-            if (elementAt(markup_,path).attribute("id")==string(*id)) {
-                tree_->setCurrentItem(*iter);
-                tree_->scrollToItem(*iter);
-                return;
+        if (legacy_) {
+            for (auto item=preview_->elements.rbegin();item!=preview_->elements.rend();++item) {
+                const auto& b=item->element.bounds;
+                if (QRectF(b[0],b[1],b[2],b[3]).contains(position)) { selectPath(item->path); return; }
             }
+        } else if (const auto id=preview_->ui.hitId({float(position.x()),float(position.y())},true)) {
+            const auto identity=string(*id);
+            visitElements(markup_.documentElement().firstChildElement("body"),[&](const QDomElement& element){
+                if (element.attribute("id")==identity) selectPath(nodePath(element));
+            });
         }
     };
     refresh();
 }
 
-UiEditor::~UiEditor()=default;
+UiEditor::~UiEditor() { delete inspectorPanel_.data(); }
 void UiEditor::refresh() { update_.start(); }
 
-void UiEditor::reload() {
+void UiEditor::attachInspector(QStackedWidget& inspector) { inspector.addWidget(inspectorPanel_); }
+void UiEditor::showInspector(QStackedWidget& inspector) { inspector.setCurrentWidget(inspectorPanel_); }
+
+void UiEditor::populateAddMenu(QMenu& menu) {
+    for (const auto& kind : legacy_?QStringList{"Container","Label","Image","Button"}:
+            QStringList{"Container","Label","Image","Button","Progress Bar","Grid","Repeated List","Scroll View","Template"})
+        menu.addAction(tr(kind.toLatin1().constData()),this,[this,kind]{ addElement(kind); });
+}
+
+void UiEditor::populateElementMenu(QMenu& actions) {
+    const auto part=selected();
+    if (!legacy_ && part.tagName()!="rml") {
+        const auto key=previewKeyFor(part);
+        auto* show=actions.addAction(tr("Показать в предпросмотре"),this,[this,key]{ previewVisibility_[key]=true; rebuildTree(); refresh(); });
+        auto* hide=actions.addAction(tr("Скрыть в предпросмотре"),this,[this,key]{ previewVisibility_[key]=false; rebuildTree(); refresh(); });
+        auto* clear=actions.addAction(tr("Видимость по документу"),this,[this,key]{ previewVisibility_.remove(key); rebuildTree(); refresh(); });
+        show->setObjectName("uiPreviewShow");
+        hide->setObjectName("uiPreviewHide");
+        clear->setObjectName("uiPreviewReset");
+        clear->setEnabled(previewVisibility_.contains(key));
+        actions.addSeparator();
+    }
+    auto* remove=actions.addAction(tr("Удалить элемент"),this,[this]{ removeElement(); });
+    remove->setEnabled(!part.isNull() && part.tagName()!="rml" && part.tagName()!="body");
+}
+
+void UiEditor::selectElement(const QString& path) {
+    selection_=path;
+    QTimer::singleShot(0,this,[this]{ inspect(); });
+    if (state_->currentIndex()) refresh();
+}
+
+void UiEditor::renameElement(const QString& path,const QString& name) {
+    if (path.isEmpty() || name.trimmed().isEmpty()) return;
+    editComponent(path,[&](QDomElement& element){
+        if (element.tagName()!="rml" && element.tagName()!="body")
+            element.setAttribute("data-cn-editor-name",name.trimmed());
+    });
+}
+
+void UiEditor::setElementEnabled(const QString& path,bool active) {
+    if (legacy_ || path.isEmpty()) return;
+    // Recreate tree items after Qt has finished processing the checkbox event.
+    QTimer::singleShot(0,this,[this,path,active]{
+        if (!syncDocument()) return;
+        auto element=elementAt(markup_,path);
+        if (element.isNull() || active==enabled(element)) return;
+        if (active) element.removeAttribute("data-cn-enabled");
+        else element.setAttribute("data-cn-enabled","false");
+        selection_=path;
+        commit();
+    });
+}
+
+void UiEditor::setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background) {
+    sceneResolution_=resolution;
+    sceneBackground_=std::move(background);
+    if (!legacy_ && resolution.isValid()) {
+        const QSignalBlocker blocker(size_);
+        size_->insertItem(0,tr("Размер сцены (%1 × %2)").arg(resolution.width()).arg(resolution.height()),resolution);
+        size_->setCurrentIndex(0);
+    }
+    refresh();
+}
+
+void UiEditor::selectPath(const QString& path) {
+    if (canvasSelection) { canvasSelection(path); return; }
+    if (!tree_) return;
+    for (QTreeWidgetItemIterator iter(tree_);*iter;++iter) {
+        if ((*iter)->data(0,roleKey).toString()!=path) continue;
+        tree_->setCurrentItem(*iter);
+        tree_->scrollToItem(*iter);
+        return;
+    }
+}
+
+void UiEditor::removeElement() {
+    if (!syncDocument()) return;
+    const auto part=selected();
+    if (part.isNull() || part.tagName()=="rml" || part.tagName()=="body") return;
+    auto parent=part.parentNode();
+    parent.removeChild(part);
+    selection_=nodePath(parent.toElement());
+    commit();
+}
+
+bool UiEditor::syncDocument() {
+    const auto source=source_->toPlainText();
+    if (source==documentSource_) return valid_;
+    documentSource_=source;
     try {
-        const auto source=source_->toPlainText();
-        const auto document=uiDocument(path_,source.toStdString());
-        if (document.version!=2) throw std::runtime_error("Visual layout requires UI version 2");
+        if (legacy_) interfaceElements(source.toStdString(),path_);
+        else if (uiDocument(path_,source.toStdString()).version!=2)
+            throw std::runtime_error("Visual layout requires UI version 2");
         QDomDocument parsed;
         const auto result=parsed.setContent(source,QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
         if (!result) throw std::runtime_error(result.errorMessage.toStdString());
+        if (parsed.documentElement().tagName()!="rml" || parsed.documentElement().firstChildElement("body").isNull())
+            throw std::runtime_error("UI document requires <rml> and <body>");
+        valid_=true;
         if (parsed.toString()!=markup_.toString()) {
             markup_=parsed;
             rebuildTree();
         }
-        valid_=true;
+        return true;
     } catch (const std::exception& error) {
         valid_=false;
         showError(QString::fromUtf8(error.what()));
-        return;
+        return false;
     }
+}
+
+void UiEditor::reload() {
+    if (!syncDocument()) return;
     try {
         render();
         showError({});
@@ -511,6 +694,19 @@ void UiEditor::showError(const QString& message) {
 }
 
 void UiEditor::render() {
+    if (legacy_) {
+        const auto resolution=sceneResolution_.isValid()?sceneResolution_:QSize(480,270);
+        auto next=std::make_unique<Preview>(resolution,root_,font_);
+        auto elements=interfaceElements(source_->toPlainText().toStdString(),path_);
+        auto element=elements.begin();
+        visitElements(markup_.documentElement(),[&](const QDomElement& node){
+            if (element!=elements.end() && node.tagName()==string(element->tag))
+                next->elements.push_back({std::move(*element++),nodePath(node)});
+        });
+        paintPreview(*next,true);
+        preview_=std::move(next);
+        return;
+    }
     auto doc=uiDocument(path_,source_->toPlainText().toStdString());
     if (!interactive_->isChecked() && !previewVisibility_.isEmpty()) {
         auto preview=markup_.cloneNode(true).toDocument();
@@ -557,16 +753,21 @@ void UiEditor::render() {
     const auto translate=[this](const std::string& text){ return translations_.value(text,text); };
     if (doc.role==UiRole::Rpg) {
         const auto& variables=previewRpgVariables_?*previewRpgVariables_:gameVariables_;
-        if (previewRpgVariables_ || variables.contains("orbs") || variables.contains("lives") || variables.contains("stars"))
+        if (previewRpgVariables_ || variables.contains("ui_rows") || variables.contains("orbs") || variables.contains("lives") || variables.contains("stars"))
             applyRpgUiVariables(sample,variables,Json::object(),translate("Encounter"));
     }
     next->ui.setLanguage(language_);
     next->ui.setTranslations(translate);
-    sample.title=tr("Название игры").toStdString();
+    sample.title=projectName_;
     sample.speaker=tr("Имя персонажа").toStdString();
     sample.text=tr("Пример реплики. Текст переносится, когда ширина окна меняется.").toStdString();
     sample.canContinue=true;
     sample.canResume=true;
+    if (sample.rows.empty())
+        for (int i=1;i<=6;++i) {
+            const auto title=tr("Элемент %1").arg(i).toStdString();
+            sample.rows.push_back({"row-"+std::to_string(i),title,{},{},{},i==1,false});
+        }
     if (!inventoryCatalog_.layout.empty()) {
         Inventory previewInventory;
         int index=0;
@@ -581,16 +782,19 @@ void UiEditor::render() {
     next->ui.setState(sample);
     next->ui.open("document",doc);
     if (!interactive_->isChecked())
-        next->ui.setPreviewState(selected().attribute("id").toStdString(),state_->currentData().toString().toStdString());
+        next->ui.setPreviewState(selected().attribute("id").toStdString(),state_->currentData().toString().toStdString(),true);
     paintPreview(*next,true);
     preview_=std::move(next);
 }
 
 void UiEditor::paintPreview(Preview& preview,bool replace) {
     auto* renderer=preview.renderer.get();
-    SDL_SetRenderDrawColor(renderer,background_.red(),background_.green(),background_.blue(),255);
+    SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
+    const auto color=sceneBackground_ && backgroundImage_.isEmpty()?QColor(32,25,32):background_;
+    SDL_SetRenderDrawColor(renderer,color.red(),color.green(),color.blue(),255);
     SDL_RenderClear(renderer);
     const auto& pixels=*preview.target;
+    if (sceneBackground_ && (!preview.background || legacy_)) sceneBackground_(renderer,{pixels.w,pixels.h});
     if (preview.background) {
         float width=0.f,height=0.f;
         SDL_GetTextureSize(preview.background.get(),&width,&height);
@@ -600,8 +804,13 @@ void UiEditor::paintPreview(Preview& preview,bool replace) {
             SDL_RenderTexture(renderer,preview.background.get(),nullptr,&box);
         }
     }
-    const auto density=size_->currentIndex()==3?2.f:(size_->currentData().toSize().isValid()?1.f:customDensity_);
-    preview.ui.render(pixels.w,pixels.h,density);
+    if (legacy_) drawLegacy(preview);
+    else {
+        const auto preset=size_->currentData().toSize();
+        const int hiDpiIndex=sceneResolution_.isValid()?4:3;
+        const auto density=size_->currentIndex()==hiDpiIndex?2.f:(preset.isValid()?1.f:customDensity_);
+        preview.ui.render(pixels.w,pixels.h,density);
+    }
     SDL_RenderPresent(renderer);
     const auto diagnostics=preview.ui.takeDiagnostics();
     if (!diagnostics.empty()) throw std::runtime_error(diagnostics.front());
@@ -618,6 +827,44 @@ void UiEditor::paintPreview(Preview& preview,bool replace) {
         outline_->hide();
         view_->fitInView(bounds,Qt::KeepAspectRatio);
     } else pixmap_->setPixmap(pixmap);
+}
+
+void UiEditor::drawLegacy(Preview& preview) {
+    struct FontSession {
+        FontSession() { if (!TTF_Init()) throw std::runtime_error(SDL_GetError()); }
+        ~FontSession() { TTF_Quit(); }
+    } fontSession;
+    auto fontPath=root_/"Assets/Fonts/Montserrat-Regular.ttf";
+    if (!fs::is_regular_file(fontPath)) fontPath=font_.parent_path()/"Montserrat-Regular.ttf";
+    if (!fs::is_regular_file(fontPath)) fontPath=bundledUiFonts()/"NotoSans.ttf";
+    const std::unique_ptr<TTF_Font,decltype(&TTF_CloseFont)> font(TTF_OpenFont(fontPath.string().c_str(),13),TTF_CloseFont);
+    const std::unique_ptr<TTF_Font,decltype(&TTF_CloseFont)> heading(TTF_OpenFont(fontPath.string().c_str(),28),TTF_CloseFont);
+    if (!font || !heading) throw std::runtime_error(SDL_GetError());
+    MapRenderer images;
+    for (const auto& item : preview.elements) {
+        const auto& element=item.element;
+        const auto& b=element.bounds;
+        if (!std::ranges::all_of(b,[](float n){ return std::isfinite(n) && std::abs(n)<=100000.f; })) continue;
+        const SDL_FRect bounds{b[0],b[1],b[2],b[3]};
+        if (element.tag=="img") {
+            if (!element.text.empty()) {
+                const auto path=Project{root_/"project.cnproj",{}}.asset(element.text);
+                SDL_RenderTexture(preview.renderer.get(),images.image(preview.renderer.get(),path),nullptr,&bounds);
+            }
+            continue;
+        }
+        std::optional<SDL_Color> color;
+        if (element.background) {
+            const auto& rgba=*element.background;
+            color=SDL_Color{rgba[0],rgba[1],rgba[2],rgba[3]};
+        }
+        auto text=element.text;
+        if (element.id=="game-title") text=projectName_;
+        const auto key=element.localizationKey.empty() && element.id=="new-game"?"new_game":element.localizationKey;
+        if (!key.empty() && !text.empty()) text=translations_.value(key,text);
+        drawLegacyUiElement(preview.renderer.get(),element.tag,bounds,color,translations_.value(text,text),
+                            font.get(),heading.get(),element.alignment);
+    }
 }
 
 void UiEditor::previewInput(const SDL_Event& event,QPointF point,SDL_Keymod modifiers) {
@@ -747,38 +994,68 @@ void UiEditor::canvasSettings() {
 void UiEditor::showSelection() {
     if (!outline_) return;
     outline_->hide();
+    if (!preview_ || interactive_->isChecked()) return;
+    if (legacy_) {
+        for (const auto& item : preview_->elements) if (item.path==selection_) {
+            const auto& b=item.element.bounds;
+            outline_->setRect(b[0],b[1],b[2],b[3]);
+            outline_->show();
+            return;
+        }
+        return;
+    }
     const auto id=selected().attribute("id").toStdString();
-    if (!preview_ || interactive_->isChecked() || id.empty()) return;
+    if (id.empty()) return;
     if (const auto bounds=preview_->ui.bounds(id)) {
         outline_->setRect(bounds->x,bounds->y,bounds->w,bounds->h);
         outline_->show();
     }
 }
 
-void UiEditor::rebuildTree() {
-    QSignalBlocker blocker(tree_);
-    tree_->clear();
-    auto* root=new QTreeWidgetItem(tree_,{tr("Документ")});
-    root->setFlags(root->flags() & ~Qt::ItemIsDragEnabled);
-    auto* selection=root;
-    const auto append=[&](auto& self,QTreeWidgetItem* parent,QDomElement element)->void {
-        const auto path=nodePath(element);
-        const auto identity=element.attribute("id");
-        auto* row=new QTreeWidgetItem(parent,{identity.isEmpty()?element.tagName():element.tagName()+" #"+identity});
-        row->setData(0,roleKey,path);
+void UiEditor::appendElement(QTreeWidgetItem& parent,const QDomElement& element,int pathRole) const {
+    const auto identity=element.attribute("id");
+    const auto type=element.tagName();
+    const auto description=identity.isEmpty()?type:type+" #"+identity;
+    const auto name=element.attribute("data-cn-editor-name");
+    auto* row=new QTreeWidgetItem(&parent,{name.isEmpty()?description:name});
+    row->setData(0,pathRole,nodePath(element));
+    if (type!="body") setTreeEditName(*row,name.isEmpty()?description:name);
+    if (!name.isEmpty()) row->setToolTip(0,description);
+    if (!legacy_) {
         row->setFlags(row->flags() | Qt::ItemIsUserCheckable);
         row->setCheckState(1,enabled(element)?Qt::Checked:Qt::Unchecked);
-        if (!enabled(element)) row->setForeground(0,tree_->palette().brush(QPalette::Disabled,QPalette::Text));
-        const auto override=previewVisibility_.find(previewKeyFor(element));
-        if (override!=previewVisibility_.end())
-            row->setToolTip(0,*override?tr("Показан в предпросмотре"):tr("Скрыт в предпросмотре"));
-        if (element.tagName()=="body") row->setFlags(row->flags() & ~Qt::ItemIsDragEnabled);
-        if (path==selection_) selection=row;
-        for (auto child=element.firstChildElement();!child.isNull();child=child.nextSiblingElement()) self(self,row,child);
-    };
+    }
+    if (!enabled(element)) row->setForeground(0,palette().brush(QPalette::Disabled,QPalette::Text));
+    const auto override=previewVisibility_.find(previewKeyFor(element));
+    if (override!=previewVisibility_.end())
+        row->setToolTip(0,*override?tr("Показан в предпросмотре"):tr("Скрыт в предпросмотре"));
+    if (element.tagName()=="body") row->setFlags(row->flags() & ~Qt::ItemIsDragEnabled);
+    for (auto child=element.firstChildElement();!child.isNull();child=child.nextSiblingElement())
+        appendElement(*row,child,pathRole);
+    if (row->childCount()) row->setExpanded(true);
+}
+
+void UiEditor::appendCanvasElements(QTreeWidgetItem& root,int pathRole) const {
+    const auto body=markup_.documentElement().firstChildElement("body");
+    for (auto child=body.firstChildElement();!child.isNull();child=child.nextSiblingElement())
+        appendElement(root,child,pathRole);
+}
+
+void UiEditor::rebuildTree() {
+    if (!tree_) {
+        if (hierarchyChanged) hierarchyChanged(selection_);
+        return;
+    }
+    QSignalBlocker blocker(tree_);
+    tree_->clear();
+    auto* root=new QTreeWidgetItem(tree_,{QString::fromStdU16String(path_.filename().u16string())});
+    root->setFlags(root->flags() & ~Qt::ItemIsDragEnabled);
     const auto visual=markup_.documentElement().firstChildElement("body");
-    if (!visual.isNull()) append(append,root,visual);
+    if (!visual.isNull()) appendElement(*root,visual,roleKey);
     tree_->expandAll();
+    auto* selection=root;
+    for (QTreeWidgetItemIterator it(tree_);*it;++it)
+        if ((*it)->data(0,roleKey).toString()==selection_) { selection=*it; break; }
     tree_->setCurrentItem(selection);
     selection_=selection->data(0,roleKey).toString();
 }
@@ -797,7 +1074,7 @@ void UiEditor::inspect() {
         if (!hint.isEmpty()) editor->setToolTip(hint);
         fields_->addRow(label,editor);
         connect(editor,&QLineEdit::editingFinished,this,[this,editor,write,value,path=selection_]{
-            if (!valid_ || editor->text()==value) return;
+            if (editor->text()==value || !syncDocument()) return;
             auto node=elementAt(markup_,path);
             if (node.isNull()) return;
             write(node,editor->text());
@@ -807,6 +1084,35 @@ void UiEditor::inspect() {
     const auto attribute=[&](const QString& label,const QString& key) {
         input(label,element.attribute(key),key,[key](QDomElement& part,const QString& value){ setXmlAttribute(part,key,value); });
     };
+
+    if (element.tagName()!="rml" && element.tagName()!="body")
+        attribute(tr("Название в иерархии"),"data-cn-editor-name");
+
+    if (legacy_) {
+        const auto tag=element.tagName();
+        if (tag=="rml" || tag=="body") return;
+        attribute(tr("ID"),"id");
+        if ((tag=="p" || tag=="button" || tag=="h1") && element.firstChildElement().isNull()) {
+            input(tr("Текст"),element.text(),"text",[](QDomElement& part,const QString& value){
+                while (!part.firstChild().isNull()) part.removeChild(part.firstChild());
+                part.appendChild(part.ownerDocument().createTextNode(value));
+            });
+        }
+        const auto direction=flexDirection(element.parentNode().toElement());
+        const bool relative=!direction.isEmpty() || element.attribute("space")=="parent";
+        if (direction!="row") attribute(relative?tr("X от родителя"):tr("Позиция X"),"x");
+        if (direction!="column") attribute(relative?tr("Y от родителя"):tr("Позиция Y"),"y");
+        attribute(tr("Ширина"),"width");
+        attribute(tr("Высота"),"height");
+        if (tag=="img") attribute(tr("Изображение"),"src");
+        else if (tag!="button") attribute(tr("Фон (#RRGGBBAA)"),"background");
+        if (tag=="div" || tag=="button") attribute(tr("Внутренние отступы"),"padding");
+        if (tag=="p" || tag=="h1") inspectComponents(element);
+        if (tag=="p" || tag=="h1" || tag=="button") attribute(tr("Ключ перевода"),"data-loc");
+        if (tag=="button") attribute(tr("Действие"),"onclick");
+        inspectFlex(element);
+        return;
+    }
 
     if (element.tagName()=="rml") {
         attribute(tr("Роль"),"role");
@@ -822,24 +1128,17 @@ void UiEditor::inspect() {
             connect(open,&QPushButton::clicked,this,[this,href]{ openStyleSheet(href); });
             fields_->addRow(type=="text/rcss"?tr("Стиль"):tr("Шаблон"),open);
         }
-        const auto linkAsset=[](QDomElement& root,const QString& value,const QString& type){
-            if (value.isEmpty()) return;
-            auto markup=root.ownerDocument();
-            auto head=root.firstChildElement("head");
-            if (head.isNull()) {
-                head=markup.createElement("head");
-                root.insertBefore(head,root.firstChild());
-            }
-            auto link=markup.createElement("link");
-            link.setAttribute("type",type);
-            link.setAttribute("href",value);
-            head.appendChild(link);
-        };
-        input(tr("Подключить стиль"),{},"stylesheet",[linkAsset](QDomElement& document,const QString& file){
-            linkAsset(document,file,"text/rcss");
+        auto* styleBrowse=new QPushButton(tr("Подключить файл стилей…"),this);
+        connect(styleBrowse,&QPushButton::clicked,this,[this]{ chooseUiLink("text/rcss"); });
+        fields_->addRow(styleBrowse);
+        auto* templateBrowse=new QPushButton(tr("Подключить шаблон…"),this);
+        connect(templateBrowse,&QPushButton::clicked,this,[this]{ chooseUiLink("text/template"); });
+        fields_->addRow(templateBrowse);
+        input(tr("Путь к стилям"),{},"stylesheet",[](QDomElement& document,const QString& file){
+            linkUiAsset(document,file,"text/rcss");
         },"style.rcss");
-        input(tr("Подключить шаблон"),{},"template",[linkAsset](QDomElement& document,const QString& file){
-            linkAsset(document,file,"text/template");
+        input(tr("Путь к шаблону"),{},"template",[](QDomElement& document,const QString& file){
+            linkUiAsset(document,file,"text/template");
         },"panel.rml");
         return;
     }
@@ -847,17 +1146,16 @@ void UiEditor::inspect() {
     const auto tag=element.tagName();
     const auto id=element.attribute("id");
     attribute(tr("ID"),"id");
-    attribute(tr("Классы"),"class");
     attribute(tr("Условие показа"),"data-if");
     attribute(tr("Язык текста"),"lang");
     attribute(tr("Направление текста"),"dir");
-    if (tag=="body" || tag=="p" || tag=="span" || tag=="label" || tag=="button" || tag=="input" || tag=="div") {
+    if (tag=="body" || tag=="p" || tag=="h1" || tag=="span" || tag=="label" || tag=="button" || tag=="input" || tag=="div") {
         auto* fonts=new QPushButton(tr("Выбрать шрифт проекта…"),this);
         fonts->setObjectName("uiSelectFont");
         connect(fonts,&QPushButton::clicked,this,[this,path=selection_]{ selectProjectFont(path); });
         fields_->addRow(fonts);
     }
-    if (tag=="p" || tag=="span" || tag=="label" || tag=="button") {
+    if (tag=="p" || tag=="h1" || tag=="span" || tag=="label" || tag=="button") {
         if (element.firstChildElement().isNull()) {
             input(tr("Текст"),element.text(),"text",[](QDomElement& part,const QString& value){
                 while (!part.firstChild().isNull()) part.removeChild(part.firstChild());
@@ -879,26 +1177,23 @@ void UiEditor::inspect() {
         attribute(tr("Максимум"),"max");
         attribute(tr("Привязка значения"),"data-attr-value");
     }
-    if (tag=="template") attribute(tr("Шаблон"),"src");
+    if (tag=="template") {
+        attribute(tr("Имя шаблона"),"src");
+        auto* pick=new QPushButton(tr("Подключить и выбрать шаблон…"),this);
+        connect(pick,&QPushButton::clicked,this,[this,path=selection_]{ chooseUiLink("text/template",path); });
+        fields_->addRow(pick);
+    }
 
     if (preview_ && !id.isEmpty()) {
         if (const auto bounds=preview_->ui.bounds(id.toStdString()))
             fields_->addRow(tr("Размер в предпросмотре"),
                 new QLabel(QString("%1 × %2 px").arg(bounds->w,0,'f',0).arg(bounds->h,0,'f',0),this));
     }
+    inspectComponents(element);
+    inspectFlex(element);
     const auto styles={
-        std::pair{"Раскладка","display"},std::pair{"Направление","flex-direction"},std::pair{"Перенос элементов","flex-wrap"},
-        std::pair{"Интервал","gap"},std::pair{"Вдоль оси","justify-content"},std::pair{"Поперёк оси","align-items"},
-        std::pair{"Ширина","width"},std::pair{"Высота","height"},std::pair{"Мин. ширина","min-width"},std::pair{"Макс. ширина","max-width"},
-        std::pair{"Мин. высота","min-height"},std::pair{"Макс. высота","max-height"},
-        std::pair{"Внешние отступы","margin"},std::pair{"Внутренние отступы","padding"},
-        std::pair{"Переполнение X","overflow-x"},std::pair{"Переполнение Y","overflow-y"},std::pair{"Позиция","position"},
-        std::pair{"Цвет текста","color"},std::pair{"Фон","background-color"},std::pair{"Изображение и масштабирование","decorator"},
-        std::pair{"Цвет изображения","image-color"},std::pair{"Рамка","border"},
-        std::pair{"Скругление","border-radius"},std::pair{"Шрифт","font-family"},std::pair{"Размер текста","font-size"},
-        std::pair{"Начертание","font-style"},std::pair{"Насыщенность","font-weight"},
-        std::pair{"Межстрочный интервал","line-height"},std::pair{"Межбуквенный интервал","letter-spacing"},
-        std::pair{"Выравнивание текста","text-align"},std::pair{"Перенос текста","white-space"},std::pair{"Прозрачность","opacity"}
+        std::pair{"Фон","background-color"},std::pair{"Декоратор RCSS","decorator"},std::pair{"Рамка","border"},
+        std::pair{"Скругление","border-radius"},std::pair{"Прозрачность","opacity"}
     };
     for (const auto& [label,name] : styles) {
         const auto local=styleValue(element,name);
@@ -914,13 +1209,532 @@ void UiEditor::inspect() {
     }
 }
 
+QFormLayout* UiEditor::componentForm(const QString& name,const QString& id,std::function<void()> remove) {
+    auto* card=new QFrame;
+    card->setObjectName("inspectorCard");
+    card->setProperty("uiComponent",id);
+    auto* rows=new QVBoxLayout(card);
+    rows->setContentsMargins(2,2,2,2);
+    rows->setSpacing(1);
+    auto* bar=new QWidget(card);
+    bar->setObjectName("inspectorSectionHeader");
+    auto* header=new QHBoxLayout(bar);
+    header->setContentsMargins(0,0,2,0);
+    auto* disclosure=new InspectorDisclosure(name,id,bar);
+    disclosure->setChecked(true);
+    disclosure->setObjectName("ui.component."+id);
+    header->addWidget(disclosure,1);
+    if (remove) {
+        auto* button=new QPushButton(QStringLiteral("×"),bar);
+        button->setObjectName(id=="flex"?"ui.removeFlex":"ui.removeComponent."+id);
+        button->setAccessibleName(tr("Удалить %1").arg(name));
+        button->setProperty("inspectorRole","sectionMenu");
+        connect(button,&QPushButton::clicked,this,std::move(remove));
+        header->addWidget(button);
+    }
+    rows->addWidget(bar);
+    auto* content=new QWidget(card);
+    auto* form=new QFormLayout(content);
+    form->setContentsMargins(6,4,6,6);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    rows->addWidget(content);
+    connect(disclosure,&QPushButton::toggled,content,&QWidget::setVisible);
+    fields_->addRow(card);
+    return form;
+}
+
+void UiEditor::editComponent(const QString& path,const std::function<void(QDomElement&)>& edit) {
+    if (!syncDocument()) return;
+    auto target=elementAt(markup_,path);
+    if (target.isNull()) return;
+    edit(target);
+    commit();
+}
+
+void UiEditor::inspectComponents(const QDomElement& element) {
+    const auto path=selection_;
+    const auto tag=element.tagName();
+    const auto edit=[this,path](const QString& name,const QString& value,bool style){
+        editComponent(path,[&](QDomElement& target){
+            if (style) setInlineStyle(target,name,value);
+            else if (name=="data-cn-image") target.setAttribute(name,value);
+            else setXmlAttribute(target,name,value);
+        });
+    };
+    const auto entry=[&](QFormLayout* form,const QString& label,const QString& key,
+                         bool style=false,const QString& hint=QString{}) {
+        auto* field=new QLineEdit(style?styleValue(element,key):element.attribute(key));
+        field->setObjectName("ui.componentField."+key);
+        field->setAccessibleName(label);
+        field->setPlaceholderText(hint);
+        connect(field,&QLineEdit::editingFinished,this,[field,key,style,edit]{
+            if (field->isModified()) edit(key,field->text(),style);
+        });
+        form->addRow(label,field);
+        return field;
+    };
+    using Options=std::initializer_list<std::pair<QString,const char*>>;
+    const auto choice=[&](QFormLayout* form,const QString& label,const QString& key,
+                          Options options,bool style=false) {
+        auto* field=new InspectorChoice;
+        field->setObjectName("ui.componentField."+key);
+        field->setAccessibleName(label);
+        for (const auto& [title,value] : options) field->addItem(title,QString::fromLatin1(value));
+        field->setCurrentIndex(std::max(0,field->findData(style?effectiveStyle(element,key.toLatin1().constData()):element.attribute(key))));
+        connect(field,&QComboBox::activated,this,[field,key,style,edit](int index){
+            edit(key,field->itemData(index).toString(),style);
+        });
+        form->addRow(label,field);
+    };
+    const bool text=tag=="p" || tag=="h1" || tag=="span" || tag=="label" || tag=="button";
+    if (text) {
+        auto* form=componentForm(tr("Текст"),"text");
+        choice(form,tr("По горизонтали"),legacy_?"align":"text-align",
+               {{tr("По умолчанию"),""},{tr("Влево"),"left"},{tr("По центру"),"center"},{tr("Вправо"),"right"}},!legacy_);
+        if (!legacy_) {
+            choice(form,tr("По вертикали"),"data-cn-text-vertical",
+                   {{tr("По умолчанию"),""},{tr("Сверху"),"start"},{tr("По центру"),"center"},{tr("Снизу"),"end"}});
+            choice(form,tr("Перенос"),"white-space",{{tr("По умолчанию"),""},{tr("Переносить"),"normal"},
+                   {tr("Одна строка"),"nowrap"},{tr("Сохранять переносы"),"pre-wrap"}},true);
+            choice(form,tr("Переполнение"),"data-cn-text-overflow",
+                   {{tr("По умолчанию"),""},{tr("Многоточие"),"ellipsis"}});
+            entry(form,tr("Шрифт"),"font-family",true);
+            entry(form,tr("Размер"),"font-size",true,"18dp");
+            entry(form,tr("Цвет"),"color",true,"#FFFFFF");
+            choice(form,tr("Начертание"),"font-style",{{tr("По умолчанию"),""},{tr("Обычное"),"normal"},{tr("Курсив"),"italic"}},true);
+            entry(form,tr("Насыщенность"),"font-weight",true,"400");
+            entry(form,tr("Межстрочный интервал"),"line-height",true,"1.2");
+            entry(form,tr("Межбуквенный интервал"),"letter-spacing",true,"0dp");
+        }
+    }
+    if (legacy_ || tag=="template") return;
+    if (tag!="body") {
+        auto* layout=componentForm(tr("Размер и положение"),"layout");
+        choice(layout,tr("Позиция"),"position",{{tr("В потоке"),""},{tr("Относительная"),"relative"},
+               {tr("От краёв родителя"),"absolute"},{tr("От краёв Canvas"),"fixed"}},true);
+        const auto position=effectiveStyle(element,"position");
+        if (position=="absolute" || position=="fixed" || position=="relative") {
+            for (const auto& [label,key] : {std::pair{tr("Сверху"),"top"},std::pair{tr("Справа"),"right"},
+                 std::pair{tr("Снизу"),"bottom"},std::pair{tr("Слева"),"left"}})
+                entry(layout,label,key,true,tr("auto, 16dp или 10%"));
+            if (position=="absolute") {
+                auto* anchorParent=new QPushButton(tr("Привязать к прямому родителю"),this);
+                connect(anchorParent,&QPushButton::clicked,this,[this,path]{
+                    editComponent(path,[](QDomElement& target){
+                        auto parent=target.parentNode().toElement();
+                        if (!parent.isNull() && styleValue(parent,"position").isEmpty())
+                            setInlineStyle(parent,"position","relative");
+                    });
+                });
+                layout->addRow(anchorParent);
+            }
+        }
+        for (const auto& [label,key] : {std::pair{tr("Ширина"),"width"},std::pair{tr("Высота"),"height"},
+             std::pair{tr("Мин. ширина"),"min-width"},std::pair{tr("Макс. ширина"),"max-width"},
+             std::pair{tr("Мин. высота"),"min-height"},std::pair{tr("Макс. высота"),"max-height"},
+             std::pair{tr("Внешние отступы"),"margin"},std::pair{tr("Внутренние отступы"),"padding"},
+             std::pair{tr("Порядок слоёв"),"z-index"}})
+            entry(layout,label,key,true,(QString(key)=="z-index")?"0":tr("auto, 120dp или 50%"));
+    }
+    const bool grid=element.hasAttribute("data-cn-columns");
+    const bool scroll=element.hasAttribute("data-cn-scroll") || !effectiveStyle(element,"overflow-x").isEmpty() ||
+        !effectiveStyle(element,"overflow-y").isEmpty();
+    if (grid) {
+        auto* form=componentForm(tr("Сетка"),"grid",[this,path]{
+            editComponent(path,[](QDomElement& target){ target.removeAttribute("data-cn-columns"); });
+        });
+        auto* columns=new QSpinBox;
+        columns->setObjectName("ui.componentField.data-cn-columns");
+        columns->setRange(1,64);
+        columns->setValue(element.attribute("data-cn-columns").toInt());
+        connect(columns,&QSpinBox::editingFinished,this,[columns,edit]{ edit("data-cn-columns",columns->text(),false); });
+        form->addRow(tr("Столбцы"),columns);
+        entry(form,tr("Промежуток по X"),"column-gap",true,"0dp");
+        entry(form,tr("Промежуток по Y"),"row-gap",true,"0dp");
+    }
+    if (scroll) {
+        auto* form=componentForm(tr("Прокрутка и обрезка"),"scroll",[this,path]{
+            editComponent(path,[](QDomElement& target){
+                target.removeAttribute("data-cn-scroll");
+                setInlineStyle(target,"overflow-x",{});
+                setInlineStyle(target,"overflow-y",{});
+            });
+        });
+        for (const auto& [label,key] : {std::pair{tr("По X"),"overflow-x"},std::pair{tr("По Y"),"overflow-y"}})
+            choice(form,label,key,{{tr("По умолчанию"),""},{tr("Показывать вне рамки"),"visible"},
+                {tr("Обрезать"),"hidden"},{tr("Прокручивать при переполнении"),"auto"},{tr("Всегда прокручивать"),"scroll"}},true);
+    }
+    if (element.hasAttribute("data-for")) {
+        auto* form=componentForm(tr("Повторять из списка"),"repeat",[this,path]{
+            editComponent(path,[](QDomElement& target){ target.removeAttribute("data-for"); });
+        });
+        entry(form,tr("Запись и источник"),"data-for",false,"row : rows");
+        entry(form,tr("ID из записи"),"data-attr-id",false,"row.id");
+        entry(form,tr("Действие из записи"),"data-attr-data-action",false,"row.action");
+        entry(form,tr("Привязка клика"),"data-event-click",false,"inventory_slot(row.index)");
+        entry(form,tr("Изображение из записи"),"data-attr-src",false,"row.image");
+    }
+    auto* styles=componentForm(tr("Общие стили"),"styles");
+    entry(styles,tr("Классы"),"class",false,tr("Например: panel primary"));
+    auto* linkStyle=new QPushButton(tr("Подключить файл стилей…"),this);
+    connect(linkStyle,&QPushButton::clicked,this,[this]{ chooseUiLink("text/rcss"); });
+    styles->addRow(linkStyle);
+    if (element.hasAttribute("data-cn-states")) {
+        auto* form=componentForm(tr("Состояния"),"states",[this,path]{
+            editComponent(path,[](QDomElement& target){
+                target.removeAttribute("data-cn-states");
+                for (const auto* key : {"normal","hover","active","focus","disabled","selected"})
+                    target.removeAttribute(QString("data-cn-state-")+key);
+            });
+        });
+        auto* state=new InspectorChoice;
+        state->setObjectName("ui.editVisualState");
+        for (const auto& [label,key] : {std::pair{tr("Обычное"),"normal"},std::pair{tr("Наведение"),"hover"},
+             std::pair{tr("Нажатие"),"active"},std::pair{tr("Фокус"),"focus"},
+             std::pair{tr("Выбран"),"selected"},std::pair{tr("Недоступен"),"disabled"}})
+            state->addItem(label,key);
+        state->setCurrentIndex(std::max(0,state->findData(editState_)));
+        connect(state,&QComboBox::activated,this,[this,state](int index){
+            editState_=state->itemData(index).toString();
+            const auto code=editState_=="normal"?QString{}:editState_;
+            state_->setCurrentIndex(std::max(0,state_->findData(code)));
+            QTimer::singleShot(0,this,[this]{ inspect(); });
+        });
+        form->addRow(tr("Редактировать"),state);
+        const auto key="data-cn-state-"+editState_;
+        for (const auto& [label,property] : {std::pair{tr("Фон"),"background-color"},std::pair{tr("Цвет текста"),"color"},
+             std::pair{tr("Цвет изображения"),"image-color"},std::pair{tr("Рамка"),"border-color"},
+             std::pair{tr("Прозрачность"),"opacity"},std::pair{tr("Трансформация"),"transform"}}) {
+            auto* field=new QLineEdit(declarationValue(element.attribute(key),property));
+            field->setObjectName("ui.stateField."+QString::fromLatin1(property));
+            field->setAccessibleName(label);
+            if (editState_=="normal") field->setPlaceholderText(effectiveStyle(element,property));
+            connect(field,&QLineEdit::editingFinished,this,[this,field,path,key,property]{
+                if (!field->isModified()) return;
+                editComponent(path,[&](QDomElement& target){
+                    setXmlAttribute(target,key,changeDeclaration(target.attribute(key),property,field->text()));
+                });
+            });
+            form->addRow(label,field);
+        }
+        if (tag=="button" || tag=="input") {
+            auto* disabled=new QCheckBox(tr("Недоступен с начала"),this);
+            disabled->setChecked(element.hasAttribute("disabled"));
+            connect(disabled,&QCheckBox::toggled,this,[this,path](bool checked){
+                editComponent(path,[checked](QDomElement& target){
+                    if (checked) target.setAttribute("disabled","disabled");
+                    else target.removeAttribute("disabled");
+                });
+            });
+            form->addRow(disabled);
+        }
+        auto* selected=new QCheckBox(tr("Выбран с начала"),this);
+        selected->setChecked(element.attribute("aria-selected")=="true");
+        connect(selected,&QCheckBox::toggled,this,[edit](bool checked){ edit("aria-selected",checked?"true":"",false); });
+        form->addRow(selected);
+    }
+    const bool transitions=element.hasAttribute("data-cn-transition-ms");
+    if (transitions) {
+        auto* form=componentForm(tr("Переходы"),"transitions",[this,path]{
+            editComponent(path,[](QDomElement& target){
+                target.removeAttribute("data-cn-transition-ms");
+                target.removeAttribute("data-cn-transition-easing");
+                target.removeAttribute("data-cn-visible-if");
+            });
+        });
+        auto* ms=new QSpinBox;
+        ms->setRange(0,10000);
+        ms->setSuffix(tr(" мс"));
+        ms->setValue(element.attribute("data-cn-transition-ms").toInt());
+        connect(ms,&QSpinBox::editingFinished,this,[ms,edit]{ edit("data-cn-transition-ms",QString::number(ms->value()),false); });
+        form->addRow(tr("Длительность"),ms);
+        entry(form,tr("Плавно показывать, если"),"data-cn-visible-if",false,tr("Условие, например can_resume"));
+        choice(form,tr("Кривая"),"data-cn-transition-easing",{{tr("Плавное завершение"),"quadratic-out"},
+               {tr("Равномерная"),"linear"},{tr("Мягкое начало и конец"),"quadratic-in-out"},
+               {tr("Быстрое начало"),"cubic-out"},{tr("Выраженное ускорение и замедление"),"cubic-in-out"}});
+    }
+    const bool image=element.hasAttribute("data-cn-image");
+    const bool slices=element.hasAttribute("data-cn-slices");
+    if (image || tag=="img") {
+        auto* form=componentForm(tr("Изображение"),"image",image?std::function<void()>{[this,path]{
+            editComponent(path,[](QDomElement& target){
+                for (const auto* key : {"data-cn-image","data-cn-image-mode","data-cn-sampling","data-cn-region",
+                                        "data-cn-slices","data-cn-tint"})
+                    target.removeAttribute(key);
+            });
+        }}:std::function<void()>{});
+        const QString key=image?"data-cn-image":"src";
+        if (image) entry(form,tr("Файл"),key);
+        auto* browse=new QPushButton(tr("Выбрать изображение…"),this);
+        connect(browse,&QPushButton::clicked,this,[this,key,edit]{
+            const auto directory=QString::fromStdU16String((root_/"Assets").u16string());
+            const auto selected=QFileDialog::getOpenFileName(this,tr("Изображение"),directory,
+                tr("PNG (*.png)"));
+            if (selected.isEmpty()) return;
+            const fs::path file(selected.toStdU16String());
+            if (!containsPath(root_/"Assets",file)) return;
+            edit(key,QString::fromStdU16String(fs::relative(file,root_).generic_u16string()),false);
+        });
+        form->addRow(browse);
+        if (image && !slices)
+            choice(form,tr("Заполнение"),"data-cn-image-mode",{{tr("Растянуть"),"stretch"},{tr("Вместить"),"fit"},
+                   {tr("Заполнить с обрезкой"),"fill"},{tr("Повторять"),"tile"}});
+        if (image) {
+            entry(form,tr("Фрагмент атласа"),"data-cn-region",false,tr("X Y ширина высота, в пикселях"));
+            choice(form,tr("Фильтрация"),"data-cn-sampling",{{tr("Линейная"),"linear"},{tr("Ближайший пиксель"),"nearest"}});
+        }
+        entry(form,tr("Умножение цвета"),image?"data-cn-tint":"image-color",!image,"#FFFFFFFF");
+    }
+    if (slices) {
+        auto* form=componentForm(tr("9-slice"),"nineSlice",[this,path]{
+            editComponent(path,[](QDomElement& target){ target.removeAttribute("data-cn-slices"); });
+        });
+        constexpr auto key="data-cn-slices";
+        const auto sides=element.attribute(key).simplified().split(' ');
+        const QStringList labels{tr("Сверху"),tr("Справа"),tr("Снизу"),tr("Слева")};
+        for (int i=0;i<4;++i) {
+            auto* field=new QSpinBox;
+            field->setObjectName("ui.nineSlice."+QString::number(i));
+            field->setRange(0,16384);
+            field->setSuffix(" px");
+            field->setValue(sides.value(i).toInt());
+            connect(field,&QSpinBox::editingFinished,this,[field,path,i,key,this]{
+                editComponent(path,[&](QDomElement& target){
+                    const auto previous=target.attribute(key).simplified().split(' ');
+                    QStringList next;
+                    for (int side=0;side<4;++side)
+                        next.append(QString::number(side==i?field->value():previous.value(side).toInt()));
+                    target.setAttribute(key,next.join(' '));
+                });
+            });
+            form->addRow(labels[i],field);
+        }
+    }
+    const bool blur=element.hasAttribute("data-cn-blur-radius");
+    if (blur) {
+        auto* form=componentForm(tr("Размытие"),"blur",[this,path]{
+            editComponent(path,[](QDomElement& target){
+                target.removeAttribute("data-cn-blur-radius");
+                target.removeAttribute("data-cn-blur-mode");
+            });
+        });
+        choice(form,tr("Область"),"data-cn-blur-mode",{{tr("Слой под элементом"),"backdrop"},
+            {tr("Сам элемент и его содержимое"),"content"}});
+        auto* radius=new QDoubleSpinBox;
+        radius->setObjectName("ui.componentField.data-cn-blur-radius");
+        radius->setRange(0,48);
+        radius->setDecimals(1);
+        radius->setSuffix(" dp");
+        radius->setValue(element.attribute("data-cn-blur-radius").toDouble());
+        connect(radius,&QDoubleSpinBox::editingFinished,this,[radius,edit]{
+            edit("data-cn-blur-radius",QString::number(radius->value(),'f',1),false);
+        });
+        form->addRow(tr("Радиус"),radius);
+    }
+    auto* add=new QPushButton(tr("Добавить компонент"),this);
+    add->setObjectName("ui.addComponent");
+    auto* menu=new QMenu(add);
+    add->setMenu(menu);
+    const auto addComponent=[&](const QString& name,std::function<void(QDomElement&)> change) {
+        menu->addAction(name,this,[this,path,change]{ editComponent(path,change); });
+    };
+    if (tag!="img" && !image) addComponent(tr("Изображение"),[](QDomElement& target){
+        target.setAttribute("data-cn-image","");
+    });
+    if (tag!="img" && !slices) addComponent(tr("9-slice"),[](QDomElement& target){
+        if (!target.hasAttribute("data-cn-image")) target.setAttribute("data-cn-image","");
+        target.setAttribute("data-cn-slices","4 4 4 4");
+    });
+    if (!grid && acceptsChild(element,false)) addComponent(tr("Сетка"),[](QDomElement& target){
+        target.setAttribute("data-cn-columns","3");
+    });
+    if (!scroll && acceptsChild(element,false)) addComponent(tr("Прокрутка и обрезка"),[](QDomElement& target){
+        target.setAttribute("data-cn-scroll","true");
+        setInlineStyle(target,"overflow-y","auto");
+        setInlineStyle(target,"max-height","200dp");
+    });
+    if (!element.hasAttribute("data-for") && tag!="body") addComponent(tr("Повторять из списка"),[](QDomElement& target){
+        auto body=target.ownerDocument().documentElement().firstChildElement("body");
+        if (!body.hasAttribute("data-model")) body.setAttribute("data-model","ui");
+        target.setAttribute("data-for","row : rows");
+    });
+    if (!blur) addComponent(tr("Размытие"),[](QDomElement& target){
+        target.setAttribute("data-cn-blur-radius","4");
+        target.setAttribute("data-cn-blur-mode","backdrop");
+    });
+    if (!element.hasAttribute("data-cn-states")) addComponent(tr("Состояния"),[](QDomElement& target){
+        target.setAttribute("data-cn-states","true");
+    });
+    if (!transitions) addComponent(tr("Переходы"),[](QDomElement& target){
+        target.setAttribute("data-cn-transition-ms","180");
+    });
+    if (acceptsChild(element,false) && !grid && flexDirection(element).isEmpty()) {
+        auto* flex=menu->addAction(tr("Flex"),this,[this,path]{ setFlexComponent(path,true); });
+        flex->setObjectName("ui.addFlex");
+    }
+    if (!menu->isEmpty()) fields_->addRow(add);
+    else delete add;
+}
+
+QString UiEditor::effectiveStyle(const QDomElement& element,const char* key) const {
+    const auto local=styleValue(element,QString::fromLatin1(key));
+    if (!local.isEmpty() || !preview_) return local;
+    const auto id=element.attribute("id").toStdString();
+    if (!id.empty()) if (const auto property=preview_->ui.property(id,key)) return string(property->value);
+    return {};
+}
+
+QString UiEditor::flexDirection(const QDomElement& element) const {
+    if (element.isNull()) return {};
+    if (legacy_) {
+        const auto mode=element.attribute("layout");
+        if (mode=="column") return "column";
+        return mode=="flex"?element.attribute("direction","row"):QString{};
+    }
+    if (element.hasAttribute("data-cn-columns") || effectiveStyle(element,"display")!="flex") return {};
+    const auto direction=effectiveStyle(element,"flex-direction");
+    return direction.isEmpty()?QString("row"):direction;
+}
+
+void UiEditor::setFlexComponent(const QString& path,bool enabled) {
+    if (!syncDocument()) return;
+    auto element=elementAt(markup_,path);
+    if (element.isNull()) return;
+    if (legacy_ && enabled) {
+        element.setAttribute("layout","flex");
+        element.setAttribute("direction","column");
+        for (auto child=element.firstChildElement();!child.isNull();child=child.nextSiblingElement()) {
+            if (child.attribute("space")=="parent") continue;
+            child.setAttribute("space","parent");
+            child.removeAttribute("x");
+            child.removeAttribute("y");
+        }
+    } else if (legacy_) {
+        const auto layout=interfaceElements(documentSource_.toStdString(),path_);
+        const auto origin=legacyPosition(element,layout,true);
+        for (auto child=element.firstChildElement();!child.isNull();child=child.nextSiblingElement()) {
+            const auto* item=legacyElement(child,layout);
+            if (!item) continue;
+            child.setAttribute("space","parent");
+            child.setAttribute("x",QString::number(item->bounds[0]-origin.x(),'g',9));
+            child.setAttribute("y",QString::number(item->bounds[1]-origin.y(),'g',9));
+            child.setAttribute("width",QString::number(item->bounds[2],'g',9));
+            child.setAttribute("height",QString::number(item->bounds[3],'g',9));
+        }
+        for (const auto* key : {"layout","direction","gap","justify","align-items"}) element.removeAttribute(key);
+    } else if (enabled) {
+        setInlineStyle(element,"display","flex");
+        if (styleValue(element,"flex-direction").isEmpty()) setInlineStyle(element,"flex-direction","column");
+    } else {
+        setInlineStyle(element,"display","block");
+    }
+    commit();
+}
+
+void UiEditor::inspectFlex(const QDomElement& element) {
+    const auto direction=flexDirection(element);
+    const auto parent=element.parentNode().toElement();
+    const auto parentDirection=flexDirection(parent);
+    const auto tag=element.tagName();
+    const auto makeComponent=[&](const QString& name,const QString& id,bool removable) {
+        return componentForm(name,id,removable?std::function<void()>{[this,path=selection_]{
+            setFlexComponent(path,false);
+        }}:std::function<void()>{});
+    };
+    const auto edit=[this,path=selection_](const QString& legacyKey,const QString& cssKey,const QString& value,bool container) {
+        if (!syncDocument()) return;
+        auto target=elementAt(markup_,path);
+        if (target.isNull()) return;
+        if (legacy_) {
+            if (container && target.attribute("layout")=="column") {
+                target.setAttribute("layout","flex");
+                target.setAttribute("direction","column");
+            }
+            setXmlAttribute(target,legacyKey,value);
+        } else setInlineStyle(target,cssKey,value);
+        commit();
+    };
+    const auto valueFor=[&](const char* legacyKey,const char* cssKey,const QString& fallback) {
+        const auto value=legacy_?element.attribute(legacyKey):effectiveStyle(element,cssKey);
+        return value.isEmpty()?fallback:value;
+    };
+    using Options=std::initializer_list<std::pair<QString,const char*>>;
+    const auto choice=[&](QFormLayout* form,const QString& label,const char* legacyKey,const char* cssKey,
+                          Options options,const QString& fallback,bool container) {
+        auto* field=new InspectorChoice;
+        field->setObjectName(QStringLiteral("ui.flex.")+QString::fromLatin1(cssKey));
+        field->setAccessibleName(label);
+        for (const auto& [title,value] : options) field->addItem(title,QString::fromLatin1(value));
+        field->setCurrentIndex(std::max(0,field->findData(valueFor(legacyKey,cssKey,fallback))));
+        connect(field,&QComboBox::activated,this,[field,edit,legacyKey,cssKey,container](int index){
+            edit(QString::fromLatin1(legacyKey),QString::fromLatin1(cssKey),field->itemData(index).toString(),container);
+        });
+        form->addRow(label,field);
+    };
+    const auto entry=[&](QFormLayout* form,const QString& label,const char* legacyKey,const char* cssKey,
+                         const QString& fallback,bool container) {
+        auto* field=new QLineEdit;
+        field->setObjectName(QStringLiteral("ui.flex.")+QString::fromLatin1(cssKey));
+        field->setAccessibleName(label);
+        const auto local=legacy_?element.attribute(legacyKey):styleValue(element,QString::fromLatin1(cssKey));
+        field->setText(local);
+        field->setPlaceholderText(valueFor(legacyKey,cssKey,fallback));
+        connect(field,&QLineEdit::editingFinished,this,[field,edit,legacyKey,cssKey,container]{
+            if (field->isModified()) edit(QString::fromLatin1(legacyKey),QString::fromLatin1(cssKey),field->text(),container);
+        });
+        form->addRow(label,field);
+    };
+    if (!direction.isEmpty()) {
+        auto* form=makeComponent(tr("Flex"),"flex",true);
+        if (legacy_)
+            choice(form,tr("Направление"),"direction","flex-direction",{{tr("Строка"),"row"},{tr("Столбец"),"column"}},direction,true);
+        else
+            choice(form,tr("Направление"),"direction","flex-direction",{{tr("Строка"),"row"},{tr("Столбец"),"column"},
+                {tr("Строка в обратном порядке"),"row-reverse"},{tr("Столбец в обратном порядке"),"column-reverse"}},direction,true);
+        entry(form,tr("Интервал"),"gap","gap",legacy_?QString("0"):QString("0px"),true);
+        choice(form,tr("Вдоль оси"),"justify","justify-content",{{tr("К началу"),"flex-start"},{tr("По центру"),"center"},
+            {tr("К концу"),"flex-end"},{tr("Равные интервалы между"),"space-between"},
+            {tr("Половина интервала по краям"),"space-around"},{tr("Равные интервалы везде"),"space-evenly"}},"flex-start",true);
+        if (legacy_)
+            choice(form,tr("Поперёк оси"),"align-items","align-items",{{tr("К началу"),"flex-start"},{tr("По центру"),"center"},
+                {tr("К концу"),"flex-end"},{tr("Растянуть"),"stretch"}},"flex-start",true);
+        else {
+            choice(form,tr("Поперёк оси"),"align-items","align-items",{{tr("Растянуть"),"stretch"},{tr("К началу"),"flex-start"},
+                {tr("По центру"),"center"},{tr("К концу"),"flex-end"},{tr("По базовой линии"),"baseline"}},"stretch",true);
+            choice(form,tr("Перенос"),"wrap","flex-wrap",{{tr("Без переноса"),"nowrap"},{tr("Переносить"),"wrap"},
+                {tr("Переносить в обратном порядке"),"wrap-reverse"}},"nowrap",true);
+        }
+    } else if (legacy_ && (tag=="div" || tag=="button")) {
+        auto* add=new QPushButton(tr("Добавить компонент"));
+        add->setObjectName("ui.addComponent");
+        auto* menu=new QMenu(add);
+        auto* flex=menu->addAction(tr("Flex"),this,[this,path=selection_]{ setFlexComponent(path,true); });
+        flex->setObjectName("ui.addFlex");
+        add->setMenu(menu);
+        fields_->addRow(add);
+    }
+    if (!parentDirection.isEmpty()) {
+        auto* form=makeComponent(tr("Элемент Flex"),"flexItem",false);
+        entry(form,tr("Базовый размер"),"basis","flex-basis","auto",false);
+        const auto axis=parentDirection=="column"?"height":"width";
+        const bool fills=legacy_ && element.attribute(axis)=="fill";
+        entry(form,tr("Расширение"),"grow","flex-grow",fills?QString("1"):QString("0"),false);
+        entry(form,tr("Сжатие"),"shrink","flex-shrink","1",false);
+        choice(form,tr("Поперёк оси"),"align-self","align-self",{{tr("Как у группы"),"auto"},{tr("К началу"),"flex-start"},
+            {tr("По центру"),"center"},{tr("К концу"),"flex-end"},{tr("Растянуть"),"stretch"}},"auto",false);
+    }
+}
+
 QDomElement UiEditor::selected() const { return elementAt(markup_,selection_); }
 
 void UiEditor::commit() {
     if (!valid_) return;
     const auto text=markup_.toString(2);
+    if (text==documentSource_) return;
     try {
-        uiDocument(path_,text.toStdString());
+        if (legacy_) interfaceElements(text.toStdString(),path_);
+        else uiDocument(path_,text.toStdString());
     } catch (const std::exception& error) {
         showError(QString::fromUtf8(error.what()));
         const auto original=source_->toPlainText();
@@ -932,32 +1746,77 @@ void UiEditor::commit() {
     cursor.select(QTextCursor::Document);
     cursor.insertText(text);
     cursor.endEditBlock();
+    documentSource_=text;
     rebuildTree();
     refresh();
 }
 
 void UiEditor::addElement(const QString& kind) {
-    if (!valid_) return;
+    if (!syncDocument()) return;
+    const auto childTag=kind=="Label"?"p":kind=="Image" && legacy_?"img":kind=="Button"?"button":
+        kind=="Progress Bar"?"progress":kind=="Template"?"template":"div";
     auto parent=selected();
     if (parent.tagName()=="rml") parent=parent.firstChildElement("body");
-    else if (parent.tagName()!="div" && parent.tagName()!="body") parent=parent.parentNode().toElement();
+    while (!parent.isNull() && !acceptsChild(parent,interactiveTag(childTag))) parent=parent.parentNode().toElement();
     if (parent.isNull()) return;
-    const auto tag=kind=="Label"?"p":kind=="Image"?"img":kind=="Button"?"button":
-        kind=="Progress Bar"?"progress":kind=="Template"?"template":"div";
-    auto element=markup_.createElement(tag);
+    const bool buttonLabel=parent.tagName()=="button" && kind=="Label";
+    auto element=markup_.createElement(buttonLabel && !legacy_?"span":childTag);
     const auto prefix=kind.toLower().replace(' ','-');
     QString id;
-    const auto all=markup_.elementsByTagName("*");
+    QSet<QString> ids;
+    visitElements(markup_.documentElement(),[&](const QDomElement& node){ ids.insert(node.attribute("id")); });
     for (int number=1;;++number) {
         id=prefix+QString::number(number);
-        bool duplicate=false;
-        for (int i=0;i<all.size();++i) if (all.at(i).toElement().attribute("id")==id) { duplicate=true; break; }
-        if (!duplicate) break;
+        if (!ids.contains(id)) break;
     }
     element.setAttribute("id",id);
-    if (kind=="Container") element.setAttribute("style","display: flex; flex-direction: column; min-height: 24dp;");
-    if (kind=="Scroll View") element.setAttribute("style","overflow-y: auto; max-height: 200dp; min-height: 24dp;");
-    if (kind=="Label" || kind=="Button") element.appendChild(markup_.createTextNode(tr("Текст")));
+    if (legacy_) {
+        const auto direction=flexDirection(parent);
+        element.setAttribute("x",buttonLabel || !direction.isEmpty()?"0":"16");
+        if (direction!="column") element.setAttribute("y",buttonLabel || !direction.isEmpty()?"0":"16");
+        element.setAttribute("width",buttonLabel || direction=="column"?"fill":"120");
+        element.setAttribute("height",buttonLabel?"fill":"28");
+        if (parent.tagName()!="body") element.setAttribute("space","parent");
+        if (buttonLabel) {
+            if (!parent.hasAttribute("padding") && parent.firstChildElement().isNull()) parent.setAttribute("padding","5 2 0");
+            element.setAttribute("align","center");
+        }
+        if (kind=="Container") element.setAttribute("background","#1E151EED");
+    } else if (kind=="Container") element.setAttribute("style","min-height: 24dp;");
+    if (kind=="Image" && !legacy_) {
+        element.setAttribute("data-cn-image","");
+        element.setAttribute("style","width: 96dp; height: 64dp; pointer-events: none;");
+    }
+    if (kind=="Grid") element.setAttribute("data-cn-columns","3");
+    if (kind=="Repeated List") {
+        auto body=markup_.documentElement().firstChildElement("body");
+        if (!body.hasAttribute("data-model")) body.setAttribute("data-model","ui");
+        auto row=markup_.createElement("p");
+        row.setAttribute("id",id+"-row");
+        row.setAttribute("data-for","row : rows");
+        row.appendChild(markup_.createTextNode("{{row.title}}"));
+        element.appendChild(row);
+    }
+    if (kind=="Scroll View") {
+        element.setAttribute("style","overflow-y: auto; max-height: 200dp; min-height: 24dp;");
+        element.setAttribute("data-cn-scroll","true");
+    }
+    if (kind=="Label" || kind=="Button") {
+        auto text=tr("Текст");
+        if (buttonLabel && parent.firstChildElement().isNull()) {
+            const auto caption=parent.text();
+            if (!caption.trimmed().isEmpty()) {
+                text=caption;
+                while (!parent.firstChild().isNull()) parent.removeChild(parent.firstChild());
+                const auto key=parent.attribute("data-loc",legacy_ && parent.attribute("id")=="new-game"?"new_game":"");
+                if (!key.isEmpty()) {
+                    element.setAttribute("data-loc",key);
+                    parent.removeAttribute("data-loc");
+                }
+            }
+        }
+        element.appendChild(markup_.createTextNode(text));
+    }
     if (kind=="Progress Bar") {
         element.setAttribute("value","50");
         element.setAttribute("max","100");
@@ -968,13 +1827,23 @@ void UiEditor::addElement(const QString& kind) {
 }
 
 void UiEditor::moveElement(const QString& from,const QString& to,bool inside,bool after) {
-    if (!valid_ || from.isEmpty() || to.isEmpty() || from==to || to.startsWith(from+'/')) return;
+    if (from.isEmpty() || from==to || to.startsWith(from+'/') || !syncDocument()) return;
     auto item=elementAt(markup_,from);
-    auto target=elementAt(markup_,to);
+    auto target=to.isEmpty()?markup_.documentElement().firstChildElement("body"):elementAt(markup_,to);
     if (item.isNull() || target.isNull() || item.tagName()=="body") return;
     if (target.tagName()=="body") inside=true;
     auto parent=inside?target:target.parentNode().toElement();
-    if (parent.tagName()!="div" && parent.tagName()!="body") return;
+    bool interactive=false;
+    visitElements(item,[&](const QDomElement& element){ interactive|=interactiveTag(element.tagName()); });
+    if (!acceptsChild(parent,interactive)) return;
+    if (legacy_ && parent!=item.parentNode()) {
+        const auto layout=interfaceElements(documentSource_.toStdString(),path_);
+        const auto position=legacyPosition(item,layout)-legacyPosition(parent,layout,true);
+        const auto direction=flexDirection(parent);
+        item.setAttribute("x",direction.isEmpty()?QString::number(position.x(),'g',9):QString("0"));
+        setXmlAttribute(item,"y",direction=="column"?QString{}:direction=="row"?QString("0"):QString::number(position.y(),'g',9));
+        setXmlAttribute(item,"space",parent.tagName()=="body"?QString{}:QString("parent"));
+    }
     if (inside) parent.appendChild(item);
     else if (after) parent.insertAfter(item,target);
     else parent.insertBefore(item,target);
@@ -1019,6 +1888,33 @@ void UiEditor::selectProjectFont(const QString& elementPath) {
         setInlineStyle(node,"font-family",family);
         selection_=nodePath(node);
         commit();
+    } catch (const std::exception& error) { showError(QString::fromUtf8(error.what())); }
+}
+
+void UiEditor::chooseUiLink(const QString& type,const QString& elementPath) {
+    const bool isTemplate=type=="text/template";
+    const auto origin=QString::fromStdU16String(path_.parent_path().u16string());
+    const auto selected=QFileDialog::getOpenFileName(this,isTemplate?tr("Шаблон интерфейса"):tr("Файл стилей"),origin,
+        isTemplate?tr("Шаблон RML (*.rml)"):tr("Таблица стилей (*.rcss)"));
+    if (selected.isEmpty()) return;
+    try {
+        const fs::path file(selected.toStdU16String());
+        if (!containsPath(root_/"Assets",file)) throw std::runtime_error(tr("Выберите файл из папки Assets проекта").toStdString());
+        const auto relative=QString::fromStdU16String(fs::relative(file,path_.parent_path()).generic_u16string());
+        QString name;
+        if (isTemplate) {
+            const auto sources=sourceOverrides?sourceOverrides():UiSources{};
+            const auto draft=sources.find(fs::weakly_canonical(file));
+            QDomDocument templateDoc;
+            if (!templateDoc.setContent(string(draft==sources.end()?readText(file):draft->second)) ||
+                templateDoc.documentElement().tagName()!="template" ||
+                (name=templateDoc.documentElement().attribute("name")).isEmpty())
+                throw std::runtime_error(tr("В файле ожидается корневой элемент template с именем").toStdString());
+        }
+        editComponent(elementPath,[&](QDomElement& part){
+            linkUiAsset(part.ownerDocument().documentElement(),relative,type);
+            if (isTemplate && part.tagName()=="template") part.setAttribute("src",name);
+        });
     } catch (const std::exception& error) { showError(QString::fromUtf8(error.what())); }
 }
 

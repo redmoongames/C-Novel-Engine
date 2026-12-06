@@ -13,7 +13,7 @@ std::filesystem::path userDocumentsDirectory() {
     }
 }
 
-std::vector<std::filesystem::path> appKitRecentProjects() {
+std::vector<std::filesystem::path> legacyRecentProjects() {
     @autoreleasepool {
         std::vector<std::filesystem::path> paths;
         NSDictionary* saved=[[NSUserDefaults standardUserDefaults] persistentDomainForName:@"com.cnovels.studio"];

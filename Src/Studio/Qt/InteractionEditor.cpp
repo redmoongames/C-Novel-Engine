@@ -1,3 +1,4 @@
+#include "Studio/HierarchyEditing.hpp"
 #include "Studio/Qt/InteractionEditor.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 
@@ -40,6 +41,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     auto* kind=new InspectorChoice(&dialog);
     auto* target=new InspectorChoice(&dialog);
     auto* variableField=new InspectorChoice(&dialog);
+    auto* map=new InspectorChoice(&dialog);
     auto* spawn=new QLineEdit(&dialog);
     auto* value=new QLineEdit(&dialog);
     auto* enable=new InspectorCheckBox(QObject::tr("Включён"),&dialog);
@@ -48,6 +50,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     form.addRow(QObject::tr("Тип"),kind);
     form.addRow(QObject::tr("Цель"),target);
     form.addRow(QObject::tr("Переменная"),variableField);
+    form.addRow(QObject::tr("Карта сцены"),map);
     form.addRow(QObject::tr("Точка появления"),spawn);
     form.addRow(QObject::tr("Значение (JSON)"),value);
     form.addRow(QObject::tr("Audio Source"),enable);
@@ -64,11 +67,34 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     spawn->setText(string(action.value("spawn",std::string{})));
     enable->setChecked(action.contains("value") && action.at("value").is_boolean() && action.at("value").get<bool>());
 
+    const auto refreshMaps=[&]{
+        map->clear();
+        map->addItem(QObject::tr("Стартовая карта сцены"),QString{});
+        const auto id=target->currentData().toString().toStdString();
+        if (id.empty() || kind->currentData().toString()!="load_scene") return;
+        try {
+            const auto file=project.scenePath(id);
+            const auto source=file==document.path?document.data:readJson(file);
+            const auto collect=[&](auto& self,const Json& nodes)->void {
+                for (const auto& node : nodes) {
+                    if (!node.value("enabled",true)) continue;
+                    if (node.value("type","")=="Map2D" && !node.value("asset","").empty())
+                        map->addItem(string(objectEditorName(node)),string(node.at("id")));
+                    if (node.contains("children")) self(self,node.at("children"));
+                }
+            };
+            collect(collect,source.at("objects"));
+            if (id==initialTarget)
+                map->setCurrentIndex(std::max(0,map->findData(string(action.value("map",std::string{})))));
+        } catch (const std::exception& failure) { error->setText(QString::fromUtf8(failure.what())); }
+    };
+    QObject::connect(target,&QComboBox::activated,&dialog,[&]{ refreshMaps(); });
     const auto refresh=[&]{
         const auto selectedKind=kind->currentData().toString().toStdString();
         const bool usesVariable=variableAction(selectedKind);
         form.setRowVisible(target,!usesVariable);
         form.setRowVisible(variableField,usesVariable);
+        form.setRowVisible(map,selectedKind=="load_scene");
         form.setRowVisible(spawn,selectedKind=="load_scene");
         form.setRowVisible(value,selectedKind=="set_variable");
         form.setRowVisible(enable,selectedKind=="set_audio_enabled");
@@ -100,7 +126,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
                         node.contains("audioSource");
                     if (matches) {
                         const auto id=node.at("id").get<std::string>();
-                        target->addItem(string(node.value("name",id)+" · "+id),string(id));
+                        target->addItem(string(objectEditorName(node)+" · "+id),string(id));
                     }
                     if (node.contains("children")) self(self,node.at("children"));
                 }
@@ -113,6 +139,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
             const auto index=target->findData(string(desired));
             if (index>=0) target->setCurrentIndex(index);
         }
+        refreshMaps();
     };
     QObject::connect(kind,&QComboBox::activated,&dialog,[&]{ refresh(); });
     QObject::connect(variableField,&QComboBox::activated,&dialog,[&]{
@@ -133,6 +160,9 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
                 if (target->currentIndex()<0) throw std::runtime_error("Выберите цель");
                 edited["target"]=target->currentData().toString().toStdString();
                 if (type=="load_scene") {
+                    const auto selectedMap=map->currentData().toString().toStdString();
+                    if (selectedMap.empty()) edited.erase("map");
+                    else edited["map"]=selectedMap;
                     if (spawn->text().trimmed().isEmpty()) edited.erase("spawn");
                     else edited["spawn"]=spawn->text().trimmed().toStdString();
                 }

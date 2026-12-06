@@ -11,8 +11,7 @@ if(MSVC)
 endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Bin")
 set(CNE_LOCKED_PROJECT "" CACHE PATH "Optional external compatibility project with the Locked C++ runtime")
-option(CNE_STUDIO "Build the macOS Studio app" ON)
-option(CNE_QT_STUDIO "Build the Qt Widgets Studio preview" OFF)
+option(CNE_STUDIO "Build the Qt Widgets Studio editor" ON)
 set(CNE_ENTRY "" CACHE FILEPATH "C++ entry source for a C-Novels game")
 
 include(CTest)
@@ -48,6 +47,17 @@ function(cne_fetch_rmlui)
   set(CNE_RMLUI_SOURCE "${rmlui_SOURCE_DIR}" PARENT_SCOPE)
 endfunction()
 cne_fetch_rmlui()
+# RmlUi 6.3 creates data-for instances as siblings of the structural view.
+# Update their structure first at equal depth, before bindings on removed instances.
+set(cne_rml_views "${CNE_RMLUI_SOURCE}/Source/Core/DataViewDefault.cpp")
+file(READ "${cne_rml_views}" cne_rml_views_source)
+string(REPLACE "DataViewFor::DataViewFor(Element* element) : DataView(element, 0)"
+  "DataViewFor::DataViewFor(Element* element) : DataView(element, -1)" cne_rml_views_source "${cne_rml_views_source}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp" CONTENT "${cne_rml_views_source}" @ONLY)
+set_source_files_properties("${cne_rml_views}" TARGET_DIRECTORY rmlui_core PROPERTIES HEADER_FILE_ONLY TRUE)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp" TARGET_DIRECTORY rmlui_core
+  PROPERTIES INCLUDE_DIRECTORIES "${CNE_RMLUI_SOURCE}/Source/Core")
+target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp")
 configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/RmlUi-LICENSE.txt" COPYONLY)
 
 add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp)
@@ -94,7 +104,7 @@ add_library(cne_ui_shaping STATIC
   "${cne_shaping}/TextureLayoutTexture.cpp")
 target_include_directories(cne_ui_shaping PUBLIC "${cne_shaping}" PRIVATE "${CNE_RMLUI_SOURCE}/Source/Core")
 target_link_libraries(cne_ui_shaping PUBLIC RmlUi::Core PRIVATE Freetype::Freetype ${cne_harfbuzz})
-add_library(cne_ui STATIC Src/UI/ResponsiveUi.cpp)
+add_library(cne_ui STATIC Src/UI/ResponsiveUi.cpp Src/UI/ImageDecorator.cpp Src/UI/SdlUiLayers.cpp)
 target_link_libraries(cne_ui PUBLIC cne_core SDL3::SDL3 PRIVATE cne_ui_shaping cne_images)
 
 add_library(cne_runtime STATIC Src/Player/Runtime.cpp Src/Player/Audio.cpp Src/Player/PreviewHost.cpp Src/AI/LuaBehavior.cpp Src/Player/CombatWorld.cpp Src/World/Navigation.cpp)
@@ -116,39 +126,16 @@ add_custom_command(TARGET cnovels_player POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${cne_ui_fonts}" "$<TARGET_FILE_DIR:cnovels_player>/Resources/Fonts/UI"
   VERBATIM)
 
-if(BUILD_TESTING OR (APPLE AND CNE_STUDIO) OR CNE_QT_STUDIO)
+if(BUILD_TESTING OR CNE_STUDIO)
   add_library(cne_studio_core STATIC Src/Studio/AssetStore.cpp Src/Studio/HierarchyEditing.cpp Src/Studio/InspectorEditing.cpp Src/Studio/MapPlacement.cpp Src/Studio/SceneEditing.cpp)
   target_link_libraries(cne_studio_core PUBLIC cne_world)
 endif()
 
-if(APPLE AND CNE_STUDIO)
-  add_executable(cnovels_studio MACOSX_BUNDLE Src/Studio/Studio.mm Src/Studio/Appearance.mm Src/Studio/ContentView.mm Src/Studio/MapView.mm Src/Studio/TilePalette.mm Src/Studio/DockView.mm Src/Studio/DockLayout.cpp)
-  set(studio_icons Assets/Studio/AppIcon.icns Assets/Studio/Assets.car)
-  set_source_files_properties(${studio_icons} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-  target_sources(cnovels_studio PRIVATE ${studio_icons})
-  set_target_properties(cnovels_studio PROPERTIES OUTPUT_NAME "C-Novel-Studio"
-    MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Studio/Info.plist.in"
-    MACOSX_BUNDLE_BUNDLE_NAME "C-Novel-Studio"
-    MACOSX_BUNDLE_GUI_IDENTIFIER "com.cnovels.studio"
-    MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
-    MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
-    OBJCXX_STANDARD 20)
-  target_compile_options(cnovels_studio PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
-  target_link_libraries(cnovels_studio PRIVATE cne_studio_core "-framework AppKit" "-framework QuartzCore")
-  add_dependencies(cnovels_studio cnovels_player)
-  add_custom_command(TARGET cnovels_studio POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:cnovels_studio>/Contents/Resources"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" "$<TARGET_BUNDLE_DIR:cnovels_studio>/Contents/Resources/Starter"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:cnovels_studio>/Contents/Resources/Starter/Assets/Fonts"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-      "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf"
-      "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-OFL.txt"
-      "$<TARGET_BUNDLE_DIR:cnovels_studio>/Contents/Resources/Starter/Assets/Fonts"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${cne_ui_fonts}" "$<TARGET_BUNDLE_DIR:cnovels_studio>/Contents/Resources/Fonts/UI"
-    VERBATIM)
-endif()
+set(cne_starter_project "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter")
+file(GLOB_RECURSE cne_starter_files CONFIGURE_DEPENDS LIST_DIRECTORIES false "${cne_starter_project}/*")
+set(cne_interaction_demo "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Fixtures/Interaction-Demo")
 
-if(CNE_QT_STUDIO)
+if(CNE_STUDIO)
   add_subdirectory(Src/Studio/Qt)
 endif()
 
@@ -164,7 +151,7 @@ if(CNE_LOCKED_PROJECT)
 endif()
 
 if(APPLE)
-  foreach(target cnovels_player cnovels_studio locked locked_tile_editor)
+  foreach(target cnovels_player locked locked_tile_editor)
     if(TARGET ${target})
       target_link_options(${target} PRIVATE "LINKER:-headerpad_max_install_names")
     endif()
@@ -172,16 +159,13 @@ if(APPLE)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(cne_dock_tests Tests/DockLayoutTests.cpp Src/Studio/DockLayout.cpp)
-  target_link_libraries(cne_dock_tests PRIVATE cne_core)
-  add_test(NAME cne_studio_dock_layout COMMAND cne_dock_tests)
   add_executable(cne_world_tests Tests/WorldTests.cpp)
   target_link_libraries(cne_world_tests PRIVATE cne_studio_core)
-  add_test(NAME cne_world_lighting COMMAND cne_world_tests "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" "${CMAKE_CURRENT_BINARY_DIR}/TestWorldAssets")
+  add_test(NAME cne_world_lighting COMMAND cne_world_tests "${cne_interaction_demo}" "${CMAKE_CURRENT_BINARY_DIR}/TestWorldAssets")
   add_executable(cne_responsive_ui_tests Tests/ResponsiveUiTests.cpp)
   target_link_libraries(cne_responsive_ui_tests PRIVATE cne_ui)
   add_test(NAME cne_responsive_ui COMMAND cne_responsive_ui_tests
-    "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" "${cne_ui_fonts}")
+    "${cne_interaction_demo}" "${cne_ui_fonts}")
   add_executable(cne_tests Tests/ProjectTests.cpp)
   target_link_libraries(cne_tests PRIVATE cne_core)
   add_executable(cne_combat_tests Tests/CombatTests.cpp)
@@ -191,12 +175,17 @@ if(BUILD_TESTING)
   target_link_libraries(cne_audio_tests PRIVATE cne_runtime)
   add_test(NAME cne_audio_source COMMAND cne_audio_tests "${CMAKE_CURRENT_BINARY_DIR}/audio-test.wav")
   set_tests_properties(cne_audio_source PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 10)
-  add_test(NAME cne_project COMMAND cne_tests "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" "${CMAKE_CURRENT_BINARY_DIR}/TestProject")
-  add_test(NAME cne_player_start COMMAND cnovels_player --project "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" --font "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" --frames 2)
-  add_test(NAME cne_player_new_game COMMAND cnovels_player --project "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" --font "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" --activate new-game --frames 2 --expect-scene mansion)
+  add_test(NAME cne_project COMMAND cne_tests "${cne_interaction_demo}" "${CMAKE_CURRENT_BINARY_DIR}/TestProject" "${cne_starter_project}")
+  add_test(NAME cne_player_start COMMAND cnovels_player --project "${cne_starter_project}" --font "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" --frames 2 --expect-scene startup)
+  add_test(NAME cne_player_new_game COMMAND ${CMAKE_COMMAND}
+    "-Dplayer=$<TARGET_FILE:cnovels_player>"
+    "-Dproject=${cne_starter_project}"
+    "-Dfont=${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf"
+    "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/starter-state.json"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Starter.cmake")
   add_test(NAME cne_player_interactions COMMAND ${CMAKE_COMMAND}
     "-Dplayer=$<TARGET_FILE:cnovels_player>"
-    "-Dproject=${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter"
+    "-Dproject=${cne_interaction_demo}"
     "-Dfont=${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf"
     "-Dscratch=${CMAKE_CURRENT_BINARY_DIR}/interaction-state.json"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Interactions.cmake")
@@ -206,7 +195,7 @@ if(BUILD_TESTING)
     add_test(NAME cne_scene_validation COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SceneValidation.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels" "$<TARGET_FILE:cnovels_player>"
-      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+      "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_scene_validation PROPERTIES
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 20)
   endif()

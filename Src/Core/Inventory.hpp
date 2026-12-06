@@ -50,6 +50,7 @@ public:
     void toggleLights() { lightsOn_=!lightsOn_; }
     bool picked(std::string_view scene,std::string_view id) const;
     const std::set<std::string,std::less<>>& pickups(std::string_view scene) const;
+    bool grant(const ItemCatalog& catalog,std::string_view item,int count=1);
     bool collect(const ItemCatalog& catalog,const ItemPickup& pickup,std::string_view scene,std::string_view id);
     bool canMove(const ItemCatalog& catalog,int from,int to) const;
     bool move(const ItemCatalog& catalog,int from,int to);

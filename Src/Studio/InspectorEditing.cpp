@@ -1,5 +1,6 @@
 #include "Core/Combat.hpp"
 #include "Studio/InspectorEditing.hpp"
+#include "Studio/HierarchyEditing.hpp"
 #include "Core/Inventory.hpp"
 
 #include "Core/Interface.hpp"
@@ -48,8 +49,8 @@ void validateSpritePlacement(const Project& project,Json& node,const Json& scene
     const auto kind=spritePlacement(node.at("sprite"));
     if (!kind || !node.contains("x") || !node.contains("y")) return;
     const auto id=node.at("id").get<std::string>();
-    const auto* map=findMap2D(scene.at("objects"));
-    if (!map || !map->contains("children") || !findNode(map->at("children"),id)) return;
+    const auto* map=sceneOwner(scene.at("objects"),id);
+    if (!map || map->at("type")!="Map2D" || !map->contains("children") || !findNode(map->at("children"),id)) return;
     const auto visible=loadMap2D(project,*map);
     const auto object=movingObject(visible,node);
     auto backdrop=loadMap2D(project,*map,id);
@@ -98,10 +99,28 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
     document.change([&](Json& data) {
         for (const auto& id : ids) {
             auto* node=id=="scene"?&data:findNode(data.at("objects"),id);
+            if (!node && editorFolder(data,id) && edit.section.empty() && edit.field=="name") {
+                const auto name=edit.value.get<std::string>();
+                if (!name.empty()) data.at("editorFolders").at(id)["name"]=name;
+                continue;
+            }
             if (!node) throw std::runtime_error("Объект исчез из открытой сцены");
+            if (id=="scene" && edit.section.empty() && edit.field=="defaultMap") {
+                const auto& map=edit.value.get_ref<const std::string&>();
+                if (map.empty()) data.erase("defaultMap");
+                else if (findMap2D(data.at("objects"),map)) data["defaultMap"]=map;
+                else throw std::runtime_error("Выберите активную Map 2D из этой сцены");
+                continue;
+            }
+            if (id!="scene" && edit.section.empty() && edit.field=="name") {
+                setObjectEditorName(*node,edit.value.get_ref<const std::string&>());
+                continue;
+            }
             if (edit.section=="transform") {
                 applyPosition(*node,map,edit);
                 validateSpritePlacement(project,*node,data,false);
+                if (node->contains("wall"))
+                    if (const auto* owner=sceneOwner(data.at("objects"),id)) loadMap2D(project,*owner);
                 continue;
             }
             if (edit.section=="actions") {
@@ -109,8 +128,21 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 readInteraction(project,*node,game,variableDefaults(data),edit.field.c_str());
                 continue;
             }
+            if (edit.section=="canvas") {
+                if (sceneObjectType(*node)!="Interface") throw std::runtime_error("Выберите Canvas");
+                const auto asset=project.asset(node->at("asset"));
+                if (asset.extension()!=".ui" || uiDocument(asset,UiRole::Rpg).version!=2)
+                    throw std::runtime_error("Настройки экземпляра требуют .ui версии 2");
+                if (edit.field=="reset") node->erase("canvas");
+                else setProperty((*node)["canvas"],edit);
+                continue;
+            }
             auto& target=edit.section.empty()?*node:node->at(edit.section);
             setProperty(target,edit);
+            if (edit.section=="wall") {
+                readWallComponent(*node);
+                if (const auto* owner=sceneOwner(data.at("objects"),id)) loadMap2D(project,*owner);
+            }
             if (edit.section=="itemPickup") readItemPickup(*node,readItemCatalog(project));
             if (isCombatComponent(edit.section)) {
                 validateCombatComponents(project,*node);

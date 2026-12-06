@@ -324,7 +324,7 @@ struct CombatWorld::State {
     }
 
     float strikeCooldown=0,invulnerability=0;
-    int playerHealth=5;
+    int playerHealth=5,maxHealth=5;
     std::mt19937 random{std::random_device{}()};
 
     Json& defeats() { return progress.at("actors"); }
@@ -418,9 +418,10 @@ struct CombatWorld::State {
     }
 };
 
-CombatWorld::CombatWorld(const Project& project,Map2D& map,const Json& nodes,Json& progress,const ScriptSources& sources,int playerHealth)
+CombatWorld::CombatWorld(const Project& project,Map2D& map,const Json& nodes,Json& progress,const ScriptSources& sources,int playerHealth,int maxHealth)
     :world_(std::make_unique<State>(State{project,map,progress,sources})) {
-    world_->playerHealth=std::clamp(playerHealth,0,5);
+    world_->maxHealth=maxHealth;
+    world_->playerHealth=std::clamp(playerHealth,0,maxHealth);
     if (!progress.is_object() || !progress.contains("version") || progress.at("version")!=1) {
         auto defeats=progress.is_object()?std::move(progress):Json::object();
         progress={{"version",1},{"actors",std::move(defeats)},{"spawners",Json::object()}};
@@ -459,8 +460,17 @@ bool CombatWorld::engaged() const {
             actor.intent==BehaviorIntent::Approach || actor.intent==BehaviorIntent::Retreat);
     });
 }
+bool CombatWorld::cleared() const {
+    return std::ranges::all_of(world_->actors,[](const auto& actor) { return actor.health<=0; }) &&
+        std::ranges::all_of(world_->spawners,[](const auto& spawn) { return spawn.phase==Spawner::Phase::Complete; });
+}
+
 int CombatWorld::lives() const { return world_->playerHealth; }
-void CombatWorld::heal(int hearts) { world_->playerHealth=std::min(5,world_->playerHealth+hearts); }
+void CombatWorld::heal(int hearts) { world_->playerHealth=std::min(world_->maxHealth,world_->playerHealth+hearts); }
+void CombatWorld::setMaxHealth(int health) {
+    world_->playerHealth=std::clamp(world_->playerHealth+health-world_->maxHealth,0,health);
+    world_->maxHealth=health;
+}
 
 bool CombatWorld::playerCanMove(SDL_FPoint from,SDL_FPoint to) const {
     const auto body=playerBody(world_->map,from);
@@ -605,7 +615,7 @@ bool CombatWorld::step(float dt,SDL_FPoint player,Json& variables) {
     return changed;
 }
 
-bool CombatWorld::strike(SDL_FPoint player,SDL_Point facing) {
+bool CombatWorld::strike(SDL_FPoint player,SDL_Point facing,int damage) {
     auto& world=*world_;
     if (world.strikeCooldown>0.f || world.playerHealth<=0) return false;
     world.strikeCooldown=.3f;
@@ -620,7 +630,7 @@ bool CombatWorld::strike(SDL_FPoint player,SDL_Point facing) {
         nearest=range;
     }
     if (!target) return false;
-    --target->health;
+    target->health=std::max(0,target->health-damage);
     target->lastSeen=player;
     if (!target->alerted)
         target->verticalPursuit=std::abs(player.y-target->feet.y)>std::abs(player.x-target->feet.x);
@@ -630,8 +640,8 @@ bool CombatWorld::strike(SDL_FPoint player,SDL_Point facing) {
         target->phase=Actor::Phase::Recover;
         target->phaseTime=target->hitRecovery;
     }
-    world.dispatchScriptEvent(*target,BehaviorEvent::Damage,player,1);
-    if (target->health==0) world.dispatchScriptEvent(*target,BehaviorEvent::Death,player,1);
+    world.dispatchScriptEvent(*target,BehaviorEvent::Damage,player,damage);
+    if (target->health==0) world.dispatchScriptEvent(*target,BehaviorEvent::Death,player,damage);
     return true;
 }
 

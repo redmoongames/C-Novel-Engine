@@ -27,6 +27,9 @@ int main(int argc,char** argv) {
         require(renderer!=nullptr,SDL_GetError());
         cn::ResponsiveUi ui(renderer.get(),project,font);
         const auto hud=cn::uiDocument(project/"Assets/UI/hud.ui",cn::UiRole::Rpg);
+        auto modal=hud;
+        modal.modal=true;
+        modal.order=30;
         const auto dialog=cn::uiDocument(project/"Assets/UI/dialogue.ui",cn::UiRole::VisualNovel);
         const auto radio=cn::uiDocument(project/"Assets/UI/radio.ui",cn::UiRole::Radio);
         cn::UiState state;
@@ -73,7 +76,18 @@ int main(int argc,char** argv) {
         tab.key.scancode=SDL_SCANCODE_TAB;
         enter.key.scancode=SDL_SCANCODE_RETURN;
         require(ui.key(tab) && ui.key(enter) &&
-                ui.takeActions()==std::vector<std::string>{"load_scene start"},"Tab and Enter must operate a focused button");
+                ui.takeActions()==std::vector<std::string>{"main_menu"},"Tab and Enter must operate a focused button");
+        ui.open("modal",modal);
+        require(ui.append("modal","hud-bar","button",{{"id","from-code"},{"data-action","main_menu"}},"Return"),
+                "Two Canvas instances may each use the same local ID");
+        frame(960,540);
+        require(ui.bounds("from-code","hud") && ui.bounds("from-code","modal") &&
+                !ui.activate("from-code","hud") && ui.activate("from-code","modal") &&
+                ui.takeActions()==std::vector<std::string>{"main_menu"},
+                "A modal Canvas must own activation without changing local IDs");
+        ui.close("modal");
+        require(ui.activate("from-code","hud") && ui.takeActions()==std::vector<std::string>{"load_scene mansion"},
+                "Closing a modal must restore activation on the Canvas below it");
         state.speaker="Narrator";
         state.text="A long sentence with many words wraps inside the panel when the viewport becomes narrow.";
         state.canContinue=true;
@@ -159,6 +173,179 @@ int main(int argc,char** argv) {
         shortcut.key.scancode=SDL_SCANCODE_F10;
         require(ui.key(shortcut) && ui.takeActions()==std::vector<std::string>{"load_scene start"},
                 "A visible input control must accept its declared keyboard shortcut");
+        ui.clear();
+        const auto asset=project/"Assets/UI/component-sample.png";
+        constexpr char picture[]=
+            "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52"
+            "\x00\x00\x00\x06\x00\x00\x00\x04\x08\x02\x00\x00\x00\x22\x66\xd9"
+            "\x14\x00\x00\x00\x12\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\x00"
+            "\x44\x0c\xc8\x14\xb9\x42\x00\x8c\xe9\x17\xe9\x98\xe0\x96\x91\x00"
+            "\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        ui.setSourceOverrides({{asset,std::string(picture,sizeof(picture)-1)}});
+        const auto components=cn::uiDocument(project/"Assets/UI/component-test.ui",std::string(R"(
+            <rml version="2" role="rpg"><body style="width: 100%; height: 100%; margin: 0;">
+                <div data-cn-image="Assets/UI/component-sample.png" data-cn-image-mode="fit"
+                     data-cn-sampling="nearest" data-cn-tint="#8000FFFF"
+                     style="width: 60px; height: 60px;" />
+                <div data-cn-image="Assets/UI/component-sample.png" data-cn-image-mode="fill"
+                     data-cn-region="2 0 2 4" style="width: 60px; height: 20px;" />
+                <div data-cn-image="Assets/UI/component-sample.png" data-cn-image-mode="tile"
+                     data-cn-sampling="nearest" style="width: 14px; height: 8px;" />
+                <div data-cn-image="Assets/UI/component-sample.png" data-cn-slices="1 2 1 2"
+                     data-cn-sampling="nearest" style="width: 60px; height: 20px;" />
+                <div data-cn-image="Assets/UI/component-sample.png" data-cn-slices="100 100 100 100"
+                     style="width: 2px; height: 2px;" />
+                <p id="styled-text" data-cn-text-vertical="end" data-cn-text-overflow="ellipsis"
+                   style="width: 60px; height: 60px; text-align: right; font-size: 15px;">This label is long</p>
+            </body></rml>)"));
+        ui.open("components",components);
+        frame(480,270);
+        require(pixel(surface.get(),6,4).r==0 && std::abs(int(pixel(surface.get(),6,15).r)-128)<=1,
+                "Fit must keep letterboxing, and the tint must multiply source color");
+        require(pixel(surface.get(),45,70).g==255,"Fill must sample only the chosen atlas region");
+        require(pixel(surface.get(),1,82).r==255 && pixel(surface.get(),7,82).r==255 &&
+                pixel(surface.get(),5,82).b==255,"Tile must repeat without sampling across the texture");
+        require(pixel(surface.get(),1,95).r==255 && pixel(surface.get(),3,95).g==255 &&
+                pixel(surface.get(),59,95).b==255,"Nine-slice corners must retain the source widths");
+        const auto label=*ui.bounds("styled-text");
+        bool ink=false;
+        for (int y=int(label.y);y<int(label.y+label.h);++y)
+            for (int x=0;x<int(label.w);++x)
+                if (pixel(surface.get(),x,y).r>40) {
+                    require(y>=label.y+label.h/2,"Bottom text alignment failed");
+                    ink=true;
+                }
+        require(ink,"Text must remain rendered inside a vertically aligned label");
+        ui.clear();
+        const auto collections=cn::uiDocument(project/"Assets/UI/collection-test.ui",std::string(R"(
+            <rml version="2" role="rpg"><body data-model="ui" style="width: 100%; height: 100%; margin: 0;">
+                <div id="grid" data-cn-columns="3" style="width: 50%; column-gap: 6px; row-gap: 4px;">
+                    <p id="row-template" data-for="row : rows" data-attr-id="row.id" style="height: 20px;">{{row.title}}</p>
+                </div>
+                <div id="anchor" style="position: absolute; bottom: 4px; right: 12px; left: 20px; height: 12px;" />
+                <div id="scroll" data-cn-scroll="true" style="display: block; width: 75px; height: 45px; overflow-y: auto;">
+                    <div id="scroll-content" style="display: block; height: 150px; background-color: #FF0000;" />
+                </div>
+            </body></rml>)"));
+        state.rows={{"row-a","Alpha"},{"row-b","Beta"},{"row-c","Gamma"},{"row-d","Delta"}};
+        ui.setState(state);
+        ui.open("collections",collections);
+        frame(480,270);
+        const auto alpha=*ui.bounds("row-a");
+        const auto beta=*ui.bounds("row-b");
+        const auto gamma=*ui.bounds("row-c");
+        const auto delta=*ui.bounds("row-d");
+        require(alpha.w==76.f && beta.x-alpha.x==82.f && gamma.y==alpha.y &&
+                delta.x==alpha.x && delta.y-alpha.y==24.f,
+                "Repeated rows must wrap after the chosen number of equal-width columns, including gaps");
+        const auto templateBounds=ui.bounds("row-template");
+        require(templateBounds && templateBounds->x==alpha.x &&
+                ui.hitId({delta.x+3,delta.y+3},true)==std::optional<std::string>{"row-template"},
+                "A repeated item must select its shared template in the editor even with a dynamic ID");
+        const auto anchor=*ui.bounds("anchor");
+        require(anchor.x==20.f && anchor.w==448.f && anchor.y==254.f,
+                "Opposing anchors must stretch an automatically sized element");
+        const auto scroll=*ui.bounds("scroll");
+        require(pixel(surface.get(),int(scroll.x+5),int(scroll.y+10)).r==255 &&
+                pixel(surface.get(),int(scroll.x+5),int(scroll.y+47)).r==0,
+                "Scroll content must be clipped to the panel");
+        SDL_Event wheel{};
+        wheel.type=SDL_EVENT_MOUSE_WHEEL;
+        wheel.wheel.y=-5;
+        require(ui.pointer(wheel,{scroll.x+5,scroll.y+10}),"A scroll panel must capture the wheel");
+        SDL_Delay(100);
+        frame(480,270);
+        require(ui.bounds("scroll-content")->y<scroll.y,"Wheel input must move the scroll content");
+        state.rows.pop_back();
+        ui.setState(state);
+        frame(360,270);
+        require(ui.bounds("row-a")->w==56.f && !ui.bounds("row-d") && ui.bounds("anchor")->w==328.f,
+                "Resize and list updates must reflow columns, anchors and repeated rows");
+        ui.clear();
+        const auto templatePath=project/"Assets/UI/action-box.rml";
+        const auto stylePath=project/"Assets/UI/test-components.rcss";
+        ui.setSourceOverrides({
+            {templatePath,R"(<template name="action-box" content="slot"><head></head>
+                <body><div class="shared"><p id="template-text" data-cn-text-vertical="center">Template</p><div id="slot" /></div></body></template>)"},
+            {stylePath,".shared { display: block; padding: 6px; background-color: #111111; }"}
+        });
+        const auto states=cn::uiDocument(project/"Assets/UI/state-test.ui",std::string(R"(
+            <rml version="2" role="rpg"><head>
+                <link type="text/rcss" href="test-components.rcss" />
+                <link type="text/template" href="action-box.rml" />
+            </head><body style="width: 100%; height: 100%; margin: 0;">
+                <template src="action-box">
+                    <button id="action" data-action="quit"
+                            data-cn-state-hover="background-color: #00FF00;"
+                            data-cn-state-focus="background-color: #111199;"
+                            data-cn-state-active="background-color: #AAAA00;"
+                            data-cn-state-selected="background-color: #AAAAAA;"
+                            data-cn-state-disabled="background-color: #0000FF;"
+                            data-cn-transition-ms="40"
+                            style="display: block; background-color: #FF0000; width: 40px; height: 24px;">Play</button>
+                </template>
+                <button id="fading" data-cn-visible-if="can_resume" data-cn-transition-ms="40"
+                        data-action="quit" style="display: block; opacity: .8; width: 40px; height: 20px; background-color: #FFFFFF;">Fade</button>
+                <button id="archived" disabled="disabled" data-action="quit"
+                        data-cn-state-disabled="background-color: #0000FF;"
+                        style="display: block; width: 40px; height: 20px; background-color: #FF0000;">Disabled</button>
+            </body></rml>)"));
+        ui.open("states",states);
+        frame(480,270);
+        require(ui.bounds("slot").has_value() && ui.bounds("template-text").has_value() && ui.bounds("action")->x==6.f &&
+                ui.property("action","transition")->value!="none",
+                "A shared template must inject its editable children and receive shared class styles");
+        require(!ui.activate("archived") && !ui.activate("fading"),
+                "Disabled and fade-hidden controls must both block activation");
+        state.canResume=true;
+        ui.setState(state);
+        ui.setPreviewState("action","hover");
+        frame(480,270);
+        SDL_Delay(55);
+        frame(480,270);
+        const auto action=*ui.bounds("action");
+        const auto colorAtAction=[&]{ return pixel(surface.get(),int(action.x+2),int(action.y+2)); };
+        require(colorAtAction().g==255 && colorAtAction().r==0,
+                "Hover and transitions must override the authored base color");
+        require(ui.activate("fading") && ui.takeActions()==std::vector<std::string>{"quit"} &&
+                std::abs(std::stof(ui.property("fading","opacity")->value)-.8f)<.01f,
+                "A reveal transition must restore authored opacity and input");
+        ui.setPreviewState("action","selected",true);
+        frame(480,270);
+        require(colorAtAction().r==170 && colorAtAction().g==170,"Selected state must be previewable");
+        ui.setPreviewState("action","disabled",true);
+        frame(480,270);
+        require(colorAtAction().b==255 && colorAtAction().g==0,"Disabled state must be previewable");
+
+        ui.clear();
+        const auto effects=cn::uiDocument(project/"Assets/UI/effect-test.ui",std::string(R"(
+            <rml version="2" role="rpg"><body style="width: 100%; height: 100%; margin: 0;">
+                <div data-cn-blur-radius="4" data-cn-blur-mode="backdrop"
+                     style="position: absolute; left: 30px; top: 20px; width: 40px; height: 40px; border-radius: 10px;">
+                    <div style="position: absolute; left: 14px; top: 10px; height: 4px; width: 12px; background-color: #00FF00;" />
+                </div>
+                <div data-cn-blur-radius="4" data-cn-blur-mode="content"
+                     style="position: absolute; left: 85px; top: 30px; width: 15px; height: 15px; background-color: #00FF00;" />
+            </body></rml>)"));
+        ui.open("effects",effects);
+        SDL_SetRenderDrawColor(renderer.get(),255,0,0,255);
+        SDL_RenderClear(renderer.get());
+        SDL_SetRenderDrawColor(renderer.get(),0,0,255,255);
+        const SDL_FRect half{50,0,100,100};
+        SDL_RenderFillRect(renderer.get(),&half);
+        ui.render(150,100,1.f);
+        SDL_RenderPresent(renderer.get());
+        const auto backdrop=pixel(surface.get(),49,42);
+        require(backdrop.r>40 && backdrop.r<225 && backdrop.b>40 && backdrop.b<225,
+                "Backdrop blur must sample the world on both sides of an edge");
+        const auto sharp=pixel(surface.get(),49,31);
+        require(sharp.g==255 && sharp.r==0 && sharp.b==0,"Backdrop blur must preserve foreground drawing");
+        require(pixel(surface.get(),49,19).r>=250 && pixel(surface.get(),50,19).b>=250,
+                "Backdrop blur must be confined to the panel");
+        require(pixel(surface.get(),30,20).r>=250,"The backdrop clip must respect rounded corners");
+        const auto content=pixel(surface.get(),85,35);
+        require(content.g>30 && content.g<230 && content.b>20,"Content blur must soften and blend its edges");
+        require(ui.takeDiagnostics().empty(),"Blur and its composition must produce no render warnings");
         std::cout << "Responsive layout, density, C++ controls, modal input and overlay layering verified\n";
         return 0;
     } catch (const std::exception& error) {

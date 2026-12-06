@@ -1,17 +1,17 @@
 #include "Studio/Qt/AssetEditor.hpp"
 
+#include "AI/LuaBehavior.hpp"
 #include "Core/Interface.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 
 #include <QGraphicsScene>
 #include <QGraphicsTextItem>
 #include <QGraphicsView>
+#include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSplitter>
 #include <QVBoxLayout>
-
-#include <cmath>
 
 namespace cn::studio::qt {
 namespace {
@@ -44,14 +44,30 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
     connect(source_->document(),&QTextDocument::redoAvailable,this,[this]{ if (changed) changed(); });
     if (path.extension()==".rcss" || path.extension()==".lua" || path.extension()==".prefab") {
         layout->addWidget(source_);
+        if (path.extension()==".lua") {
+            auto* diagnose=new QPushButton(tr("Проверить поведение Lua"),this);
+            diagnose->setObjectName("validateLuaBehavior");
+            auto* status=new QLabel(this);
+            status->setWordWrap(true);
+            status->setTextFormat(Qt::PlainText);
+            status->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            status->setObjectName("luaBehaviorStatus");
+            layout->addWidget(diagnose);
+            layout->addWidget(status);
+            connect(source_,&QPlainTextEdit::textChanged,status,&QLabel::clear);
+            connect(diagnose,&QPushButton::clicked,this,[this,status]{
+                try {
+                    const auto draft=source();
+                    LuaBehavior behavior(path,&draft);
+                    status->setText(tr("Player может загрузить этот модуль поведения."));
+                } catch (const std::exception& failure) {
+                    status->setText(QString::fromUtf8(failure.what()));
+                }
+            });
+        }
         return;
     }
-    bool responsive=path.extension()==".ui";
-    if (responsive) {
-        try { responsive=uiDocument(path,saved_).version==2; }
-        catch (const std::exception&) {}
-    }
-    if (responsive) {
+    if (path.extension()==".ui" || path.extension()==".rml") {
         ui_=new UiEditor(path,project,fallbackFont,source_,this);
         ui_->sourceOverrides=[this]{ return sourceOverrides?sourceOverrides():UiSources{}; };
         ui_->openStyle=[this](const fs::path& file){ if (openStyle) openStyle(file); };
@@ -78,6 +94,16 @@ bool AssetEditor::canRedo() const { return source_->document()->isRedoAvailable(
 void AssetEditor::history(bool redo) { if (redo) source_->redo(); else source_->undo(); }
 void AssetEditor::refreshUi() { if (ui_) ui_->refresh(); }
 
+UiEditor* AssetEditor::createUiView(const Project& project,const fs::path& fallbackFont,QWidget* parent) {
+    auto* source=new QPlainTextEdit(parent);
+    source->setObjectName("assetSource");
+    source->setDocument(source_->document());
+    auto* view=new UiEditor(path,project,fallbackFont,source,parent,true);
+    view->sourceOverrides=[this]{ return sourceOverrides?sourceOverrides():UiSources{}; };
+    view->openStyle=[this](const fs::path& file){ if (openStyle) openStyle(file); };
+    return view;
+}
+
 void AssetEditor::save() {
     if (!dirty()) return;
     if (readText(path)!=saved_) throw std::runtime_error("Asset was changed externally: "+path.string());
@@ -102,31 +128,10 @@ void AssetEditor::preview() {
     preview_->clear();
     preview_->setBackgroundBrush(QColor(34,39,49));
     try {
-        if (path.extension()==".novel") drawNovel();
-        else drawRml();
+        drawNovel();
     } catch (const std::exception& error) {
         preview_->clear();
         textAt(preview_,error.what(),QRectF(8,8,464,254));
-    }
-}
-
-void AssetEditor::drawRml() {
-    const auto data=source_->toPlainText().toUtf8();
-    for (const auto& element : interfaceElements(std::string_view(data.constData(),data.size()),path)) {
-        const QRectF bounds(element.bounds[0],element.bounds[1],element.bounds[2],element.bounds[3]);
-        if (!std::isfinite(bounds.x()) || !std::isfinite(bounds.y()) || !std::isfinite(bounds.width()) ||
-            !std::isfinite(bounds.height()) || bounds.width()>4096 || bounds.height()>4096) continue;
-        if (element.tag=="img" && !element.text.empty()) {
-            const auto image=QString::fromStdU16String(Project{root_/"project.cnproj",{}}.asset(element.text).u16string());
-            const QPixmap picture(image);
-            if (!picture.isNull())
-                preview_->addPixmap(picture.scaled(bounds.size().toSize()))->setPos(bounds.topLeft());
-        } else {
-            auto fill=QBrush(Qt::NoBrush);
-            if (const auto& bg=element.background) fill=QColor((*bg)[0],(*bg)[1],(*bg)[2],(*bg)[3]);
-            preview_->addRect(bounds,QPen(QColor(108,124,145)),fill);
-            if (element.tag!="div") textAt(preview_,element.text,bounds);
-        }
     }
 }
 

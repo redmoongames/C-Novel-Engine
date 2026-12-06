@@ -111,7 +111,10 @@ std::vector<InteractionAction> readInteraction(const Json& node, const Json& gam
             else if (kind == "toggle_light") result.kind = Kind::ToggleLight;
             else throw std::runtime_error("Unknown interaction action: " + kind);
             result.target = action.at("target");
-            if (result.kind == Kind::LoadScene) result.spawn = action.value("spawn", std::string{});
+            if (result.kind == Kind::LoadScene) {
+                result.spawn=action.value("spawn",std::string{});
+                result.map=action.value("map",std::string{});
+            }
             if (result.target.empty()) throw std::runtime_error("Interaction action needs a target: " + kind);
         }
         if (!actions.empty() && actions.back().kind == Kind::LoadScene)
