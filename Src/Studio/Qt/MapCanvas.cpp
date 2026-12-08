@@ -143,6 +143,16 @@ void MapCanvas::frameSelection() {
     }
 }
 
+void MapCanvas::frameMap() {
+    if (!map_ || map_->columns<=0 || map_->rows<=0) return;
+    const auto top=map_->room?(roomTopPadding-map_->room->plan.wallHeight-1)*map_->tileHeight:0;
+    const auto bounds=QRectF(0,top,map_->columns*map_->tileWidth,map_->rows*map_->tileHeight-top);
+    center_=bounds.center();
+    zoom_=std::clamp(std::min(std::max(width()-32,1)/bounds.width(),std::max(height()-32,1)/bounds.height()),.05,4.);
+    frameDirty_=true;
+    update();
+}
+
 QPointF MapCanvas::canvasToMap(QPointF position) const {
     return center_+(position-QPointF{width()/2.,height()/2.})/zoom_;
 }
@@ -189,6 +199,7 @@ void MapCanvas::paintEvent(QPaintEvent*) {
                            surface_->pitch,QImage::Format_RGBA8888);
         painter.drawImage(QPoint{0,0},frame);
         if (map_->room) drawRoomGuides(painter);
+        if (gridStroke_) drawGridStroke(painter);
         if (combatGuidesVisible_) drawCombatGuides(painter);
         if (drag_ && drag_->move && drag_->target) {
             const auto& target=*drag_->target;
@@ -269,20 +280,24 @@ void MapCanvas::drawRoomGuides(QPainter& painter) {
             valid=room.plan.walkable(room.atMapCell(x,y));
         if (!valid) drawOverlay(painter,rectangle(box),QColor(252,103,109),true);
     }
-    if (roomStroke_) {
-        const auto tint=roomStroke_->modifiers.testFlag(Qt::AltModifier)?QColor(252,103,109):QColor(82,229,146);
-        const auto& stroke=*roomStroke_;
-        if (stroke.rectangle) {
-            const auto a=stroke.cells.front(),b=stroke.cells.back();
-            drawOverlay(painter,cellRect({std::min(a.x,b.x),std::min(a.y,b.y)},std::abs(a.x-b.x)+1,std::abs(a.y-b.y)+1),tint,false);
-        } else for (const auto cell:stroke.cells) drawOverlay(painter,cellRect(cell),tint,false);
-    }
     if (roomGhost_) {
         const bool invalid=!roomGhost_->problem.empty();
         const auto tint=invalid?QColor(252,103,109):QColor(82,229,146);
         drawGhost(painter,roomGhost_->sprite,{},tint);
         drawOverlay(painter,rectangle(roomGhost_->footprint),tint,invalid);
     }
+}
+
+void MapCanvas::drawGridStroke(QPainter& painter) {
+    const auto& stroke=*gridStroke_;
+    const auto tint=stroke.modifiers.testFlag(Qt::AltModifier)?QColor(252,103,109):QColor(82,229,146);
+    const auto w=map_->tileWidth,h=map_->tileHeight;
+    if (stroke.rectangle) {
+        const auto a=stroke.cells.front(),b=stroke.cells.back();
+        drawOverlay(painter,{std::min(a.x,b.x)*double(w),std::min(a.y,b.y)*double(h),
+            (std::abs(a.x-b.x)+1)*double(w),(std::abs(a.y-b.y)+1)*double(h)},tint,false);
+    } else for (const auto cell:stroke.cells)
+        drawOverlay(painter,{cell.x*double(w),cell.y*double(h),double(w),double(h)},tint,false);
 }
 
 void MapCanvas::drawLightMarkers(QPainter& painter) {
@@ -428,8 +443,8 @@ bool MapCanvas::drawGhost(QPainter& painter,const MapSprite& sprite,QPointF offs
 }
 
 bool MapCanvas::cancelInteraction() {
-    if (roomStroke_ || roomGhost_) {
-        roomStroke_.reset();
+    if (gridStroke_ || roomGhost_) {
+        gridStroke_.reset();
         roomGhost_.reset();
         update();
         return true;
@@ -498,9 +513,9 @@ void MapCanvas::mousePressEvent(QMouseEvent* event) {
     }
     if (!map_ || event->button()!=Qt::LeftButton) return;
     const auto point=canvasToMap(event->position());
-    if (const auto mode=onRoomStart?onRoomStart():0;map_->room && mode) {
+    if (const auto mode=onGridStart?onGridStart(event->modifiers()):GridGesture::None;mode!=GridGesture::None) {
         setFocus();
-        roomStroke_=RoomStroke{{mapCell(event->position())},mode==2,event->modifiers()};
+        gridStroke_=GridStroke{{mapCell(event->position())},mode==GridGesture::Rectangle,event->modifiers()};
         update();
         return;
     }
@@ -541,18 +556,18 @@ void MapCanvas::mouseMoveEvent(QMouseEvent* event) {
         update();
         return;
     }
-    if (roomStroke_) { addRoomPoint(mapCell(event->position())); return; }
+    if (gridStroke_) { addGridPoint(mapCell(event->position())); return; }
     updateMove(event->position());
 }
 
 void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
     if (pan_ && event->button()==panButton_) { pan_.reset(); panButton_=Qt::NoButton; return; }
-    if (roomStroke_ && event->button()==Qt::LeftButton) {
-        addRoomPoint(mapCell(event->position()));
-        auto stroke=std::move(*roomStroke_);
-        roomStroke_.reset();
+    if (gridStroke_ && event->button()==Qt::LeftButton) {
+        addGridPoint(mapCell(event->position()));
+        auto stroke=std::move(*gridStroke_);
+        gridStroke_.reset();
         update();
-        if (onRoomStroke) onRoomStroke(stroke.cells,stroke.modifiers);
+        if (onGridStroke) onGridStroke(stroke.cells,stroke.modifiers);
         return;
     }
     if (!drag_ || event->button()!=Qt::LeftButton) return;
@@ -570,8 +585,8 @@ RoomCell MapCanvas::mapCell(QPointF point) const {
     return {int(std::floor(world.x()/map_->tileWidth)),int(std::floor(world.y()/map_->tileHeight))};
 }
 
-void MapCanvas::addRoomPoint(RoomCell cell) {
-    auto& stroke=*roomStroke_;
+void MapCanvas::addGridPoint(RoomCell cell) {
+    auto& stroke=*gridStroke_;
     cell.x=std::clamp(cell.x,-1,map_->columns);
     cell.y=std::clamp(cell.y,-1,map_->rows);
     if (cell==stroke.cells.back()) return;
@@ -587,9 +602,8 @@ void MapCanvas::addRoomPoint(RoomCell cell) {
             const int twice=2*error;
             if (twice>=dy) { error+=dy; last.x+=sx; }
             if (twice<=dx) { error+=dx; last.y+=sy; }
-            if (std::ranges::find(stroke.cells,last)==stroke.cells.end()) stroke.cells.push_back(last);
+            stroke.cells.push_back(last);
         }
-        if (stroke.cells.back()!=cell) stroke.cells.push_back(cell);
     }
     update();
 }
@@ -669,7 +683,7 @@ void MapCanvas::hideEvent(QHideEvent* event) {
 void MapCanvas::wheelEvent(QWheelEvent* event) {
     if (!map_ || drag_) return;
     const auto anchor=canvasToMap(event->position());
-    zoom_=std::clamp(zoom_*std::pow(1.15,event->angleDelta().y()/120.),.35,6.);
+    zoom_=std::clamp(zoom_*std::pow(1.15,event->angleDelta().y()/120.),.05,6.);
     center_+=anchor-canvasToMap(event->position());
     frameDirty_=true;
     update();

@@ -24,6 +24,7 @@
 #include <QFileSystemModel>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDockWidget>
 #include <QDir>
 #include <QUuid>
 #include <QFont>
@@ -270,6 +271,7 @@ StudioWindow::StudioWindow() {
     workspace_->registerTab("inspector",tr("Инспектор"),inspectorDock_,Workspace::TabType::Panel);
     inspector_->onAddSceneRoot=[this](bool canvas){ run([&]{ if (canvas) selectInterfaceLayout(true); else addMapRoot(); }); };
     inspector_->onOpenMapTools=[this]{ openSelectedMapTools(); };
+    inspector_->onOpenVisualMap=[this]{ run([this]{ openVisualMapEditor(); }); };
     inspector_->onCreateLua=[this](const std::string& id){ run([&]{ createLuaScript(id); }); };
     inspector_->onSavePrefab=[this](const std::string& id){ run([&]{ saveObjectPrefab(id); }); };
     inspector_->onEdit=[this](const std::vector<std::string>& ids,const InspectorEdit& edit){
@@ -334,8 +336,12 @@ StudioWindow::StudioWindow() {
     assetStore_=new AssetStorePanel(resourceRoot()/"Asset-Store",localPackageRoot(),workspace_);
     assetStore_->revealInProject=[this](const std::string& folder){ run([&]{ revealAsset(folder); }); };
     workspace_->registerTab("asset-store",tr("Asset Store"),assetStore_,Workspace::TabType::Panel);
-    roomPanel_=new RoomPanel(workspace_);
-    workspace_->registerTab("rooms",tr("Комнаты"),roomPanel_,Workspace::TabType::Panel);
+    auto* roomHost=new QWidget(workspace_);
+    roomPanelHome_=new QVBoxLayout(roomHost);
+    roomPanelHome_->setContentsMargins(0,0,0,0);
+    roomPanel_=new RoomPanel(roomHost);
+    roomPanelHome_->addWidget(roomPanel_);
+    workspace_->registerTab("rooms",tr("Комнаты"),roomHost,Workspace::TabType::Panel);
     roomPanel_->onNewRoom=[this]{run([this]{addRoomRoot();});};
     roomPanel_->onEdit=[this](const std::string& key,const Json& value){run([&]{roomSetting(key,value);});};
     roomPanel_->onTargetChanged=[this]{roomWall_.reset();roomZone_=roomPanel_->zone();refreshRoomPanel();};
@@ -346,7 +352,8 @@ StudioWindow::StudioWindow() {
             document_->selectObject(id);
             rpgHierarchy_->setSelection(document_->selection());
             refreshInspector();
-            openTilePalette();
+            if (visualDock_ && !visualDock_->isHidden()) tileList_->setFocus();
+            else openTilePalette();
         }
     };
     roomPanel_->onNewZone=[this]{run([this]{
@@ -387,8 +394,12 @@ StudioWindow::StudioWindow() {
     console_->setMaximumBlockCount(2000);
     workspace_->registerTab("console",tr("Консоль"),console_,Workspace::TabType::Panel);
 
-    auto* tilePanel=new QWidget(workspace_);
-    auto* tileForm=new QFormLayout(tilePanel);
+    auto* tileHost=new QWidget(workspace_);
+    tilePanelHome_=new QVBoxLayout(tileHost);
+    tilePanelHome_->setContentsMargins(0,0,0,0);
+    auto* tilePanel=tilePanel_=new QWidget(tileHost);
+    tilePanelHome_->addWidget(tilePanel_);
+    auto* tileForm=tileForm_=new QFormLayout(tilePanel);
     tileLayer_=new QComboBox(tilePanel);
     tileLayer_->setObjectName("tileLayerPicker");
     tileset_=new QComboBox(tilePanel);
@@ -428,7 +439,7 @@ StudioWindow::StudioWindow() {
     auto* tileHelp=new QLabel(tr("Щелчок рисует. Shift берёт образец. Option стирает."),tilePanel);
     tileHelp->setWordWrap(true);
     tileForm->addRow(tileHelp);
-    workspace_->registerTab("tiles",tr("Палитра тайлов"),tilePanel,Workspace::TabType::Panel);
+    workspace_->registerTab("tiles",tr("Палитра тайлов"),tileHost,Workspace::TabType::Panel);
 
     layoutSave_.setSingleShot(true);
     layoutSave_.setInterval(250);
@@ -477,6 +488,7 @@ StudioWindow::StudioWindow() {
     redo_=edit->addAction(tr("Повторить"),this,[this]{ run([this]{ editHistory(true); }); });
     redo_->setObjectName("redoScene");
     redo_->setShortcut(QKeySequence::Redo);
+    setupVisualMapEditor();
     inspector_->onHistory=[this](bool redo){
         auto* action=redo?redo_:undo_;
         if (action->isEnabled()) action->trigger();
@@ -507,6 +519,7 @@ StudioWindow::StudioWindow() {
     workspace_->populatePanelMenu(*window,[this](const std::string& panel){ openPanel(panel); });
     for (auto* action : window->actions())
         if (action->data().toString()=="asset-store") action->setObjectName("openAssetStore");
+    window->addAction(tr("Визуальный редактор карты"),this,[this]{ run([this]{ openVisualMapEditor(); }); });
     window->addSeparator();
     window->addAction(tr("Сбросить раскладку"),this,[this]{ resetWorkspace(); });
 
@@ -559,6 +572,7 @@ StudioWindow::StudioWindow() {
 }
 
 StudioWindow::~StudioWindow() {
+    visualDock_->hide();
     if (player_.state()!=QProcess::NotRunning) {
         player_.disconnect(this);
         player_.kill();
@@ -654,6 +668,7 @@ bool StudioWindow::leaveProject() {
     if (project_) writeJson(project_->root()/".cnovels"/"QtAgent"/"studio.json",agentState(false));
     lastAgentState_=nullptr;
     stopPreview();
+    visualDock_->hide();
     for (const auto& tab : previouslyOpen) workspace_->forgetTab(tab);
     documents_.clear();
     assetEditors_.clear();
@@ -960,6 +975,13 @@ void StudioWindow::loadSceneTab(const std::string& id) {
     if (mapNode) document.editorMap=mapNode->at("id");
     const auto empty=Json::array();
     canvas->setMap(std::move(map),mapNode && mapNode->contains("children")?mapNode->at("children"):empty,true,document.editorHidden,document.editorLocked);
+    bindMapCanvas(id,canvas);
+    workspace_->registerTab(sceneTab(id),QFileInfo(pathString(document.path)).completeBaseName(),page);
+    auto& entry=documents_.emplace(id,SceneTab{std::move(document),canvas,page}).first->second;
+    refreshSceneUi(entry);
+}
+
+void StudioWindow::bindMapCanvas(const std::string& id,MapCanvas* canvas) {
     canvas->onSelect=[this,id](const std::string& node){ activateTab(sceneTab(id)); selectObject(node); };
     canvas->onToggleSelect=[this,id](const std::string& node){ activateTab(sceneTab(id)); toggleObjectSelection(node); };
     canvas->onDeleteSelection=[this,id]{
@@ -984,16 +1006,48 @@ void StudioWindow::loadSceneTab(const std::string& id) {
             if (moveSceneObject(*project_,*document_,node,x,y)) refreshMap();
         });
     };
-    canvas->onRoomStart=[this,id,canvas] {
-        if (sceneId_!=id || !canvas->world() || !canvas->world()->room || roomPanel_->mode()!=RoomPanel::Plan) return 0;
+    canvas->onGridStart=[this,id,canvas](Qt::KeyboardModifiers mods) {
+        using Gesture=MapCanvas::GridGesture;
+        if (sceneId_!=id || activeAsset_ || !canvas->world()) return Gesture::None;
+        const bool visual=canvas==visualCanvas_;
+        if (!canvas->world()->room) {
+            if (!visual || tileLayer_->currentIndex()<=0 || mods.testFlag(Qt::ShiftModifier)) return Gesture::None;
+            switch (MapTool(visualTool_->currentIndex())) {
+            case MapTool::Brush:
+            case MapTool::Erase: return Gesture::Stroke;
+            case MapTool::Rectangle: return Gesture::Rectangle;
+            default: return Gesture::None;
+            }
+        }
+        if (roomPanel_->mode()!=RoomPanel::Plan) return Gesture::None;
         const auto* group=workspace_->layout().group(workspace_->layout().groupWith("rooms"));
-        if (!group || group->selected!="rooms") return 0;
-        return roomPanel_->tool()==RoomPanel::Rectangle?2:1;
+        if (!visual && (!group || group->selected!="rooms")) return Gesture::None;
+        return roomPanel_->tool()==RoomPanel::Rectangle?Gesture::Rectangle:Gesture::Stroke;
     };
-    canvas->onRoomStroke=[this,id,canvas](const std::vector<RoomCell>& cells,Qt::KeyboardModifiers mods){
+    canvas->onGridStroke=[this,id,canvas](const std::vector<RoomCell>& cells,Qt::KeyboardModifiers mods){
         run([&]{
-            if (sceneId_!=id || !canvas->world() || !canvas->world()->room || cells.empty()) return;
-            const auto& room=*canvas->world()->room;
+            if (sceneId_!=id || activeAsset_ || !canvas->world() || cells.empty()) return;
+            const auto& world=*canvas->world();
+            const auto rectangle=[&](auto paint) {
+                const auto a=cells.front(),b=cells.back();
+                for (int y=std::max(0,std::min(a.y,b.y));y<=std::min(world.rows-1,std::max(a.y,b.y));++y)
+                    for (int x=std::max(0,std::min(a.x,b.x));x<=std::min(world.columns-1,std::max(a.x,b.x));++x)
+                        paint(RoomCell{x,y});
+            };
+            if (!world.room) {
+                const auto layer=tileLayer_->currentData().toString().toStdString();
+                if (layer.empty()) return;
+                const auto tool=MapTool(visualTool_->currentIndex());
+                const auto gid=mods.testFlag(Qt::AltModifier)||tool==MapTool::Erase?0:tileGid_->value();
+                if (tool==MapTool::Rectangle) {
+                    std::vector<RoomCell> area;
+                    rectangle([&](RoomCell cell){ area.push_back(cell); });
+                    paintTiles(*project_,*document_,layer,area,gid);
+                } else paintTiles(*project_,*document_,layer,cells,gid);
+                refreshMap();
+                return;
+            }
+            const auto& room=*world.room;
             const auto tool=roomPanel_->tool();
             roomWall_.reset();
             if (tool==RoomPanel::Opening) {
@@ -1022,12 +1076,8 @@ void StudioWindow::loadSceneTab(const std::string& id) {
                     else stones.erase(cell);
                     floor[cell.y*room.plan.columns+cell.x]=stones.contains(cell)?std::string{}:zone;
                 };
-                if (tool==RoomPanel::Rectangle) {
-                    const auto a=cells.front(),b=cells.back();
-                    for (int y=std::max(0,std::min(a.y,b.y));y<=std::min(canvas->world()->rows-1,std::max(a.y,b.y));++y)
-                        for (int x=std::max(0,std::min(a.x,b.x));x<=std::min(canvas->world()->columns-1,std::max(a.x,b.x));++x)
-                            paint({x,y});
-                } else for (const auto cell:cells) paint(cell);
+                if (tool==RoomPanel::Rectangle) rectangle(paint);
+                else for (const auto cell:cells) paint(cell);
                 if (!stones.empty() || layout.contains("masonry")) {
                     layout["masonry"]=Json::array();
                     for (const auto cell:stones) layout["masonry"].push_back({cell.x,cell.y});
@@ -1071,9 +1121,11 @@ void StudioWindow::loadSceneTab(const std::string& id) {
         const auto scene=documents_.find(id);
         if (scene==documents_.end() || !canvas->world()) return false;
         const auto& world=*canvas->world();
+        const bool visual=canvas==visualCanvas_;
+        if (visual && (sceneId_!=id || activeAsset_)) return false;
         if (world.room && sceneId_==id) {
             const auto* panel=workspace_->layout().group(workspace_->layout().groupWith("rooms"));
-            const bool active=panel&&panel->selected=="rooms";
+            const bool active=visual || (panel&&panel->selected=="rooms");
             if (roomPanel_->mode()==RoomPanel::Furniture && roomPlace_) {
                 roomPlace_=false;
                 const auto asset=roomPanel_->furnitureAsset();
@@ -1088,9 +1140,15 @@ void StudioWindow::loadSceneTab(const std::string& id) {
                 return true;
             }
         }
-        if (!tileMapSelected(scene->second.document)) return false;
-        const auto* group=workspace_->layout().group(workspace_->layout().groupWith("tiles"));
-        if ((!group || group->selected!="tiles") && !(world.room&&roomPanel_->mode()==RoomPanel::Finish&&roomPanel_->manual())) return false;
+        const bool roomFinish=world.room&&roomPanel_->mode()==RoomPanel::Finish&&roomPanel_->manual();
+        const bool sample=mods.testFlag(Qt::ShiftModifier) || (visual && !world.room && MapTool(visualTool_->currentIndex())==MapTool::Sample);
+        if (visual) {
+            if (!roomFinish && (world.room || !sample)) return false;
+        } else {
+            if (!tileMapSelected(scene->second.document)) return false;
+            const auto* group=workspace_->layout().group(workspace_->layout().groupWith("tiles"));
+            if ((!group || group->selected!="tiles") && !roomFinish) return false;
+        }
         activateTab(sceneTab(id));
         const auto layer=world.room?(world.room->wallAt(x,y,world.columns)?"walls":world.room->plan.walkable(world.room->atMapCell(x,y))?"floor":""):
             tileLayer_->currentData().toString().toStdString();
@@ -1099,10 +1157,11 @@ void StudioWindow::loadSceneTab(const std::string& id) {
         const auto& map=*canvas->world();
         if (x<0 || y<0 || x>=map.columns || y>=map.rows) return true;
         run([&]{
-            if (mods.testFlag(Qt::ShiftModifier)) {
+            if (sample) {
                 for (const auto* layers : {&map.back,&map.front})
                     for (const auto& entry : *layers)
-                        if (entry.name==layer) tileGid_->setValue(entry.cells.at(y*entry.width+x)&0x1fffffff);
+                        if (entry.name==layer && x<entry.width && y<entry.height)
+                            tileGid_->setValue(entry.cells.at(y*entry.width+x)&0x1fffffff);
                 return;
             }
             paintTile(*project_,*document_,layer,x,y,mods.testFlag(Qt::AltModifier)?0:gid);
@@ -1110,9 +1169,6 @@ void StudioWindow::loadSceneTab(const std::string& id) {
         });
         return true;
     };
-    workspace_->registerTab(sceneTab(id),QFileInfo(pathString(document.path)).completeBaseName(),page);
-    auto& entry=documents_.emplace(id,SceneTab{std::move(document),canvas,page}).first->second;
-    refreshSceneUi(entry);
 }
 
 void StudioWindow::refreshSceneUi(SceneTab& entry) {
@@ -1226,6 +1282,7 @@ void StudioWindow::activateTab(const std::string& tab) {
     if (const auto asset=assetEditors_.find(tab);asset!=assetEditors_.end()) {
         activeAsset_=asset->second;
         syncUiDocks();
+        refreshVisualMap();
         refreshInspector();
         layoutSave_.start();
         return;
@@ -1260,6 +1317,7 @@ void StudioWindow::syncHierarchy() {
     else syncSceneMenu();
     syncUiDocks();
     refreshTiles();
+    refreshVisualMap();
     refreshInspector();
 }
 
@@ -1517,6 +1575,7 @@ void StudioWindow::refreshRoomPanel() {
                          room?room->orphanedFinish:0);
     if (canvas_) canvas_->setRoomHighlight(roomPanel_->mode()==RoomPanel::Plan,
         roomPanel_->mode()==RoomPanel::Finish&&!roomPanel_->manual(),roomWall_,roomZone_);
+    refreshVisualMapTools();
 }
 
 void StudioWindow::selectInterfaceLayout(bool createInterface,const std::string& novelMode) {
@@ -1648,6 +1707,10 @@ void StudioWindow::closeTabs(const std::vector<std::string>& tabs) {
 }
 
 void StudioWindow::resetWorkspace() {
+    if (!visualDock_->isHidden()) {
+        addDockWidget(Qt::BottomDockWidgetArea,visualDock_);
+        visualDock_->setFloating(false);
+    }
     auto layout=WorkspaceLayout::defaults();
     const int center=layout.editorGroup();
     for (const auto& tab : documentTabs()) if (workspace_->layout().groupWith(tab)) layout.open(tab,center);
@@ -1787,6 +1850,7 @@ void StudioWindow::addTileset(const std::string& asset) {
 
 void StudioWindow::openSelectedMapTools() {
     if (!document_ || !tileMapSelected(*document_)) return;
+    if (!visualDock_->isHidden()) return;
     const auto* map=editingMap(*document_);
     if (map && map->contains("roomLayout")) openPanel("rooms");
     else openTilePalette();
@@ -1966,7 +2030,7 @@ std::string StudioWindow::addSceneNode(const std::string& type,const std::string
 void StudioWindow::editHistory(bool redo) {
     auto* editor=editingAsset();
     const auto* focus=QApplication::focusWidget();
-    const bool sceneControls=focus && (inspector_->isAncestorOf(focus) ||
+    const bool sceneControls=focus && (inspector_->isAncestorOf(focus) || visualDock_->isAncestorOf(focus) ||
         (rpgHierarchy_->isAncestorOf(focus) && rpgHierarchy_->selectedElement().first.empty()));
     if (editor && (activeAsset_ || (!sceneControls && (redo?editor->canRedo():editor->canUndo())))) {
         editor->history(redo);
@@ -1992,6 +2056,7 @@ void StudioWindow::saveAll() {
 }
 
 void StudioWindow::closeFocusedTab() {
+    if (visualDock_->isAncestorOf(QApplication::focusWidget())) { visualDock_->hide(); return; }
     auto tab=workspace_->focusedTab();
     if (tab.empty() && activeAsset_)
         for (const auto& [id,asset] : assetEditors_) if (activeAsset_==asset) tab=id;

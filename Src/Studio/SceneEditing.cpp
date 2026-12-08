@@ -245,25 +245,22 @@ bool attachTileset(const Project& project, Document& document, const std::string
 }
 
 void paintTile(const Project& project, Document& document, const std::string& layer, int x, int y, std::uint32_t gid) {
+    const RoomCell cell{x,y};
+    paintTiles(project,document,layer,std::span(&cell,1),gid);
+}
+
+void paintTiles(const Project& project,Document& document,const std::string& layer,
+                std::span<const RoomCell> cells,std::uint32_t gid) {
     const auto* map=editingMap(document);
-    if (!map) return;
+    if (!map || cells.empty()) return;
     const auto mapId=map->at("id").get<std::string>();
     const auto atlasId=gid & 0x0fffffffu;
     if (map->contains("roomLayout")) {
         const auto world=loadMap2D(project,*map);
         const auto& room=*world.room;
-        std::string key, bucket;
-        if (layer=="walls") {
-            const auto base=room.wallAt(x,y,world.columns);
-            if (!base) return;
-            key=roomKey(*base)+","+std::to_string(base->y+roomTopPadding-y);
-            bucket="wallTiles";
-        } else if (layer=="floor") {
-            const auto cell=room.atMapCell(x,y);
-            if (!room.plan.walkable(cell)) return;
-            key=roomKey(cell);
-            bucket="floorTiles";
-        } else return;
+        const bool walls=layer=="walls";
+        if (!walls && layer!="floor") return;
+        const auto bucket=walls?"wallTiles":"floorTiles";
         Json override;
         if (atlasId) {
             const auto tileset=std::ranges::find_if(world.atlases,[&](const auto& item){
@@ -275,8 +272,20 @@ void paintTile(const Project& project, Document& document, const std::string& la
         }
         document.change([&](Json& data) {
             auto& target=(*findNode(data.at("objects"),mapId))["roomLayout"];
-            if (atlasId) target[bucket][key]=override;
-            else if (target.contains(bucket)) target[bucket].erase(key);
+            for (const auto [x,y]:cells) {
+                std::string key;
+                if (walls) {
+                    const auto base=room.wallAt(x,y,world.columns);
+                    if (!base) continue;
+                    key=roomKey(*base)+","+std::to_string(base->y+roomTopPadding-y);
+                } else {
+                    const auto cell=room.atMapCell(x,y);
+                    if (!room.plan.walkable(cell)) continue;
+                    key=roomKey(cell);
+                }
+                if (atlasId) target[bucket][key]=override;
+                else if (target.contains(bucket)) target[bucket].erase(key);
+            }
         });
         return;
     }
@@ -290,16 +299,23 @@ void paintTile(const Project& project, Document& document, const std::string& la
         auto* node=findNode(data.at("objects"),mapId);
         const auto source=readJson(project.asset(node->at("asset")));
         const auto width=source.at("width").get<int>();
-        if (x<0 || y<0 || x>=width || y>=source.at("height").get<int>()) return;
+        const auto height=source.at("height").get<int>();
+        const auto inside=[&](RoomCell cell){ return cell.x>=0 && cell.y>=0 && cell.x<width && cell.y<height; };
+        if (cells.size()==1 && !inside(cells.front())) return;
         const auto& layers=source.at("layers");
         const auto match=std::find_if(layers.begin(),layers.end(),[&](const auto& entry){
             return entry.value("name",std::string{})==layer && entry.value("type",std::string{})=="tilelayer";
         });
         if (match==layers.end()) throw std::runtime_error("Слой тайлов не найден");
-        const auto index=y*width+x;
-        if (layer=="walls" && (!gid || !match->at("data").at(index).get<std::uint32_t>()))
-            throw std::runtime_error("Облицовка меняется только на существующей стене");
-        (*node)["tileEdits"][layer][std::to_string(index)]=gid;
+        for (const auto cell:cells) {
+            if (!inside(cell)) continue;
+            const auto index=cell.y*width+cell.x;
+            if (layer=="walls" && (!gid || !match->at("data").at(index).get<std::uint32_t>())) {
+                if (cells.size()==1) throw std::runtime_error("Облицовка меняется только на существующей стене");
+                continue;
+            }
+            (*node)["tileEdits"][layer][std::to_string(index)]=gid;
+        }
     });
 }
 

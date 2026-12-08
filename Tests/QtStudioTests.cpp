@@ -31,6 +31,7 @@
 #include <QPainter>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
+#include <QDockWidget>
 #include <QGraphicsView>
 #include <QGraphicsScene>
 #include <QTabWidget>
@@ -41,6 +42,7 @@
 #include <QFileSystemModel>
 #include <QTreeView>
 #include <QListWidget>
+#include <QListView>
 #include <QPushButton>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -1415,7 +1417,9 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                             {"source","../Asset-Store/Redmoon-Games/Locked-Tiles/Tilesets/Locations/Hoshi-Corridor/terrain.tsj"}}})},
                         {"layers",Json::array({
                             {{"name","floor"},{"type","tilelayer"},{"width",32},{"height",18},
-                             {"data",std::vector<int>(32*18,1)}}})}});
+                             {"data",std::vector<int>(32*18,1)}},
+                            {{"name","overhead"},{"type","tilelayer"},{"width",32},{"height",18},
+                             {"data",std::vector<int>(32*18,0)}}})}});
     const auto file=project.scenePath("interactions");
     auto data=cn::readJson(file);
     auto* map=cn::findNode(data.at("objects"),"map");
@@ -1485,6 +1489,31 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         undo->trigger();
         require(!save->isEnabled() && canvas->world()->back.front().cells[136]==1,
                 "Undo must restore the original tile and clean scene state");
+
+        auto* openVisual=studio.findChild<QPushButton*>("openVisualMapEditor");
+        auto* visualDock=studio.findChild<QDockWidget*>("visualMapEditor");
+        auto* visualLayers=studio.findChild<QListView*>("visualMapLayers");
+        auto* visualTool=studio.findChild<QComboBox*>("visualMapTool");
+        auto* visual=static_cast<MapCanvas*>(studio.findChild<QWidget*>("visualMapCanvas"));
+        require(openVisual&&visualDock&&visualLayers&&visualTool&&visual,"The manual map needs a visual editor");
+        openVisual->click();
+        QTest::qWait(40);
+        require(visualDock->isFloating()&&visualLayers->isEnabled(),"Open the editing window with selectable layers");
+        visualLayers->setCurrentIndex(visualLayers->model()->index(layer->findData("overhead"),0));
+        require(layer->currentData()=="overhead","Choose a layer in the editing window");
+        visualTool->setCurrentIndex(3);
+        const auto start=visual->mapToCanvas({136,72}).toPoint();
+        const auto end=visual->mapToCanvas({152,72}).toPoint();
+        require(visual->rect().contains(start)&&visual->rect().contains(end),"Frame the manual map");
+        QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,start);
+        QTest::mouseMove(visual,end);
+        QTest::mouseRelease(visual,Qt::LeftButton,Qt::NoModifier,end);
+        require(visual->world()->front.front().cells[136]==paintGid && canvas->world()->front.front().cells[137]==paintGid &&
+                canvas->world()->back.front().cells[136]==1,"Paint a rectangle into just the selected layer on both canvases");
+        undo->trigger();
+        require(!save->isEnabled()&&visual->world()->front.front().cells[136]==0&&visual->world()->front.front().cells[137]==0,
+                "Undo removes one whole manual gesture");
+        visualDock->close();
 
         tree->setCurrentItem(hierarchyItem(*tree,"test-bed"));
         require(!layer->isEnabled(),"Selecting an object must disable tile painting");

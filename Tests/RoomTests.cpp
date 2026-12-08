@@ -8,9 +8,11 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
+#include <QDockWidget>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
+#include <QToolButton>
 #include <QImage>
 #include <QTemporaryDir>
 #include <QTest>
@@ -221,6 +223,37 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     require(canvas->world()->room->plan.walkable({2,5}),"Painting the plan should rebuild the room");
     undo->trigger();
     require(!canvas->world()->room->plan.walkable({2,5}),"One undo should restore the plan");
+
+    auto* visualButton=window.findChild<QPushButton*>("openVisualMapEditor");
+    auto* dock=window.findChild<QDockWidget*>("visualMapEditor");
+    auto* visual=static_cast<cn::studio::qt::MapCanvas*>(window.findChild<QWidget*>("visualMapCanvas"));
+    require(visualButton&&dock&&visual,"The map inspector must offer the visual editor");
+    visualButton->click();
+    QTest::qWait(50);
+    require(dock->isVisible()&&dock->isFloating()&&dock->isAncestorOf(panel)&&visual->world()->room,
+        "Open the room editor with its canvas and controls in a floating dock");
+    auto* tool=window.findChild<QComboBox*>("roomTool");
+    tool->setCurrentIndex(1);
+    const auto first=visual->mapToCanvas({size*11.5,(cn::roomTopPadding+5.5)*size}).toPoint();
+    const auto last=visual->mapToCanvas({size*12.5,(cn::roomTopPadding+5.5)*size}).toPoint();
+    require(visual->rect().contains(first)&&visual->rect().contains(last),"Frame the room plan in the editor");
+    const auto decor=visual->world()->room->decor;
+    QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,first);
+    QTest::mouseMove(visual,last);
+    QTest::mouseRelease(visual,Qt::LeftButton,Qt::NoModifier,last);
+    require(visual->world()->room->plan.walkable({10,5})&&canvas->world()->room->plan.walkable({11,5})&&
+            visual->world()->room->wallAt(11,cn::roomTopPadding+4,visual->world()->columns)&&
+            visual->world()->room->decor!=decor,"The new floor must regenerate both walls and decoration on both canvases");
+    window.findChild<QToolButton*>("toggleVisualMapDock")->click();
+    QTest::qWait(30);
+    require(!dock->isFloating()&&visual->world()->room->plan.walkable({10,5}),"Docking must keep the active room and edits");
+    undo->trigger();
+    require(!visual->world()->room->plan.walkable({10,5})&&!canvas->world()->room->plan.walkable({11,5}),
+        "One undo should erase the entire visual-editor rectangle on both canvases");
+    dock->close();
+    QTest::qWait(30);
+    require(dock->isHidden()&&!dock->isAncestorOf(panel),"Closing the dock must return the original room tools");
+
     mode->setCurrentIndex(1);
     const auto region=canvas->mapToCanvas({size*3.5,(cn::roomTopPadding+1.5)*size}).toPoint();
     QTest::mouseClick(canvas,Qt::LeftButton,Qt::NoModifier,region);

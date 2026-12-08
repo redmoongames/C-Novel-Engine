@@ -17,5 +17,7 @@ void placeFurnitureAsset(const Project& project, Document& document, const std::
                          std::optional<SDL_FPoint> anchor={});
 bool attachTileset(const Project& project, Document& document, const std::string& asset);
 void paintTile(const Project& project, Document& document, const std::string& layer, int x, int y, std::uint32_t gid);
+void paintTiles(const Project& project, Document& document, const std::string& layer,
+                std::span<const RoomCell> cells, std::uint32_t gid);
 
 }

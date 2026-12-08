@@ -13,6 +13,9 @@
 
 class QAction;
 class QComboBox;
+class QDockWidget;
+class QFormLayout;
+class QLabel;
 class QLineEdit;
 class QFileSystemModel;
 class QTreeView;
@@ -25,6 +28,7 @@ class QStackedWidget;
 class QToolBar;
 class QTabWidget;
 class QTemporaryDir;
+class QVBoxLayout;
 template<class T> class QFutureWatcher;
 
 namespace cn { struct ProjectCatalog; }
@@ -55,6 +59,7 @@ protected:
     void changeEvent(QEvent* event) override;
 
 private:
+    enum class MapTool { Select, Brush, Erase, Rectangle, Sample };
     void chooseProject();
     void loadProjectList();
     bool leaveProject();
@@ -80,6 +85,7 @@ private:
     UiSources uiSourceOverrides() const;
     struct SceneTab;
     void loadSceneTab(const std::string& id);
+    void bindMapCanvas(const std::string& id, MapCanvas* canvas);
     void refreshSceneUi(SceneTab& entry);
     AssetEditor* editingAsset() const;
     std::vector<std::string> tabsClosingWithUiAssets(const std::vector<std::string>& tabs) const;
@@ -103,6 +109,10 @@ private:
     void addFurniture(const std::string& asset);
     void addTileset(const std::string& asset);
     void openSelectedMapTools();
+    void setupVisualMapEditor();
+    void openVisualMapEditor();
+    void refreshVisualMap();
+    void refreshVisualMapTools();
     void openTilePalette();
     void refreshTiles();
     void chooseAtlas();
@@ -177,7 +187,17 @@ private:
     QComboBox *tileLayer_, *tileset_;
     QListView* tileList_;
     TileAtlasModel* tileModel_;
+    QWidget* tilePanel_;
+    QFormLayout* tileForm_;
     RoomPanel* roomPanel_;
+    QVBoxLayout *roomPanelHome_, *tilePanelHome_, *visualControls_;
+    QPushButton *visualRoomLink_, *visualTileLink_;
+    QDockWidget* visualDock_=nullptr;
+    MapCanvas* visualCanvas_;
+    QLabel* visualMapInfo_;
+    QListView* visualLayers_;
+    QComboBox* visualTool_;
+    std::string visualSceneId_, visualMapId_;
     std::optional<RoomCell> roomWall_;
     std::string roomZone_;
     bool roomPlace_=false;

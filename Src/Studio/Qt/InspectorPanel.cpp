@@ -608,6 +608,9 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.button(room?tr("Редактировать комнату"):tr("Открыть палитру тайлов"),[this]{
             if (onOpenMapTools) onOpenMapTools();
         })->setObjectName("openMapTools");
+        form.button(tr("Визуальный редактор"),[this]{
+            if (onOpenVisualMap) onOpenVisualMap();
+        })->setObjectName("openVisualMapEditor");
         form.text(tr("Фоновый свет"),"ambient",node.value("ambient",std::string{"#504858"}),Form::InputKind::Color);
     }
     if (type=="Furniture") {

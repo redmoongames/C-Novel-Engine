@@ -111,6 +111,7 @@ RoomPanel::RoomPanel(QWidget* parent):QWidget(parent) {
         updatePage();
         if (!painting_ && onModeChanged) onModeChanged();
     });
+    connect(manual_,&QCheckBox::toggled,this,[this]{ if (!painting_ && onModeChanged) onModeChanged(); });
     connect(zones_,&QComboBox::activated,this,[this]{if (onTargetChanged) onTargetChanged();});
     connect(height_,&QSpinBox::valueChanged,this,[this](int h){if (!painting_&&onEdit) onEdit("wallHeight",h);});
     connect(addZone,&QPushButton::clicked,this,[this]{if (onNewZone) onNewZone();});

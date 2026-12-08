@@ -29,13 +29,15 @@ public:
     void showCombatGuides(bool visible);
     void setCombatPreview(const Json& combat);
     void frameSelection();
+    void frameMap();
     void selectObjects(const std::vector<std::string>& ids);
     bool cancelInteraction();
     QPointF mapToCanvas(QPointF world) const;
     const std::optional<Map2D>& world() const { return map_; }
     std::function<bool(int,int,Qt::KeyboardModifiers)> onTile;
-    std::function<int()> onRoomStart; // 0 selects normally, 1 draws a stroke, 2 draws a rectangle.
-    std::function<void(const std::vector<RoomCell>&,Qt::KeyboardModifiers)> onRoomStroke;
+    enum class GridGesture { None, Stroke, Rectangle };
+    std::function<GridGesture(Qt::KeyboardModifiers)> onGridStart;
+    std::function<void(const std::vector<RoomCell>&,Qt::KeyboardModifiers)> onGridStroke;
     std::function<std::optional<RoomGhost>(const fs::path&,RoomCell)> onRoomFurnitureGhost;
     std::function<void(const fs::path&,RoomCell)> onRoomFurnitureDrop;
     void setRoomHighlight(bool plan,bool visible,std::optional<RoomCell> wall,std::string zone);
@@ -101,7 +103,8 @@ private:
     QPointF canvasToMap(QPointF position) const;
     const Marker* selectedMarker() const;
     RoomCell mapCell(QPointF point) const;
-    void addRoomPoint(RoomCell cell);
+    void addGridPoint(RoomCell cell);
+    void drawGridStroke(QPainter& painter);
     void drawRoomGuides(QPainter& painter);
 
     std::optional<Map2D> map_;
@@ -113,12 +116,12 @@ private:
     std::map<std::string_view,std::vector<const MapSprite*>> objectSprites_;
     std::map<fs::path,QImage> ghostImages_;
     std::optional<Drag> drag_;
-    struct RoomStroke {
+    struct GridStroke {
         std::vector<RoomCell> cells;
         bool rectangle;
         Qt::KeyboardModifiers modifiers;
     };
-    std::optional<RoomStroke> roomStroke_;
+    std::optional<GridStroke> gridStroke_;
     std::optional<RoomGhost> roomGhost_;
     bool showRoomPlan_=false,showRoomSelection_=false;
     std::optional<RoomCell> roomWall_;
