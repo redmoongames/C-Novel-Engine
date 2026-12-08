@@ -14,12 +14,15 @@
 #include "Studio/Qt/UiEditor.hpp"
 #include "Studio/Qt/ProjectLauncher.hpp"
 #include "Studio/Qt/TileAtlasModel.hpp"
+#include "Studio/Qt/RoomPanel.hpp"
+#include "Studio/AssetStore.hpp"
 
 #include <QAction>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QFileSystemModel>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QUuid>
@@ -243,6 +246,7 @@ StudioWindow::StudioWindow() {
     uiMenu->addAction(tr("Назначить Visual Novel UI…"),this,[this]{ run([this]{ selectInterfaceLayout(false,"modal"); }); });
     uiMenu->addAction(tr("Назначить Radio UI…"),this,[this]{ run([this]{ selectInterfaceLayout(false,"overlay"); }); });
     uiMenu->addAction(tr("Добавить Map 2D…"),this,[this]{ run([this]{ addMapRoot(); }); });
+    uiMenu->addAction(tr("Новая карта комнат…"),this,[this]{run([this]{addRoomRoot();});})->setObjectName("createRoomMap");
     addUi->setMenu(uiMenu);
     workspace_->registerTab("hierarchy",tr("Иерархия"),rpgHierarchy_,Workspace::TabType::Panel);
     rpgHierarchy_->onElementSelected=[this](const std::string& id,const QString& path){ selectUiElement(id,path); };
@@ -265,7 +269,7 @@ StudioWindow::StudioWindow() {
     inspectorDock_->addWidget(inspector_);
     workspace_->registerTab("inspector",tr("Инспектор"),inspectorDock_,Workspace::TabType::Panel);
     inspector_->onAddSceneRoot=[this](bool canvas){ run([&]{ if (canvas) selectInterfaceLayout(true); else addMapRoot(); }); };
-    inspector_->onOpenTiles=[this]{ openTilePalette(); };
+    inspector_->onOpenMapTools=[this]{ openSelectedMapTools(); };
     inspector_->onCreateLua=[this](const std::string& id){ run([&]{ createLuaScript(id); }); };
     inspector_->onSavePrefab=[this](const std::string& id){ run([&]{ saveObjectPrefab(id); }); };
     inspector_->onEdit=[this](const std::vector<std::string>& ids,const InspectorEdit& edit){
@@ -312,6 +316,7 @@ StudioWindow::StudioWindow() {
     assetsModel_=new QFileSystemModel(assets_);
     assetsModel_->setReadOnly(true);
     assets_->setModel(assetsModel_);
+    assets_->setDragEnabled(true);
     assets_->setHeaderHidden(true);
     for (int column=1;column<assetsModel_->columnCount();++column) assets_->hideColumn(column);
     auto* browser=new QWidget(workspace_);
@@ -329,6 +334,53 @@ StudioWindow::StudioWindow() {
     assetStore_=new AssetStorePanel(resourceRoot()/"Asset-Store",localPackageRoot(),workspace_);
     assetStore_->revealInProject=[this](const std::string& folder){ run([&]{ revealAsset(folder); }); };
     workspace_->registerTab("asset-store",tr("Asset Store"),assetStore_,Workspace::TabType::Panel);
+    roomPanel_=new RoomPanel(workspace_);
+    workspace_->registerTab("rooms",tr("Комнаты"),roomPanel_,Workspace::TabType::Panel);
+    roomPanel_->onNewRoom=[this]{run([this]{addRoomRoot();});};
+    roomPanel_->onEdit=[this](const std::string& key,const Json& value){run([&]{roomSetting(key,value);});};
+    roomPanel_->onTargetChanged=[this]{roomWall_.reset();roomZone_=roomPanel_->zone();refreshRoomPanel();};
+    roomPanel_->onModeChanged=[this]{roomPlace_=false;refreshRoomPanel();};
+    roomPanel_->onTiles=[this]{
+        if (document_) if (const auto* map=editingMap(*document_)) {
+            const auto id=map->at("id").get<std::string>();
+            document_->selectObject(id);
+            rpgHierarchy_->setSelection(document_->selection());
+            refreshInspector();
+            openTilePalette();
+        }
+    };
+    roomPanel_->onNewZone=[this]{run([this]{
+        if (!document_ || !canvas_ || !canvas_->world() || !canvas_->world()->room) return;
+        bool ok=false;
+        const auto name=QInputDialog::getText(this,tr("Новая зона"),tr("Название"),QLineEdit::Normal,{},&ok).trimmed();
+        if (!ok || name.isEmpty()) return;
+        roomWall_.reset();
+        roomZone_=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        changeRoom([&](Json& room){room["zones"][roomZone_]={{"name",name.toStdString()}};});
+    });};
+    roomPanel_->onPlace=[this]{
+        if (!roomPanel_->furnitureAsset().empty()) {
+            roomPlace_=true;
+            statusBar()->showMessage(tr("Щёлкните по клетке пола, чтобы поставить предмет."),4500);
+        }
+    };
+    roomPanel_->onReplace=[this]{run([this]{
+        if (!project_ || !document_) return;
+        const auto* node=findNode(document_->data.at("objects"),document_->selected);
+        if (!node || !node->contains("sprite") || !roomPanel_->sameFurnitureKind(node->at("sprite").value("asset","")))
+            throw std::runtime_error("Выберите на карте предмет того же вида");
+        const auto asset=roomPanel_->furnitureAsset();
+        if (asset.empty()) return;
+        const auto id=document_->selected;
+        const auto definition=readJson(project_->asset(asset));
+        const auto orientation=furnitureOrientation(*project_,definition);
+        document_->change([&](Json& scene){
+            auto& sprite=findNode(scene.at("objects"),id)->at("sprite");
+            sprite["asset"]=asset;
+            sprite["orientation"]=orientation;
+        });
+        refreshMap();
+    });};
     console_=new QPlainTextEdit(workspace_);
     console_->setObjectName("studioConsole");
     console_->setReadOnly(true);
@@ -932,13 +984,116 @@ void StudioWindow::loadSceneTab(const std::string& id) {
             if (moveSceneObject(*project_,*document_,node,x,y)) refreshMap();
         });
     };
+    canvas->onRoomStart=[this,id,canvas] {
+        if (sceneId_!=id || !canvas->world() || !canvas->world()->room || roomPanel_->mode()!=RoomPanel::Plan) return 0;
+        const auto* group=workspace_->layout().group(workspace_->layout().groupWith("rooms"));
+        if (!group || group->selected!="rooms") return 0;
+        return roomPanel_->tool()==RoomPanel::Rectangle?2:1;
+    };
+    canvas->onRoomStroke=[this,id,canvas](const std::vector<RoomCell>& cells,Qt::KeyboardModifiers mods){
+        run([&]{
+            if (sceneId_!=id || !canvas->world() || !canvas->world()->room || cells.empty()) return;
+            const auto& room=*canvas->world()->room;
+            const auto tool=roomPanel_->tool();
+            roomWall_.reset();
+            if (tool==RoomPanel::Opening) {
+                const auto point=cells.back();
+                const auto base=room.wallAt(point.x,point.y,canvas->world()->columns);
+                const auto cell=base.value_or(room.atMapCell(point.x,point.y));
+                if (!room.plan.walkable(cell) || room.plan.walkable({cell.x,cell.y-1})) return;
+                changeRoom([&](Json& layout){
+                    auto openings=layout.value("openings",Json::array());
+                    const Json entry=Json::array({cell.x,cell.y});
+                    const auto old=std::find(openings.begin(),openings.end(),entry);
+                    if (old==openings.end()) openings.push_back(entry);
+                    else openings.erase(old);
+                    layout["openings"]=std::move(openings);
+                });
+                return;
+            }
+            const auto zone=tool==RoomPanel::Erase || mods.testFlag(Qt::AltModifier)?std::string{}:roomPanel_->zone();
+            changeRoom([&](Json& layout){
+                auto& floor=layout.at("floor");
+                auto stones=room.plan.masonry;
+                const auto paint=[&](RoomCell at){
+                    const auto cell=room.atMapCell(at.x,at.y);
+                    if (!room.plan.contains(cell)) return;
+                    if (tool==RoomPanel::Stone && !mods.testFlag(Qt::AltModifier)) stones.insert(cell);
+                    else stones.erase(cell);
+                    floor[cell.y*room.plan.columns+cell.x]=stones.contains(cell)?std::string{}:zone;
+                };
+                if (tool==RoomPanel::Rectangle) {
+                    const auto a=cells.front(),b=cells.back();
+                    for (int y=std::max(0,std::min(a.y,b.y));y<=std::min(canvas->world()->rows-1,std::max(a.y,b.y));++y)
+                        for (int x=std::max(0,std::min(a.x,b.x));x<=std::min(canvas->world()->columns-1,std::max(a.x,b.x));++x)
+                            paint({x,y});
+                } else for (const auto cell:cells) paint(cell);
+                if (!stones.empty() || layout.contains("masonry")) {
+                    layout["masonry"]=Json::array();
+                    for (const auto cell:stones) layout["masonry"].push_back({cell.x,cell.y});
+                }
+            });
+        });
+    };
+    canvas->onRoomFurnitureGhost=[this,id,canvas](const fs::path& file,RoomCell cell)->std::optional<MapCanvas::RoomGhost>{
+        if (!project_ || sceneId_!=id || !canvas->world() || !containsPath(project_->root(),file)) return std::nullopt;
+        try {
+            const auto definition=readJson(file);
+            const auto orientation=furnitureOrientation(*project_,definition);
+            const auto& view=definition.at("views").at(orientation);
+            const auto& map=*canvas->world();
+            const auto cells=furnitureCells(definition,orientation);
+            const auto placement=furniturePosition(map,furnitureKind(definition),cells,
+                {float(cell.x*map.tileWidth),float(cell.y*map.tileHeight)});
+            const auto box=placement.footprint;
+            const auto width=view.value("width",box.w),height=view.value("height",box.h);
+            const auto offset=view.value("offset",Json::array({(box.w-width)/2,box.h-height}));
+            auto problem=std::string(placement.problem);
+            const auto relative=file.lexically_relative(project_->root()).generic_string();
+            const auto other=map.tileWidth==16?"/Furniture/32/":"/Furniture/16/";
+            if (relative.find(other)!=std::string::npos) problem="Предмет для другого размера сетки";
+            return MapCanvas::RoomGhost{
+                {{box.x+offset[0].get<float>(),box.y+offset[1].get<float>(),width,height},
+                 project_->asset(view.at("image")),box.y+box.h,{},view.value("flipX",false)},box,std::move(problem)};
+        } catch (const std::exception&) { return std::nullopt; }
+    };
+    canvas->onRoomFurnitureDrop=[this,id,canvas](const fs::path& file,RoomCell cell){
+        run([&]{
+            if (!project_ || sceneId_!=id || !canvas->world() || !containsPath(project_->root(),file)) return;
+            const auto& map=*canvas->world();
+            const SDL_FPoint point{float(cell.x*map.tileWidth),float(cell.y*map.tileHeight)};
+            const auto asset=file.lexically_relative(project_->root()).generic_string();
+            placeFurnitureAsset(*project_,*document_,asset,QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),point);
+            refreshMap();
+        });
+    };
     canvas->onTile=[this,id,canvas](int x,int y,Qt::KeyboardModifiers mods){
         const auto scene=documents_.find(id);
-        if (scene==documents_.end() || !tileMapSelected(scene->second.document) || !canvas->world()) return false;
+        if (scene==documents_.end() || !canvas->world()) return false;
+        const auto& world=*canvas->world();
+        if (world.room && sceneId_==id) {
+            const auto* panel=workspace_->layout().group(workspace_->layout().groupWith("rooms"));
+            const bool active=panel&&panel->selected=="rooms";
+            if (roomPanel_->mode()==RoomPanel::Furniture && roomPlace_) {
+                roomPlace_=false;
+                const auto asset=roomPanel_->furnitureAsset();
+                if (!asset.empty()) canvas->onRoomFurnitureDrop(project_->asset(asset),{x,y});
+                return true;
+            }
+            if (active && roomPanel_->mode()==RoomPanel::Finish && !roomPanel_->manual()) {
+                roomWall_=world.room->wallAt(x,y,world.columns);
+                const auto cell=roomWall_.value_or(world.room->atMapCell(x,y));
+                if (world.room->plan.walkable(cell)) roomZone_=world.room->plan.zone(cell);
+                refreshRoomPanel();
+                return true;
+            }
+        }
+        if (!tileMapSelected(scene->second.document)) return false;
         const auto* group=workspace_->layout().group(workspace_->layout().groupWith("tiles"));
-        if (!group || group->selected!="tiles") return false;
+        if ((!group || group->selected!="tiles") && !(world.room&&roomPanel_->mode()==RoomPanel::Finish&&roomPanel_->manual())) return false;
         activateTab(sceneTab(id));
-        const auto layer=tileLayer_->currentData().toString().toStdString();
+        const auto layer=world.room?(world.room->wallAt(x,y,world.columns)?"walls":world.room->plan.walkable(world.room->atMapCell(x,y))?"floor":""):
+            tileLayer_->currentData().toString().toStdString();
         if (layer.empty()) return false;
         const auto gid=tileGid_->value();
         const auto& map=*canvas->world();
@@ -1135,7 +1290,7 @@ void StudioWindow::selectFromHierarchy(const std::vector<std::string>& ids) {
     else canvas_->selectObjects(document_->selection());
     syncUiDocks();
     refreshInspector();
-    if (tileMapSelected(*document_)) openTilePalette();
+    openSelectedMapTools();
 }
 
 bool StudioWindow::hasObjectClipboard() const {
@@ -1248,6 +1403,120 @@ void StudioWindow::addMapRoot() {
     loadMap2D(*project_,node);
     document_->change([&](Json& data) { data.at("objects").push_back(node); });
     selectObject(id);
+}
+
+void StudioWindow::addRoomRoot(const std::string& suppliedKit) {
+    if (!project_ || !document_) return;
+    std::string asset=suppliedKit;
+    std::optional<AssetPackage> import;
+    if (asset.empty()) {
+        constexpr auto sweetHome="Assets/Asset-Store/Lazy-Bear-Games/Sweet-Home-Rooms/sweet-home.room-kit.json";
+        if (fs::is_regular_file(project_->asset(sweetHome))) asset=sweetHome;
+        else {
+            const auto catalog=assetCatalog(resourceRoot()/"Asset-Store",localPackageRoot());
+            const auto found=std::ranges::find_if(catalog.packages,[](const auto& package){
+                return package.publisher=="Lazy-Bear-Games" && package.id=="Sweet-Home-Rooms";
+            });
+            if (found!=catalog.packages.end() && packageState(*project_,*found)==PackageState::Available) {
+                import=*found;
+                asset=sweetHome;
+            } else {
+                const auto selected=QFileDialog::getOpenFileName(this,tr("Выберите импортированный набор комнат"),
+                    pathString(project_->root()/"Assets"),tr("Набор комнат (*.room-kit.json)"),nullptr,QFileDialog::DontUseNativeDialog);
+                if (selected.isEmpty()) return;
+                const fs::path file(selected.toStdU16String());
+                if (!containsPath(project_->root(),file)) throw std::runtime_error("Сначала импортируйте набор в проект");
+                asset=file.lexically_relative(project_->root()).generic_string();
+            }
+        }
+    }
+    const auto kit=import?readJson(import->directory/"Content/sweet-home.room-kit.json"):readRoomKit(*project_,asset).data;
+    QDialog create(this);
+    create.setObjectName("roomCreateDialog");
+    create.setWindowTitle(tr("Новая карта комнат"));
+    auto* form=new QFormLayout(&create);
+    auto* grid=new QComboBox(&create);
+    grid->setObjectName("roomCreateGrid");
+    for (const int size:kit.at("cellSizes"))
+        grid->addItem(tr("%1 × %1 px").arg(size),size);
+    form->addRow(tr("Клетка"),grid);
+    const auto number=[&](const QString& name,const char* id,int initial,int maximum){
+        auto* field=new QSpinBox(&create);
+        field->setObjectName(id);
+        field->setRange(1,maximum);
+        field->setValue(initial);
+        form->addRow(name,field);
+        return field;
+    };
+    const auto* height=number(tr("Высота стен, клеток"),"roomCreateWallHeight",kit.at("geometry").value("defaultWallHeightCells",5),24);
+    const auto* columns=number(tr("Ширина плана, клеток"),"roomCreateColumns",32,roomPlanLimit);
+    const auto* rows=number(tr("Глубина плана, клеток"),"roomCreateRows",24,roomPlanLimit);
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&create);
+    connect(buttons,&QDialogButtonBox::accepted,&create,&QDialog::accept);
+    connect(buttons,&QDialogButtonBox::rejected,&create,&QDialog::reject);
+    form->addRow(buttons);
+    if (create.exec()!=QDialog::Accepted) return;
+    if (import) importAssetPackage(*project_,*import);
+    const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const Json node={{"id",id},{"name",tr("Комнаты").toStdString()},{"type","Map2D"},{"asset",asset},
+                     {"children",Json::array()},
+                     {"roomLayout",newRoomPlan(grid->currentData().toInt(),height->value(),columns->value(),rows->value())}};
+    loadMap2D(*project_,node);
+    document_->change([&](Json& data) {
+        const bool firstMap=!findSceneMap(data.at("objects"));
+        data.at("objects").push_back(node);
+        if (firstMap) data["defaultMap"]=id;
+    });
+    selectObject(id);
+    roomPanel_->setMode(RoomPanel::Plan);
+    openPanel("rooms");
+    refreshRoomPanel();
+}
+
+void StudioWindow::changeRoom(const std::function<void(Json&)>& edit) {
+    if (!document_) return;
+    const auto* node=editingMap(*document_);
+    if (!node || !node->contains("roomLayout")) return;
+    const auto id=node->at("id").get<std::string>();
+    auto layout=node->at("roomLayout");
+    edit(layout);
+    readRoomPlan(layout);
+    if (layout==node->at("roomLayout")) return;
+    auto trial=*node;
+    trial["roomLayout"]=layout;
+    loadMap2D(*project_,trial);
+    document_->change([&](Json& data) {
+        (*findNode(data.at("objects"),id))["roomLayout"]=std::move(layout);
+    });
+    refreshMap();
+}
+
+void StudioWindow::roomSetting(const std::string& key,const Json& value) {
+    if (!document_ || !canvas_ || !canvas_->world() || !canvas_->world()->room) return;
+    const auto zone=roomPanel_->zone();
+    const auto& room=*canvas_->world()->room;
+    changeRoom([&](Json& layout){
+        if (key=="wallHeight") layout[key]=value;
+        else if (key=="frame" || key=="shadows") layout["decor"][key]=value;
+        else if (roomWall_ && (key=="wall" || key=="wallTrim" || key=="ceilingTrim" || key=="floorTrim")) {
+            for (const auto& face:room.faces) {
+                if (roomWall_->y!=face.start.y || roomWall_->x<face.start.x || roomWall_->x>=face.start.x+face.length) continue;
+                for (int x=face.start.x;x<face.start.x+face.length;++x)
+                    layout["surfaces"][roomKey({x,face.start.y})][key]=value;
+            }
+        } else if (layout.at("zones").contains(zone)) layout["zones"][zone][key]=value;
+    });
+}
+
+void StudioWindow::refreshRoomPanel() {
+    const auto* node=document_&&!activeAsset_?editingMap(*document_):nullptr;
+    const auto* room=canvas_&&canvas_->world()&&canvas_->world()->room?&*canvas_->world()->room:nullptr;
+    if (roomWall_ && (!room || !room->wallAt(roomWall_->x+roomSidePadding,roomWall_->y+roomTopPadding-1,
+                                            canvas_->world()->columns))) roomWall_.reset();
+    roomPanel_->showRoom(project_?&*project_:nullptr,node,roomWall_,roomZone_,room?room->conflicts.size():0,
+                         room?room->orphanedFinish:0);
+    if (canvas_) canvas_->setRoomHighlight(roomPanel_->mode()==RoomPanel::Plan,
+        roomPanel_->mode()==RoomPanel::Finish&&!roomPanel_->manual(),roomWall_,roomZone_);
 }
 
 void StudioWindow::selectInterfaceLayout(bool createInterface,const std::string& novelMode) {
@@ -1439,6 +1708,8 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
         use=menu->addAction(tr("Создать экземпляр на карте"),this,[this,relative]{ run([&]{ addObjectPrefab(relative); }); });
     if (!directory && file.extension()==".furniture")
         use=menu->addAction(tr("Добавить на карту"),this,[this,relative]{ run([&]{ addFurniture(relative); }); });
+    if (!directory && file.filename().string().ends_with(".room-kit.json"))
+        menu->addAction(tr("Создать карту с этим набором"),this,[this,relative]{run([&]{addRoomRoot(relative);});});
     if (use) {
         use->setEnabled(canvas_ && canvas_->world().has_value());
         use->setObjectName("useAssetOnMap");
@@ -1464,6 +1735,11 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
 }
 
 bool StudioWindow::openAssetInEditor(const fs::path& file) {
+    if (file.filename().string().ends_with(".room-kit.json")) {
+        openPanel("rooms");
+        roomPanel_->inspectKit(*project_,file.lexically_relative(project_->root()).generic_string());
+        return true;
+    }
     if (file.extension()==".novel" || file.extension()==".rml" || file.extension()==".ui" || file.extension()==".rcss" || file.extension()==".lua" || file.extension()==".prefab") {
         openAsset(file.lexically_relative(project_->root()).generic_string());
         return true;
@@ -1509,6 +1785,13 @@ void StudioWindow::addTileset(const std::string& asset) {
         }
 }
 
+void StudioWindow::openSelectedMapTools() {
+    if (!document_ || !tileMapSelected(*document_)) return;
+    const auto* map=editingMap(*document_);
+    if (map && map->contains("roomLayout")) openPanel("rooms");
+    else openTilePalette();
+}
+
 void StudioWindow::openTilePalette() {
     const auto tab=sceneTab(sceneId_);
     workspace_->activate(tab);
@@ -1539,6 +1822,7 @@ void StudioWindow::refreshMap() {
     const auto* map=editingMap(*document_);
     const auto mapId=map?map->at("id").get<std::string>():std::string{};
     const auto switched=mapId!=document_->editorMap;
+    if (switched) { roomZone_.clear(); roomWall_.reset(); roomPlace_=false; }
     document_->editorMap=mapId;
     const auto empty=Json::array();
     canvas_->setMap(std::move(world),map && map->contains("children")?map->at("children"):empty,switched,document_->editorHidden,document_->editorLocked);
@@ -1557,7 +1841,7 @@ void StudioWindow::selectObject(const std::string& id) {
     if (const auto* map=editingMap(*document_);map && map->at("id")!=document_->editorMap) refreshMap();
     else canvas_->selectObject(id);
     refreshInspector();
-    if (tileMapSelected(*document_)) openTilePalette();
+    openSelectedMapTools();
 }
 
 void StudioWindow::toggleObjectSelection(const std::string& id) {
@@ -1589,6 +1873,7 @@ void StudioWindow::refreshInspector() {
     tileGid_->setEnabled(painting);
     if (painting && tileLayer_->currentIndex()<=0) tileLayer_->setCurrentIndex(1);
     inspector_->setSelection(project_?&*project_:nullptr,activeAsset_?nullptr:document_);
+    refreshRoomPanel();
     refreshPreviewControls();
     closeTab_->setEnabled(project_.has_value());
     saveAll_->setEnabled(project_.has_value());

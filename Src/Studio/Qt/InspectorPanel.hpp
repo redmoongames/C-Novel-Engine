@@ -15,7 +15,7 @@ public:
     std::function<void(const std::vector<std::string>&,const InspectorEdit&)> onEdit;
     std::function<void(bool redo)> onHistory;
     std::function<void(bool canvas)> onAddSceneRoot;
-    std::function<void()> onOpenTiles;
+    std::function<void()> onOpenMapTools;
     std::function<void(const std::string&)> onCreateLua,onSavePrefab;
 
 protected:

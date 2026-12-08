@@ -85,6 +85,7 @@ def validate(root, manifest):
             issues.append({"path": location, "message": "Missing file"})
     checked_tilesets = set()
     checked_furniture = {}
+    checked_room_kits = {}
 
     def tileset(location):
         path = within(root, location)
@@ -103,6 +104,91 @@ def validate(root, manifest):
             for view in checked_furniture[path]["views"].values():
                 check(view["image"])
         return checked_furniture[path]
+
+    def room(node, scene):
+        layout = node["roomLayout"]
+        try:
+            asset = node["asset"]
+            kit_path = within(root, asset)
+            kit_root = kit_path.parent
+            kit = checked_room_kits.get(kit_path)
+            if kit is None:
+                kit = read(kit_path)
+                if kit["schema"] != 1 or kit["referenceCellPx"] != 16:
+                    raise ValueError("Unsupported room kit schema")
+
+                def link(name):
+                    if not isinstance(name, str) or not name or Path(name).is_absolute():
+                        raise ValueError("Invalid room kit path")
+                    path = (kit_root / name).resolve()
+                    if not path.is_relative_to(kit_root) or not path.is_file():
+                        raise ValueError(f"Missing or invalid room kit resource: {name}")
+                    return str(path.relative_to(root))
+
+                collections = [floor["variants"] for floor in kit["floors"].values()]
+                collections += [kit["walls"]["variants"], kit["walls"]["masonry"], kit["trim"]["atlases"]]
+                for variants in collections:
+                    for entry in variants.values():
+                        link(entry["image"])
+                        tileset(link(entry["tileset"]))
+                link(kit["trim"]["index16"])
+                for pieces in kit["trim"]["ceiling"]["pieces"].values():
+                    for piece in pieces:
+                        for image in piece["variants"].values():
+                            link(image)
+                for image in kit["frame"]["textureSheets"].values():
+                    link(image)
+                for group in kit["furniture"]:
+                    for variant in group["variants"]:
+                        for size in kit["cellSizes"]:
+                            entry = variant[str(size)]
+                            link(entry["image"])
+                            furniture(link(entry["definition"]))
+                checked_room_kits[kit_path] = kit
+            width, height, wall_height = (layout[key] for key in ("columns", "rows", "wallHeight"))
+            if (
+                layout["schema"] != 1 or layout["cellSize"] not in (16, 32)
+                or layout["cellSize"] not in kit["cellSizes"]
+                or any(type(v) is not int or not 1 <= v <= 64 for v in (width, height))
+                or type(wall_height) is not int or not 1 <= wall_height <= 24
+            ):
+                raise ValueError("Invalid room grid or wall height")
+            floor, zones = layout["floor"], layout["zones"]
+            if (
+                not isinstance(floor, list) or not isinstance(zones, dict) or not zones
+                or len(floor) != width * height
+                or any(not isinstance(cell, str) or (cell and cell not in zones) for cell in floor)
+            ):
+                raise ValueError("Invalid room floor or zones")
+            if not any(floor):
+                raise ValueError("Draw floor on the room map before building")
+
+            def coordinates(key):
+                cells = layout.get(key, [])
+                if not isinstance(cells, list):
+                    raise ValueError(f"Invalid room {key}")
+                for cell in cells:
+                    if (not isinstance(cell, list) or len(cell) != 2 or any(type(v) is not int for v in cell)
+                            or not 0 <= cell[0] < width or not 0 <= cell[1] < height):
+                        raise ValueError(f"Invalid room {key} cell")
+                return set(map(tuple, cells))
+
+            openings, masonry = coordinates("openings"), coordinates("masonry")
+            if any(floor[y * width + x] for x, y in masonry):
+                raise ValueError("A room cell cannot be floor and masonry")
+            for x in range(width):
+                upper = -1
+                for y in range(height):
+                    if not floor[y * width + x]:
+                        continue
+                    gap = y - upper - 1
+                    if (x, y) not in openings and gap > 0 and (
+                        (upper >= 0 and gap <= wall_height) or (x, y - wall_height - 1) in masonry
+                    ):
+                        raise ValueError(f"Wall clearance at {x},{y} requires {wall_height + 1} empty cells")
+                    upper = y
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            issues.append({"path": scene, "message": f"{node['id']}: {error}"})
 
     if catalog := manifest.get("tileCatalog"):
         check(catalog)
@@ -242,6 +328,8 @@ def validate(root, manifest):
                     if artwork.get(field):
                         check(artwork[field])
             asset = artwork.get("asset", "")
+            if node.get("type") == "Map2D" and "roomLayout" in node:
+                room(node, scene)
             if asset.endswith(".furniture") and within(root, asset).is_file():
                 definition = furniture(asset)
                 view = artwork.get("orientation", definition.get("defaultView", "front"))
@@ -586,6 +674,8 @@ def studio(args):
         qt_conf=bundle/"Contents"/"Resources"/"qt.conf"
         if not qt_conf.is_file():
             qt_conf.write_text("[Paths]\nPlugins = PlugIns\n",encoding="ascii")
+        if not (bundle/"Contents"/"PlugIns"/"platforms"/"libqcocoa.dylib").is_file():
+            raise RuntimeError("The Qt Studio bundle is missing the Cocoa platform plugin")
         verify_qt_bundle(bundle,log)
         run(["codesign","--force","--deep","--sign","-",bundle],log)
         run(["codesign","--verify","--deep","--strict",bundle],log)

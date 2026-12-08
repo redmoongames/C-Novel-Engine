@@ -680,8 +680,8 @@ void openPanelFromGroup(Workspace& workspace,int group,const QString& id) {
         panels.insert(panel);
         if (panel==id) requested=action;
     }
-    require(panels==std::set<QString>{"assets","hierarchy","inspector","console","tiles","asset-store","game"} &&
-            actions.size()==7 && requested,"Open Window must offer every registered tool panel once");
+    require(panels==std::set<QString>{"assets","hierarchy","inspector","console","tiles","asset-store","game","rooms"} &&
+            actions.size()==8 && requested,"Open Window must offer every registered tool panel once");
     menu->close();
     requested->trigger();
     QTest::qWait(10);
@@ -1081,7 +1081,8 @@ void hierarchyWorkflow(const fs::path& starter) {
     workspace.activate("hierarchy");
     ui->setCurrentItem(hierarchyItem(*ui,"radio-response"));
     auto* uiButton=studio.findChild<QPushButton*>("hierarchyAddUi");
-    require(uiButton && uiButton->menu() && uiButton->menu()->actions().size()==4,
+    require(uiButton && uiButton->menu() && uiButton->menu()->actions().size()==5 &&
+            uiButton->menu()->findChild<QAction*>("createRoomMap"),
             "The UI hierarchy must offer an explicit workflow for each interface role");
     const auto chooseLayout=[&](int role,const char* file) {
         bool selected=false;

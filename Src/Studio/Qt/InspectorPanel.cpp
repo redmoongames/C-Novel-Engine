@@ -284,10 +284,11 @@ struct Form {
         row(label,input);
     }
 
-    void button(const QString& title,std::function<void()> action) {
+    QPushButton* button(const QString& title,std::function<void()> action) {
         auto* control=new QPushButton(title,content);
         QObject::connect(control,&QPushButton::clicked,control,std::move(action));
         fields->addRow(control);
+        return control;
     }
 };
 
@@ -600,10 +601,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         lightForm(form,node,false);
     }
     if (type=="Map2D") {
+        const bool room=node.contains("roomLayout");
         form.group(tr("Карта"),"tileMap");
-        form.text(tr("Файл карты"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
+        form.text(room?tr("Набор комнат"):tr("Файл карты"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
         form.flag(tr("Освещение 2D"),"lighting",node.value("lighting",true));
-        form.button(tr("Открыть палитру тайлов"),[this]{ if (onOpenTiles) onOpenTiles(); });
+        form.button(room?tr("Редактировать комнату"):tr("Открыть палитру тайлов"),[this]{
+            if (onOpenMapTools) onOpenMapTools();
+        })->setObjectName("openMapTools");
         form.text(tr("Фоновый свет"),"ambient",node.value("ambient",std::string{"#504858"}),Form::InputKind::Color);
     }
     if (type=="Furniture") {

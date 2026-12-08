@@ -222,6 +222,11 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
         if (map!=cn::findMap2D(source.at("objects")))
             level.mapStateKey="map:"+std::to_string(id.size())+":"+id+level.mapId;
         level.map = cn::loadMap2D(project, *map);
+        if (level.map->room && !level.map->room->conflicts.empty()) {
+            const auto cell=level.map->room->conflicts.front().lower;
+            throw std::runtime_error("Room wall clearance conflict at "+cn::roomKey(cell)+
+                " (requires "+std::to_string(level.map->room->plan.wallHeight+1)+" empty cells)");
+        }
         level.player = level.map->spawn;
         level.facing = level.map->playerFacing;
         level.combatNodes = map->value("children",Json::array());

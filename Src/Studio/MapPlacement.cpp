@@ -115,6 +115,14 @@ SDL_FRect playerCellBounds(const Map2D& map, SDL_FPoint position) {
             float(map.tileWidth),float(map.tileHeight)};
 }
 
+MovePosition furniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,SDL_FPoint anchor) {
+    MoveObject object;
+    object.rule=furnitureRule(kind);
+    object.checkSpawn=kind==FurnitureKind::FloorObject;
+    const SDL_FRect footprint{anchor.x,anchor.y,cells.x*map.tileWidth,cells.y*map.tileHeight};
+    return {anchor,footprint,placementProblem(map,object,footprint)};
+}
+
 std::optional<SDL_FPoint> nearestFurniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,
                                                     SDL_FPoint anchor,bool keepExact) {
     if (!std::isfinite(anchor.x) || !std::isfinite(anchor.y) ||

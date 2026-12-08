@@ -180,7 +180,8 @@ std::string furnitureOrientation(const cn::Project& project,const Json& definiti
     return orientation;
 }
 
-void placeFurnitureAsset(const Project& project, Document& document, const std::string& file, const std::string& id) {
+void placeFurnitureAsset(const Project& project, Document& document, const std::string& file, const std::string& id,
+                         std::optional<SDL_FPoint> anchor) {
     const auto asset=cn::readJson(project.asset(file));
     const auto orientation=cn::studio::furnitureOrientation(project,asset);
     const auto cells=cn::furnitureCells(asset,orientation);
@@ -193,8 +194,12 @@ void placeFurnitureAsset(const Project& project, Document& document, const std::
         auto* target=cn::findNode(root,mapId);
         auto world=cn::loadMap2D(project,*target);
         cn::studio::applyPlacementVariables(world,cn::variableDefaults(project.data),cn::variableDefaults(data));
-        const auto position=cn::studio::nearestFurniturePosition(world,kind,cells,world.spawn,false);
+        const auto position=anchor?anchor:cn::studio::nearestFurniturePosition(world,kind,cells,world.spawn,false);
         if (!position) throw std::runtime_error("Рядом с точкой появления нет подходящего места для этого объекта");
+        if (anchor) {
+            const auto checked=furniturePosition(world,kind,cells,*anchor);
+            if (!checked.problem.empty()) throw std::runtime_error(std::string(checked.problem));
+        }
         auto& children=(*target)["children"];
         auto group=std::find_if(children.begin(),children.end(),[](const auto& item){
             return item.value("id",std::string{})=="furniture" && item.value("type",std::string{})=="Group";
@@ -214,6 +219,11 @@ bool attachTileset(const Project& project, Document& document, const std::string
         throw std::runtime_error("Выберите файл атласа Tiled (.tsj)");
     const auto* node=editingMap(document);
     if (!node) throw std::runtime_error("Откройте сцену с картой Tiled");
+    if (node->contains("roomLayout")) {
+        const auto map=loadMap2D(project,*node);
+        if (std::ranges::any_of(map.atlases,[&](const auto& atlas){return atlas.definition==definition;})) return false;
+        throw std::runtime_error("Для комнат используйте тайлсеты совместимого набора");
+    }
     const auto map=loadMap2D(project,*node);
     if (!map.tiled) throw std::runtime_error("Выберите карту Tiled");
     const auto location=fs::canonical(definition);
@@ -239,6 +249,37 @@ void paintTile(const Project& project, Document& document, const std::string& la
     if (!map) return;
     const auto mapId=map->at("id").get<std::string>();
     const auto atlasId=gid & 0x0fffffffu;
+    if (map->contains("roomLayout")) {
+        const auto world=loadMap2D(project,*map);
+        const auto& room=*world.room;
+        std::string key, bucket;
+        if (layer=="walls") {
+            const auto base=room.wallAt(x,y,world.columns);
+            if (!base) return;
+            key=roomKey(*base)+","+std::to_string(base->y+roomTopPadding-y);
+            bucket="wallTiles";
+        } else if (layer=="floor") {
+            const auto cell=room.atMapCell(x,y);
+            if (!room.plan.walkable(cell)) return;
+            key=roomKey(cell);
+            bucket="floorTiles";
+        } else return;
+        Json override;
+        if (atlasId) {
+            const auto tileset=std::ranges::find_if(world.atlases,[&](const auto& item){
+                return atlasId>=item.first && atlasId-item.first<static_cast<std::uint32_t>(item.count);
+            });
+            if (tileset==world.atlases.end()) throw std::runtime_error("Тайла нет в наборе комнат");
+            const auto root=project.asset(map->at("asset")).parent_path();
+            override={{"tileset",tileset->definition.lexically_relative(root).generic_string()},{"index",atlasId-tileset->first}};
+        }
+        document.change([&](Json& data) {
+            auto& target=(*findNode(data.at("objects"),mapId))["roomLayout"];
+            if (atlasId) target[bucket][key]=override;
+            else if (target.contains(bucket)) target[bucket].erase(key);
+        });
+        return;
+    }
     if (atlasId) {
         const auto world=loadMap2D(project,*map);
         if (std::ranges::none_of(world.atlases,[&](const auto& atlas){

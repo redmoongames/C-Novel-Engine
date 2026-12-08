@@ -2,7 +2,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent Xml)
 
 add_library(cne_qt_studio_ui STATIC
   AssetEditor.cpp AssetStorePanel.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp ProjectLauncher.cpp
-  GameView.cpp StudioAgent.cpp StudioTheme.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp ../WorkspaceLayout.cpp)
+  GameView.cpp RoomPanel.cpp StudioAgent.cpp StudioTheme.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp ../WorkspaceLayout.cpp)
 target_link_libraries(cne_qt_studio_ui PUBLIC cne_studio_core cne_ui SDL3_ttf::SDL3_ttf Qt6::Widgets Qt6::Concurrent Qt6::Xml PRIVATE cne_runtime)
 qt_add_resources(cne_qt_studio_ui "studio_launcher"
   PREFIX "/studio"
@@ -73,4 +73,9 @@ if(BUILD_TESTING)
   set_tests_properties(cne_qt_studio_workflow PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
     TIMEOUT 20)
+  add_executable(cne_room_tests "${PROJECT_SOURCE_DIR}/Tests/RoomTests.cpp")
+  target_link_libraries(cne_room_tests PRIVATE cne_qt_studio_ui Qt6::Test)
+  add_test(NAME cne_rooms_workflow COMMAND cne_room_tests "${cne_starter_project}")
+  set_tests_properties(cne_rooms_workflow PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
 endif()

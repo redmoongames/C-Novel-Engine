@@ -42,6 +42,7 @@ class AssetEditor;
 class AssetStorePanel;
 class Workspace;
 class TileAtlasModel;
+class RoomPanel;
 
 class StudioWindow final : public QMainWindow {
 public:
@@ -101,6 +102,7 @@ private:
     void showAssetInFileBrowser(const fs::path& file);
     void addFurniture(const std::string& asset);
     void addTileset(const std::string& asset);
+    void openSelectedMapTools();
     void openTilePalette();
     void refreshTiles();
     void chooseAtlas();
@@ -108,6 +110,10 @@ private:
     void selectFromHierarchy(const std::vector<std::string>& ids);
     void showSelectedSceneView();
     void addMapRoot();
+    void addRoomRoot(const std::string& suppliedKit={});
+    void refreshRoomPanel();
+    void changeRoom(const std::function<void(Json&)>& edit);
+    void roomSetting(const std::string& key,const Json& value);
     void renameSceneObject(const std::string& id,const QString& name);
     void editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent);
     bool hasObjectClipboard() const;
@@ -171,6 +177,10 @@ private:
     QComboBox *tileLayer_, *tileset_;
     QListView* tileList_;
     TileAtlasModel* tileModel_;
+    RoomPanel* roomPanel_;
+    std::optional<RoomCell> roomWall_;
+    std::string roomZone_;
+    bool roomPlace_=false;
     QSpinBox* tileGid_;
     QTimer layoutSave_, draftSave_, agentPoll_;
     Json lastAgentState_;

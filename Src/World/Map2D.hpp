@@ -4,6 +4,7 @@
 #include "Core/Gameplay.hpp"
 #include "Core/ObjectMetadata.hpp"
 #include "World/Lighting.hpp"
+#include "World/Rooms.hpp"
 
 #include <map>
 #include <optional>
@@ -124,6 +125,7 @@ struct Map2D {
     std::map<int,bool> wallComponents;
     std::vector<WallLightReceiver> wallReceivers;
     std::vector<MapLight> lights;
+    std::optional<RoomWorld> room;
 };
 
 const Json* findMap2D(const Json& nodes,std::string_view id={});
@@ -159,6 +161,8 @@ public:
 private:
     using Texture = std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)>;
     std::map<fs::path, Texture> images_;
+    std::weak_ptr<const RoomRaster> roomRaster_;
+    Texture roomTexture_{nullptr,SDL_DestroyTexture};
     SceneLighting lighting_;
 };
 

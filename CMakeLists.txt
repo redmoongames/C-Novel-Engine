@@ -60,7 +60,7 @@ set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp"
 target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp")
 configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/RmlUi-LICENSE.txt" COPYONLY)
 
-add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp)
+add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp)
 target_link_libraries(cne_core PUBLIC LibXml2::LibXml2)
 target_include_directories(cne_core PUBLIC Src Third-Party)
 if(APPLE)
@@ -76,7 +76,7 @@ endif()
 add_library(cne_images STATIC Src/World/Png.cpp)
 target_include_directories(cne_images PUBLIC Third-Party)
 
-add_library(cne_world STATIC Src/World/Map2D.cpp Src/World/Lighting.cpp)
+add_library(cne_world STATIC Src/World/Map2D.cpp Src/World/Lighting.cpp Src/World/Rooms.cpp Src/World/RoomDecor.cpp)
 target_link_libraries(cne_world PRIVATE cne_images)
 target_link_libraries(cne_world PUBLIC cne_core SDL3::SDL3)
 

@@ -33,6 +33,7 @@ SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& d
                                        const Map2D& visible, const std::string& id);
 
 SDL_FRect playerCellBounds(const Map2D& map, SDL_FPoint position);
+MovePosition furniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,SDL_FPoint anchor);
 std::optional<SDL_FPoint> nearestFurniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,
                                                     SDL_FPoint anchor,bool keepExact);
 MoveObject movingObject(const Map2D& map, const Json& node, bool includeSprites = true);

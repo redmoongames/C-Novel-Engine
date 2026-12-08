@@ -671,33 +671,40 @@ std::optional<bool> wallFace(const Map2D& map,int column,int row) {
 
 Map2D loadMap2D(const Project& project, const Json& node, std::string_view omittedObject) {
     const auto file = project.asset(node.at("asset"));
-    const auto data = readJson(file);
     Map2D map;
+    const bool rooms=node.contains("roomLayout");
     map.tiled = file.extension() == ".tmj";
-    map.tileWidth = data.at(map.tiled ? "tilewidth" : "tileSize");
-    map.tileHeight = map.tiled ? data.at("tileheight").get<int>() : map.tileWidth;
-    map.columns = data.at("width");
-    map.rows = data.at("height");
-    if (map.tileWidth < 1 || map.tileWidth > 128 || map.tileHeight < 1 || map.tileHeight > 128 ||
-        map.columns < 1 || map.columns > 4096 || map.rows < 1 || map.rows > 4096)
-        throw std::runtime_error("Invalid map dimensions");
     map.layer=objectLayer(node);
     map.lighting = node.value("lighting", true);
     map.ambient = color(node.value("ambient", std::string("#504858")));
-    if (map.tiled) {
-        loadTiled(map, project, data, file, node);
+    if (rooms) {
+        const auto kit=readRoomKit(project,node.at("asset"));
+        buildRoomMap(map,kit,node.at("roomLayout"));
+        decorateRoomMap(map,kit,node.at("roomLayout"));
     } else {
-        map.floor = color(data.value("floor", std::string("#403232")));
-        const auto cells = wallCells(data, node.value("wallCells", Json::object()));
-        for (int y = 0; y < map.rows; ++y) {
-            for (int x = 0; x < map.columns;) {
-                if (!cells[y * map.columns + x]) { ++x; continue; }
-                const auto first = x;
-                while (x < map.columns && cells[y * map.columns + x]) ++x;
-                const SDL_FRect wall{float(first * map.tileWidth), float(y * map.tileHeight),
-                                     float((x - first) * map.tileWidth), float(map.tileHeight)};
-                map.walls.push_back(wall);
-                map.wallCollision.push_back(wall);
+        const auto data = readJson(file);
+        map.tileWidth = data.at(map.tiled ? "tilewidth" : "tileSize");
+        map.tileHeight = map.tiled ? data.at("tileheight").get<int>() : map.tileWidth;
+        map.columns = data.at("width");
+        map.rows = data.at("height");
+        if (map.tileWidth < 1 || map.tileWidth > 128 || map.tileHeight < 1 || map.tileHeight > 128 ||
+            map.columns < 1 || map.columns > 4096 || map.rows < 1 || map.rows > 4096)
+            throw std::runtime_error("Invalid map dimensions");
+        if (map.tiled) {
+            loadTiled(map, project, data, file, node);
+        } else {
+            map.floor = color(data.value("floor", std::string("#403232")));
+            const auto cells = wallCells(data, node.value("wallCells", Json::object()));
+            for (int y = 0; y < map.rows; ++y) {
+                for (int x = 0; x < map.columns;) {
+                    if (!cells[y * map.columns + x]) { ++x; continue; }
+                    const auto first = x;
+                    while (x < map.columns && cells[y * map.columns + x]) ++x;
+                    const SDL_FRect wall{float(first * map.tileWidth), float(y * map.tileHeight),
+                                         float((x - first) * map.tileWidth), float(map.tileHeight)};
+                    map.walls.push_back(wall);
+                    map.wallCollision.push_back(wall);
+                }
             }
         }
     }
@@ -752,6 +759,13 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
         return SDL_FRect{(rect.x - view.origin.x) * view.scale, (rect.y - view.origin.y) * view.scale,
                          rect.w * view.scale, rect.h * view.scale};
     };
+    const auto roomRect = [&](SDL_FRect rect) {
+        const auto x=std::round((rect.x-view.origin.x)*view.scale);
+        const auto y=std::round((rect.y-view.origin.y)*view.scale);
+        const auto right=std::round((rect.x+rect.w-view.origin.x)*view.scale);
+        const auto bottom=std::round((rect.y+rect.h-view.origin.y)*view.scale);
+        return SDL_FRect{x,y,right-x,bottom-y};
+    };
     const SDL_FRect screen{0, 0, float(view.width), float(view.height)};
     const auto fill = [&](SDL_FRect rect, SDL_Color ink) {
         SDL_SetRenderDrawColor(renderer, ink.r, ink.g, ink.b, ink.a);
@@ -775,7 +789,9 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
             const SDL_FRect src{float(atlas->margin + slot % atlas->columns * (atlas->width + atlas->spacing)),
                                float(atlas->margin + slot / atlas->columns * (atlas->height + atlas->spacing)),
                                float(atlas->width), float(atlas->height)};
-            const auto dst = projectRect({float(x * map.tileWidth), float(y * map.tileHeight), float(map.tileWidth), float(map.tileHeight)});
+            const SDL_FRect cellBounds{float(x*map.tileWidth),float(y*map.tileHeight),float(map.tileWidth),float(map.tileHeight)};
+            const auto dst=map.room?roomRect(cellBounds):projectRect(cellBounds);
+            if (dst.w<=0 || dst.h<=0) continue;
             auto* texture = image(renderer, atlas->image);
             const bool flipX = (cell & 0x80000000u) != 0, flipY = (cell & 0x40000000u) != 0;
             if (cell & 0x20000000u) {
@@ -802,8 +818,22 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
     };
     if (included(map.layer)) {
         fill({0, 0, float(map.columns * map.tileWidth), float(map.rows * map.tileHeight)}, map.floor);
-        tiles(map.back);
+        if (!map.room || !map.room->decor) tiles(map.back);
         for (const auto& wall : map.walls) fill(wall, {86, 80, 105, 255});
+        if (map.room && map.room->decor) {
+            const auto& raster=map.room->decor;
+            if (roomRaster_.lock()!=raster || !roomTexture_) {
+                roomTexture_.reset(SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STATIC,
+                                                     raster->width,raster->height));
+                if (!roomTexture_ || !SDL_UpdateTexture(roomTexture_.get(),nullptr,raster->pixels.data(),raster->width*4) ||
+                    !SDL_SetTextureScaleMode(roomTexture_.get(),SDL_SCALEMODE_NEAREST) ||
+                    !SDL_SetTextureBlendMode(roomTexture_.get(),SDL_BLENDMODE_BLEND))
+                    throw std::runtime_error(SDL_GetError());
+                roomRaster_=raster;
+            }
+            const auto bounds=roomRect({0,0,float(raster->width),float(raster->height)});
+            SDL_RenderTexture(renderer,roomTexture_.get(),nullptr,&bounds);
+        }
     }
     for (const auto& item : map.placeholders)
         if (included(item.layer) && !suppressed(item.objectId)) fill(item.bounds, {142, 95, 58, 255});

@@ -16,6 +16,11 @@ namespace cn::studio::qt {
 
 class MapCanvas final : public QWidget {
 public:
+    struct RoomGhost {
+        MapSprite sprite;
+        SDL_FRect footprint;
+        std::string problem;
+    };
     explicit MapCanvas(QWidget* parent = nullptr);
 
     void setMap(std::optional<Map2D> map, const Json& nodes, bool recenter,
@@ -29,6 +34,11 @@ public:
     QPointF mapToCanvas(QPointF world) const;
     const std::optional<Map2D>& world() const { return map_; }
     std::function<bool(int,int,Qt::KeyboardModifiers)> onTile;
+    std::function<int()> onRoomStart; // 0 selects normally, 1 draws a stroke, 2 draws a rectangle.
+    std::function<void(const std::vector<RoomCell>&,Qt::KeyboardModifiers)> onRoomStroke;
+    std::function<std::optional<RoomGhost>(const fs::path&,RoomCell)> onRoomFurnitureGhost;
+    std::function<void(const fs::path&,RoomCell)> onRoomFurnitureDrop;
+    void setRoomHighlight(bool plan,bool visible,std::optional<RoomCell> wall,std::string zone);
 
     std::function<void(const std::string&)> onSelect, onToggleSelect;
     std::function<void()> onDeleteSelection;
@@ -45,6 +55,10 @@ protected:
     void keyReleaseEvent(QKeyEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
     void hideEvent(QHideEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragMoveEvent(QDragMoveEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private:
     struct LightMarker {
@@ -86,6 +100,9 @@ private:
     bool drawGhost(QPainter& painter,const MapSprite& sprite,QPointF offset,const QColor& tint);
     QPointF canvasToMap(QPointF position) const;
     const Marker* selectedMarker() const;
+    RoomCell mapCell(QPointF point) const;
+    void addRoomPoint(RoomCell cell);
+    void drawRoomGuides(QPainter& painter);
 
     std::optional<Map2D> map_;
     std::vector<Marker> markers_;
@@ -96,6 +113,16 @@ private:
     std::map<std::string_view,std::vector<const MapSprite*>> objectSprites_;
     std::map<fs::path,QImage> ghostImages_;
     std::optional<Drag> drag_;
+    struct RoomStroke {
+        std::vector<RoomCell> cells;
+        bool rectangle;
+        Qt::KeyboardModifiers modifiers;
+    };
+    std::optional<RoomStroke> roomStroke_;
+    std::optional<RoomGhost> roomGhost_;
+    bool showRoomPlan_=false,showRoomSelection_=false;
+    std::optional<RoomCell> roomWall_;
+    std::string roomZone_;
     std::optional<QPointF> pan_;
     Qt::MouseButton panButton_=Qt::NoButton;
     bool spacePan_=false;

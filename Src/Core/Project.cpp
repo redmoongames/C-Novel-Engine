@@ -4,6 +4,7 @@
 #include "Core/Gameplay.hpp"
 #include "Core/Interface.hpp"
 #include "Core/ObjectMetadata.hpp"
+#include "Core/Rooms.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -74,6 +75,21 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                     interfaceElements(path,UiRole::Rpg);
                 else if (type=="VisualNovel" && std::string_view(key)=="layout")
                     interfaceElements(path,novelUiRole(node.value("mode",std::string{"modal"})));
+            }
+        }
+        if (type=="Map2D" && node.contains("roomLayout")) {
+            const auto kit=readRoomKit(project,node.at("asset"));
+            const auto plan=readRoomPlan(node.at("roomLayout"));
+            const auto& sizes=kit.data.at("cellSizes");
+            if (std::find(sizes.begin(),sizes.end(),plan.cellSize)==sizes.end())
+                throw std::runtime_error(id+" requires a compatible room kit grid");
+            if (std::ranges::none_of(plan.floor,[](const auto& cell){return !cell.empty();}))
+                throw std::runtime_error(id+" requires at least one floor cell");
+            const auto conflicts=roomConflicts(plan);
+            if (!conflicts.empty()) {
+                const auto cell=conflicts.front().lower;
+                throw std::runtime_error(id+" has a room wall clearance conflict at "+roomKey(cell)+
+                    " (requires "+std::to_string(plan.wallHeight+1)+" empty cells)");
             }
         }
         if (node.at("type")=="Object" && node.contains("sprite")) {

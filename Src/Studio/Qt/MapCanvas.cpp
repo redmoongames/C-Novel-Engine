@@ -1,6 +1,9 @@
 #include "Studio/Qt/MapCanvas.hpp"
 
 #include <QApplication>
+#include <QDragEnterEvent>
+#include <QMimeData>
+#include <QUrl>
 #include <QImage>
 #include <QKeyEvent>
 #include <QPainter>
@@ -19,6 +22,7 @@ MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
     setObjectName("mapCanvas");
     setFocusPolicy(Qt::StrongFocus);
     setMinimumSize(320,180);
+    setAcceptDrops(true);
 }
 
 void MapCanvas::setMap(std::optional<Map2D> map,const Json& nodes,bool recenter,
@@ -184,6 +188,7 @@ void MapCanvas::paintEvent(QPaintEvent*) {
         const QImage frame(static_cast<const uchar*>(surface_->pixels),surface_->w,surface_->h,
                            surface_->pitch,QImage::Format_RGBA8888);
         painter.drawImage(QPoint{0,0},frame);
+        if (map_->room) drawRoomGuides(painter);
         if (combatGuidesVisible_) drawCombatGuides(painter);
         if (drag_ && drag_->move && drag_->target) {
             const auto& target=*drag_->target;
@@ -198,6 +203,85 @@ void MapCanvas::paintEvent(QPaintEvent*) {
         drawLightMarkers(painter);
     } catch (const std::exception& error) {
         painter.drawText(rect(),Qt::AlignCenter,QString::fromUtf8(error.what()));
+    }
+}
+
+void MapCanvas::setRoomHighlight(bool plan,bool visible,std::optional<RoomCell> wall,std::string zone) {
+    showRoomPlan_=plan;
+    showRoomSelection_=visible;
+    roomWall_=wall;
+    roomZone_=std::move(zone);
+    update();
+}
+
+void MapCanvas::drawRoomGuides(QPainter& painter) {
+    const auto& room=*map_->room;
+    const int size=map_->tileWidth;
+    const auto cellRect=[&](RoomCell cell,int w=1,int h=1) {
+        return QRectF(cell.x*size,cell.y*size,w*size,h*size);
+    };
+    if (showRoomPlan_) {
+        painter.save();
+        painter.setPen(QPen(QColor(160,170,182,55)));
+        const auto bounds=cellRect({roomSidePadding,roomTopPadding},room.plan.columns,room.plan.rows);
+        for (int x=0;x<=room.plan.columns;++x) {
+            const auto xx=bounds.x()+x*size;
+            painter.drawLine(mapToCanvas({xx,bounds.top()}),mapToCanvas({xx,bounds.bottom()}));
+        }
+        for (int y=0;y<=room.plan.rows;++y) {
+            const auto yy=bounds.y()+y*size;
+            painter.drawLine(mapToCanvas({bounds.left(),yy}),mapToCanvas({bounds.right(),yy}));
+        }
+        painter.restore();
+    }
+    if (showRoomSelection_) {
+        if (roomWall_) {
+            for (const auto& face:room.faces) {
+                if (face.start.y!=roomWall_->y || roomWall_->x<face.start.x || roomWall_->x>=face.start.x+face.length) continue;
+                drawOverlay(painter,cellRect({face.start.x+roomSidePadding,face.start.y+roomTopPadding-room.plan.wallHeight},
+                    face.length,room.plan.wallHeight),QColor(96,187,255),false);
+            }
+        } else if (!roomZone_.empty()) {
+            painter.save();
+            painter.setBrush(QColor(104,195,255,36));
+            painter.setPen(Qt::NoPen);
+            for (int y=0;y<room.plan.rows;++y) for (int x=0;x<room.plan.columns;++x) {
+                if (room.plan.zone({x,y})!=roomZone_) continue;
+                const auto cell=cellRect({x+roomSidePadding,y+roomTopPadding});
+                painter.drawRect(QRectF(mapToCanvas(cell.topLeft()),mapToCanvas(cell.bottomRight())));
+            }
+            painter.restore();
+        }
+    }
+    for (const auto& issue:room.conflicts) {
+        const auto bounds=issue.blockedFrame?
+            cellRect({issue.lower.x+roomSidePadding,issue.lower.y+roomTopPadding-room.plan.wallHeight-1}):
+            cellRect({issue.lower.x+roomSidePadding,issue.lower.y+roomTopPadding-issue.gap},1,issue.gap);
+        drawOverlay(painter,bounds,QColor(252,103,109),true);
+    }
+    for (const auto& [id,item]:map_->furniture) {
+        if (item.kind!=FurnitureKind::FloorObject || hidden_.contains(id)) continue;
+        const auto box=item.footprint;
+        const auto x0=int(std::floor(box.x/size)),y0=int(std::floor(box.y/size));
+        const auto x1=int(std::ceil((box.x+box.w)/size)),y1=int(std::ceil((box.y+box.h)/size));
+        bool valid=true;
+        for (int y=y0;valid&&y<y1;++y) for (int x=x0;valid&&x<x1;++x)
+            valid=room.plan.walkable(room.atMapCell(x,y));
+        if (!valid) drawOverlay(painter,rectangle(box),QColor(252,103,109),true);
+    }
+    if (roomStroke_) {
+        const auto tint=roomStroke_->modifiers.testFlag(Qt::AltModifier)?QColor(252,103,109):QColor(82,229,146);
+        const auto& stroke=*roomStroke_;
+        if (stroke.rectangle) {
+            const auto a=stroke.cells.front(),b=stroke.cells.back();
+            drawOverlay(painter,cellRect({std::min(a.x,b.x),std::min(a.y,b.y)},std::abs(a.x-b.x)+1,std::abs(a.y-b.y)+1),tint,false);
+        } else for (const auto cell:stroke.cells) drawOverlay(painter,cellRect(cell),tint,false);
+    }
+    if (roomGhost_) {
+        const bool invalid=!roomGhost_->problem.empty();
+        const auto tint=invalid?QColor(252,103,109):QColor(82,229,146);
+        drawGhost(painter,roomGhost_->sprite,{},tint);
+        drawOverlay(painter,rectangle(roomGhost_->footprint),tint,invalid);
     }
 }
 
@@ -344,6 +428,12 @@ bool MapCanvas::drawGhost(QPainter& painter,const MapSprite& sprite,QPointF offs
 }
 
 bool MapCanvas::cancelInteraction() {
+    if (roomStroke_ || roomGhost_) {
+        roomStroke_.reset();
+        roomGhost_.reset();
+        update();
+        return true;
+    }
     const bool active=drag_ || pan_ || spacePan_;
     if (drag_ && drag_->move) frameDirty_=true;
     drag_.reset();
@@ -408,6 +498,12 @@ void MapCanvas::mousePressEvent(QMouseEvent* event) {
     }
     if (!map_ || event->button()!=Qt::LeftButton) return;
     const auto point=canvasToMap(event->position());
+    if (const auto mode=onRoomStart?onRoomStart():0;map_->room && mode) {
+        setFocus();
+        roomStroke_=RoomStroke{{mapCell(event->position())},mode==2,event->modifiers()};
+        update();
+        return;
+    }
     if (onTile && onTile(static_cast<int>(std::floor(point.x()/map_->tileWidth)),
                          static_cast<int>(std::floor(point.y()/map_->tileHeight)),event->modifiers())) {
         setFocus();
@@ -445,11 +541,20 @@ void MapCanvas::mouseMoveEvent(QMouseEvent* event) {
         update();
         return;
     }
+    if (roomStroke_) { addRoomPoint(mapCell(event->position())); return; }
     updateMove(event->position());
 }
 
 void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
     if (pan_ && event->button()==panButton_) { pan_.reset(); panButton_=Qt::NoButton; return; }
+    if (roomStroke_ && event->button()==Qt::LeftButton) {
+        addRoomPoint(mapCell(event->position()));
+        auto stroke=std::move(*roomStroke_);
+        roomStroke_.reset();
+        update();
+        if (onRoomStroke) onRoomStroke(stroke.cells,stroke.modifiers);
+        return;
+    }
     if (!drag_ || event->button()!=Qt::LeftButton) return;
     updateMove(event->position());
     if (!drag_) return;
@@ -458,6 +563,76 @@ void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
     cancelInteraction();
     if (onMove && target && target->problem.empty())
         onMove(id,target->position.x,target->position.y);
+}
+
+RoomCell MapCanvas::mapCell(QPointF point) const {
+    const auto world=canvasToMap(point);
+    return {int(std::floor(world.x()/map_->tileWidth)),int(std::floor(world.y()/map_->tileHeight))};
+}
+
+void MapCanvas::addRoomPoint(RoomCell cell) {
+    auto& stroke=*roomStroke_;
+    cell.x=std::clamp(cell.x,-1,map_->columns);
+    cell.y=std::clamp(cell.y,-1,map_->rows);
+    if (cell==stroke.cells.back()) return;
+    if (stroke.rectangle) {
+        if (stroke.cells.size()==1) stroke.cells.push_back(cell);
+        else stroke.cells.back()=cell;
+    } else {
+        auto last=stroke.cells.back();
+        const int dx=std::abs(cell.x-last.x),dy=-std::abs(cell.y-last.y);
+        const int sx=last.x<cell.x?1:-1,sy=last.y<cell.y?1:-1;
+        int error=dx+dy;
+        while (last!=cell) {
+            const int twice=2*error;
+            if (twice>=dy) { error+=dy; last.x+=sx; }
+            if (twice<=dx) { error+=dx; last.y+=sy; }
+            if (std::ranges::find(stroke.cells,last)==stroke.cells.end()) stroke.cells.push_back(last);
+        }
+        if (stroke.cells.back()!=cell) stroke.cells.push_back(cell);
+    }
+    update();
+}
+
+namespace {
+fs::path draggedFurniture(const QMimeData* mime) {
+    const auto urls=mime->urls();
+    if (urls.size()!=1 || !urls.front().isLocalFile()) return {};
+    const fs::path path(urls.front().toLocalFile().toStdU16String());
+    return path.extension()==".furniture"?path:fs::path{};
+}
+}
+
+void MapCanvas::dragEnterEvent(QDragEnterEvent* event) {
+    if (map_&&map_->room&&onRoomFurnitureGhost&&!draggedFurniture(event->mimeData()).empty())
+        event->acceptProposedAction();
+}
+
+void MapCanvas::dragMoveEvent(QDragMoveEvent* event) {
+    if (!map_||!map_->room||!onRoomFurnitureGhost) return;
+    const auto file=draggedFurniture(event->mimeData());
+    roomGhost_=file.empty()?std::nullopt:onRoomFurnitureGhost(file,mapCell(event->position()));
+    if (roomGhost_) event->acceptProposedAction();
+    update();
+}
+
+void MapCanvas::dragLeaveEvent(QDragLeaveEvent* event) {
+    roomGhost_.reset();
+    update();
+    event->accept();
+}
+
+void MapCanvas::dropEvent(QDropEvent* event) {
+    if (!map_||!map_->room||!onRoomFurnitureGhost||!onRoomFurnitureDrop) return;
+    const auto file=draggedFurniture(event->mimeData());
+    const auto cell=mapCell(event->position());
+    const auto target=file.empty()?std::nullopt:onRoomFurnitureGhost(file,cell);
+    roomGhost_.reset();
+    update();
+    if (target && target->problem.empty()) {
+        event->acceptProposedAction();
+        onRoomFurnitureDrop(file,cell);
+    }
 }
 
 void MapCanvas::keyPressEvent(QKeyEvent* event) {
