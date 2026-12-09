@@ -1,0 +1,9 @@
+{
+  "Slot": "Слот",
+  "Empty": "Пусто",
+  "Game saved": "Двор сохранён.",
+  "Unreadable save": "Сохранение недоступно",
+  "Select the same slot again to overwrite it": "Выберите этот слот ещё раз для перезаписи.",
+  "Could not load this save": "Не удалось загрузить сохранение.",
+  "Could not write this save": "Не удалось записать сохранение."
+}

@@ -1,0 +1,47 @@
+<rml version="2" role="rpg" input="modal" focus="strike">
+  <head>
+    <title>Дуэль на переправе</title>
+    <style>
+      body {
+        width: 100%; height: 100%; margin: 0;
+        display: flex; align-items: center; justify-content: center;
+        background-color: #111d23; color: #fff4e5;
+      }
+      .duel { width: 86%; max-width: 486dp; }
+      h1 { display: block; font-size: 30dp; margin: 0 0 16dp; }
+      .fighters { display: flex; gap: 12dp; margin-bottom: 14dp; }
+      .fighter {
+        flex: 1 1 0; padding: 12dp 14dp;
+        border: 1dp #4a6570; background-color: #1b303a;
+      }
+      .hp { display: block; font-size: 25dp; color: #9ee1cb; margin-top: 4dp; }
+      .enemy .hp { color: #ffc59f; }
+      .intent { display: block; color: #ffc59f; margin-bottom: 5dp; }
+      .report { display: block; min-height: 36dp; margin: 0 0 12dp; color: #d3dde0; }
+      .actions { display: flex; gap: 10dp; }
+      button {
+        padding: 9dp 15dp; border: 1dp #659d95; background-color: #284941;
+        color: #fff4e5; font-size: 16dp; tab-index: auto;
+      }
+      button:hover, button:focus { border-color: #dbf5e7; background-color: #36645a; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <main class="duel">
+      <h1>Дуэль на переправе</h1>
+      <div class="fighters">
+        <div class="fighter">Путник <span class="hp">{{ scene_vars.hero_hp }} / {{ scene_vars.hero_max_hp }} HP</span></div>
+        <div class="fighter enemy">Страж <span class="hp">{{ scene_vars.guard_hp }} / {{ scene_vars.guard_max_hp }} HP</span></div>
+      </div>
+      <p class="intent" data-if="!scene_vars.finished">{{ scene_vars.intent }}</p>
+      <p class="report">{{ scene_vars.report }}</p>
+      <div class="actions" data-if="!scene_vars.finished">
+        <button id="strike" data-action="script_event duel strike" data-key="1">Ударить [1]</button>
+        <button id="guard" data-action="script_event duel guard" data-key="2">Защититься [2]</button>
+      </div>
+      <div class="actions" data-if="scene_vars.finished">
+        <button id="continue-story" data-action="script_event duel continue" data-key="Return">Продолжить историю</button>
+      </div>
+    </main>
+  </body>
+</rml>

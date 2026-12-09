@@ -1,0 +1,17 @@
+<rml version="2" role="radio" order="100" input="overlay">
+  <head>
+    <title>Radio UI</title>
+    <link type="text/rcss" href="game-ui.rcss" />
+  </head>
+  <body data-model="ui" class="radio">
+    <div id="radio-panel" class="radio-panel" data-input="capture">
+      <img id="portrait" class="portrait" data-if="portrait != ''" data-attr-src="portrait" />
+      <div id="radio-content" class="dialogue-content">
+        <p id="speaker" class="speaker" data-if="speaker != ''">{{ speaker }}</p>
+        <p id="line" data-if="text != ''">{{ text }}</p>
+        <button id="next" data-if="can_continue" data-action="ui.continue" data-loc="Continue">Continue</button>
+        <button class="choice" data-for="choice : choices" data-event-click="choose(choice.index)">{{ choice.text }}</button>
+      </div>
+    </div>
+  </body>
+</rml>

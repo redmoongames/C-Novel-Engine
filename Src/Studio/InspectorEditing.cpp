@@ -141,6 +141,11 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 continue;
             }
             if (!node) throw std::runtime_error("Объект исчез из открытой сцены");
+            if (id=="scene" && edit.section=="music") {
+                data["music"][edit.field]=edit.value;
+                readSceneMusic(data);
+                continue;
+            }
             if (id=="scene" && edit.section.empty() && edit.field=="defaultMap") {
                 const auto& map=edit.value.get_ref<const std::string&>();
                 if (map.empty()) data.erase("defaultMap");
@@ -167,7 +172,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
             if (edit.section=="canvas") {
                 if (sceneObjectType(*node)!="Interface") throw std::runtime_error("Выберите Canvas");
                 const auto asset=project.asset(node->at("asset"));
-                if (asset.extension()!=".ui" || uiDocument(asset,UiRole::Rpg).version!=2)
+                if (asset.extension()!=".ui" || uiDocument(asset).version!=2)
                     throw std::runtime_error("Настройки экземпляра требуют .ui версии 2");
                 if (edit.field=="reset") node->erase("canvas");
                 else setProperty((*node)["canvas"],edit);
@@ -178,9 +183,12 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 validateMapSpawnPoints(edit.value);
             if (type=="TopDownMechanic" && edit.section.empty() && edit.field=="mainCamera") {
                 const auto& cameraId=edit.value.get_ref<const std::string&>();
-                const auto* camera=cameraId.empty()?nullptr:findNode(node->at("children"),cameraId);
-                if (!cameraId.empty() && (!camera || !hasCameraComponent(*camera)))
-                    throw std::runtime_error("Выберите объект с компонентом Camera внутри Top Down Mechanic");
+                const auto& roots=data.at("objects");
+                if (!cameraId.empty()) {
+                    const auto* camera=findNode(roots,cameraId);
+                    if (!camera || !canUseMechanicMainCamera(roots,*node,*camera))
+                        throw std::runtime_error("Выберите камеру в области сцены или внутри этой Top Down Mechanic");
+                }
                 (*node)["mainCamera"]=cameraId;
                 continue;
             }
@@ -206,7 +214,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 const auto resizePositions=[scale](auto& self,Json& object)->void {
                     if (sceneObjectType(object)=="Map2D") return;
                     for (const auto* axis:{"x","y","shadow_origin_y"})
-                        if (object.contains(axis)) object[axis]=object.at(axis).get<double>()*scale;
+                        if (object.contains(axis)) object[axis]=object.at(axis).template get<double>()*scale;
                     if (object.contains("children"))
                         for (auto& child:object.at("children")) self(self,child);
                 };
@@ -274,8 +282,19 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                     combatPrefab(project,edit.value);
             }
             if (edit.section.empty()) {
-                if (type=="Interface" && edit.field=="asset" && !edit.value.get_ref<const std::string&>().empty())
-                    interfaceElements(project.asset(edit.value),UiRole::Rpg);
+                if (type=="Interface" && edit.field=="asset" && !edit.value.get_ref<const std::string&>().empty()) {
+                    const auto file=project.asset(edit.value);
+                    if (file.extension()!=".ui" || uiDocument(file).version==1) interfaceElements(file,UiRole::Rpg);
+                    for (const auto& owner:data.at("objects"))
+                        if (owner.value("viewCanvas",std::string{})==id) textNovelView(file);
+                }
+                if (type=="VisualNovel" && (edit.field=="viewCanvas" || edit.field=="asset")) {
+                    if (const auto* canvas=novelViewCanvas(data.at("objects"),*node)) {
+                        if (!isTextNovel(readText(project.asset(node->at("asset")))))
+                            throw std::runtime_error("Canvas сцены требует текстовый сценарий");
+                        textNovelView(project.asset(canvas->at("asset")));
+                    }
+                }
                 if (type=="VisualNovel" && (edit.field=="layout" || edit.field=="mode")) {
                     const auto layout=node->value("layout",std::string{});
                     const auto mode=node->value("mode",std::string{"modal"});

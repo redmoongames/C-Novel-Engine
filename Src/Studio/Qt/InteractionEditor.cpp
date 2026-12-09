@@ -3,6 +3,7 @@
 #include "Studio/Qt/InspectorControls.hpp"
 
 #include "Core/Gameplay.hpp"
+#include "Core/GameplayModules.hpp"
 
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -24,9 +25,11 @@ const std::pair<const char*,const char*> kinds[]={
     {"set_variable",QT_TR_NOOP("Установить переменную")},{"toggle_variable",QT_TR_NOOP("Переключить переменную")}
 };
 
-QString title(const std::string& kind) {
+QString title(const Project& project,const std::string& kind) {
     for (const auto& [key,label] : kinds)
         if (key==kind) return QObject::tr(label);
+    for (const auto* action:moduleActions(project.data))
+        if (action->id==kind) return QString::fromUtf8(action->label.data(),qsizetype(action->label.size()));
     return string(kind);
 }
 
@@ -58,6 +61,10 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
     form.addRow(&buttons);
     for (const auto& [key,label] : kinds) kind->addItem(QObject::tr(label),QString::fromLatin1(key));
+    const auto available=moduleActions(project.data);
+    for (const auto* entry:available)
+        kind->addItem(QString::fromUtf8(entry->label.data(),qsizetype(entry->label.size())),
+                      QString::fromUtf8(entry->id.data(),qsizetype(entry->id.size())));
     const auto oldKind=action.value("type",std::string{"start_novel"});
     kind->setCurrentIndex(std::max(0,kind->findData(string(oldKind))));
     const auto game=variableDefaults(project.data);
@@ -117,6 +124,9 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
             }
         } else if (selectedKind=="load_scene") {
             for (const auto& [id,file] : project.data.at("scenes").items()) target->addItem(string(id),string(id));
+        } else if (std::ranges::any_of(available,[&](const auto* entry){ return entry->id==selectedKind; })) {
+            for (const auto& [id,label]:moduleActionTargets(project.data,selectedKind))
+                target->addItem(string(label),string(id));
         } else {
             const auto collect=[&](auto& self,const Json& nodes) -> void {
                 for (const auto& node : nodes) {
@@ -195,7 +205,8 @@ std::optional<Json> editInteraction(QWidget* parent,const Project& project,const
             const auto kind=action.value("type",std::string{});
             const auto detail=action.contains("target")?action.value("target",std::string{}):
                 action.value("variable",Json::object()).value("name",std::string{});
-            list.addItem(detail.empty()?title(kind):title(kind)+QStringLiteral(" · ")+string(detail));
+            const auto label=title(project,kind);
+            list.addItem(detail.empty()?label:label+QStringLiteral(" · ")+string(detail));
         }
         if (list.count()) list.setCurrentRow(std::clamp(row,0,list.count()-1));
     };

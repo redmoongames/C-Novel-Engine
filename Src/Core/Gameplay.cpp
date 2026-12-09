@@ -1,4 +1,5 @@
 #include "Core/Gameplay.hpp"
+#include "Core/GameplayModules.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,13 @@ bool linksToObject(std::string_view action) {
 
 }
 
+ScriptMode scriptMode(const Json& component) {
+    const auto mode=component.value("mode",std::string{"behavior"});
+    if (mode=="behavior") return ScriptMode::Behavior;
+    if (mode=="gameplay") return ScriptMode::Gameplay;
+    throw std::runtime_error("Unknown Script mode: "+mode);
+}
+
 void rewriteObjectLinks(Json& node,const std::function<std::string(const std::string&,const char*)>& rewrite) {
     for (const auto* field:{"on_interaction","on_enter"}) {
         const auto actions=node.find(field);
@@ -41,10 +49,11 @@ void rewriteObjectLinks(Json& node,const std::function<std::string(const std::st
             ++action;
         }
     }
-    if (node.contains("novel") && node.at("novel").is_string()) {
-        const auto target=rewrite(node.at("novel").get_ref<const std::string&>(),"novel");
-        if (target.empty()) node.erase("novel");
-        else node["novel"]=target;
+    for (const auto* field:{"novel","viewCanvas"}) {
+        if (!node.contains(field) || !node.at(field).is_string()) continue;
+        const auto target=rewrite(node.at(field).get_ref<const std::string&>(),field);
+        if (target.empty()) node.erase(field);
+        else node[field]=target;
     }
     if (node.contains("mainCamera") && node.at("mainCamera").is_string() && node.at("mainCamera")!="")
         node["mainCamera"]=rewrite(node.at("mainCamera").get_ref<const std::string&>(),"mainCamera");
@@ -98,6 +107,9 @@ std::optional<AudioSource> readAudioSource(const Json& node) {
     const auto& data = node.at("audioSource");
     AudioSource result;
     result.asset = data.value("asset", std::string{});
+    const auto bus = data.value("bus", std::string("sfx"));
+    if (bus == "ui") result.bus = AudioBus::Ui;
+    else if (bus != "sfx") throw std::runtime_error("Audio Source uses the sfx or ui bus");
     if (!result.asset.empty() && fs::path(result.asset).extension() != ".wav" && fs::path(result.asset).extension() != ".WAV")
         throw std::runtime_error("Audio Source requires a WAV asset");
     result.enabled = data.value("enabled", true);
@@ -113,7 +125,10 @@ std::optional<AudioSource> readAudioSource(const Json& node) {
     return result;
 }
 
-std::vector<InteractionAction> readInteraction(const Json& node, const Json& game, const Json& scene, const char* field) {
+namespace {
+
+std::vector<InteractionAction> readActions(const Json& node,const Json& game,const Json& scene,const char* field,
+                                          const Json* manifest) {
     using Kind = InteractionAction::Kind;
     const auto list = node.value(field, Json::array());
     if (!list.is_array()) throw std::runtime_error(std::string(field) + " must be a list of actions");
@@ -121,7 +136,14 @@ std::vector<InteractionAction> readInteraction(const Json& node, const Json& gam
     for (const auto& action : list) {
         const auto kind = action.at("type").get<std::string>();
         InteractionAction result{};
-        if (kind == "set_variable" || kind == "toggle_variable") {
+        const auto target=action.find("target");
+        const auto module=manifest ? resolveModuleAction(*manifest,kind,target!=action.end() && target->is_string()?
+            target->get_ref<const std::string&>():std::string_view{}) : std::nullopt;
+        if (module) {
+            result=*module;
+            if (!sameType(variable(result.variable,game,scene),result.value))
+                throw std::runtime_error("Variable type mismatch: "+result.variable.name);
+        } else if (kind == "set_variable" || kind == "toggle_variable") {
             result.variable = readVariableRef(action.at("variable"));
             const auto& initial = variable(result.variable, game, scene);
             if (kind == "toggle_variable") {
@@ -165,9 +187,15 @@ std::vector<InteractionAction> readInteraction(const Json& node, const Json& gam
     return actions;
 }
 
+}
+
+std::vector<InteractionAction> readInteraction(const Json& node,const Json& game,const Json& scene,const char* field) {
+    return readActions(node,game,scene,field,nullptr);
+}
+
 std::vector<InteractionAction> readInteraction(const Project& project, const Json& node, const Json& game,
                                                const Json& scene, const char* field) {
-    auto actions = readInteraction(node, game, scene, field);
+    auto actions=readActions(node,game,scene,field,&project.data);
     for (const auto& action : actions) {
         if (action.kind == InteractionAction::Kind::LoadScene && !project.data.at("scenes").contains(action.target))
             throw std::runtime_error("Unknown interaction target " + action.target + " on " +

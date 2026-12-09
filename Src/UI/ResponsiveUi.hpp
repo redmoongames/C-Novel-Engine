@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Interface.hpp"
+#include "Core/Novel.hpp"
 #include "Core/Inventory.hpp"
 
 #include <SDL3/SDL.h>
@@ -10,6 +11,8 @@
 #include <memory>
 
 namespace cn {
+
+struct FrameProfile;
 
 struct UiChoice {
     int index;
@@ -36,6 +39,12 @@ struct UiListRow {
     bool operator==(const UiListRow&) const = default;
 };
 
+struct UiNovelHistoryEntry {
+    std::string speaker, text;
+    bool choice=false;
+    bool operator==(const UiNovelHistoryEntry&) const = default;
+};
+
 struct UiState {
     int lives=0, orbs=0, stars=0;
     std::vector<int> lifeSlots;
@@ -43,16 +52,25 @@ struct UiState {
     bool hasStars=false, inNovel=false;
     std::string title, speaker, text, portrait;
     std::string novelBackground, novelLeft, novelCenter, novelRight;
+    float novelLeftLift=0.f, novelCenterLift=0.f, novelRightLift=0.f;
     bool novelFullscreen=false, novelRadio=false;
     bool canContinue=false, canResume=false, hasLives=false, hasOrbs=false;
     std::vector<UiChoice> choices;
     std::vector<UiListRow> rows;
+    std::vector<UiListRow> saveSlots;
+    std::vector<UiNovelHistoryEntry> novelHistory, novelMessages;
+    bool novelPlaybackAvailable=false, novelAuto=false, novelSkip=false, novelCanSkip=false, novelCanRollback=false;
+    std::string menuNotice;
+    bool savingSlots=false, canSaveNovel=false;
+    int textSize=100, masterVolume=100;
     std::vector<UiItemSlot> carriedItems,equipment;
     bool inventoryAvailable=false,inventoryOpen=false,inventoryCanUse=false;
     std::string inventoryDescription,inventoryNotice;
 };
 
 void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const std::string& encounterName);
+void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& frame,NovelMode mode,
+                     const std::function<std::string(const std::string&)>& translate);
 void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
                       const std::function<std::string(const std::string&)>& translate);
 Json uiTranslations(const std::filesystem::path& root,const std::string& language);
@@ -71,9 +89,10 @@ public:
     bool empty() const;
     void setSourceOverrides(UiSources sources);
     void setState(const UiState& state);
+    void setVariables(const Json& game,const Json& scene);
     void setLanguage(std::string language);
     void setTranslations(std::function<std::string(const std::string&)> translate);
-    void render(int width,int height,float density);
+    void render(int width,int height,float density,FrameProfile* profile=nullptr);
     bool pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod modifiers=SDL_KMOD_NONE);
     bool key(const SDL_Event& event);
     std::vector<std::string> takeActions();

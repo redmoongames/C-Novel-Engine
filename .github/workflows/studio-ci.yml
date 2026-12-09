@@ -1,0 +1,37 @@
+name: Studio CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 Release
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Compatibility tests read project fixtures from earlier release commits.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: brew install qtbase sdl3 sdl3_ttf libxml2 freetype harfbuzz pkgconf
+      - name: Configure Release
+        run: |
+          cmake --preset release \
+            -DCNE_STUDIO=ON \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON \
+            -DPython3_EXECUTABLE="$(command -v python)" \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$(brew --prefix libxml2);$(brew --prefix)"
+      - name: Build Studio, Player and tests
+        run: cmake --build --preset release --parallel 3
+      - name: Run CTest
+        run: ctest --test-dir Output/Build/Release --output-on-failure --no-tests=error

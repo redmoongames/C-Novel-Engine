@@ -1,5 +1,6 @@
 // Adapted from Locked-VN-2027 SceneLighting (Unlicense).
 #include "World/Lighting.hpp"
+#include "Core/FrameProfile.hpp"
 
 #include <algorithm>
 #include <array>
@@ -176,7 +177,12 @@ bool SceneLighting::ensure_target(SDL_Renderer* renderer, Texture& texture, int 
   return true;
 }
 
-bool SceneLighting::apply(SDL_Renderer* renderer, int width, int height, SDL_Color ambient) {
+bool SceneLighting::apply(SDL_Renderer* renderer, int width, int height, SDL_Color ambient, FrameProfile* profile) {
+  ProfileTimer drawTimer(profile?&profile->lightDrawMs:nullptr);
+  if (profile) {
+    profile->lights+=lights_.size();
+    profile->occluders+=occluders_.size();
+  }
   const bool projectWalls = !wallReceivers_.empty();
   float floorExtent = float(height);
   for (const auto& receiver : wallReceivers_) {
@@ -200,6 +206,8 @@ bool SceneLighting::apply(SDL_Renderer* renderer, int width, int height, SDL_Col
     if (!ok) break;
     ok = draw_light(renderer, light, viewport);
   }
+  drawTimer.stop();
+  ProfileTimer compositeTimer(profile?&profile->lightCompositeMs:nullptr);
   const SDL_FRect view{float(padding_), float(padding_), float(width), float(height)};
   SDL_Texture* composite = lightMap_.get();
   const SDL_FRect* crop = &view;

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "name": "Crates and Barricades",
+  "packageName": "crates-and-barricades",
+  "runtime": "cnovels",
+  "language": "ru",
+  "saveGame": true,
+  "pauseMenu": "Assets/UI/pause.ui",
+  "saveMenu": "Assets/UI/saves.ui",
+  "startup": { "scene": "yard" },
+  "scenes": { "yard": "Assets/Scenes/yard.scene" }
+}

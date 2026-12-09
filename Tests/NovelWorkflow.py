@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,23 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-workflow-") as work:
     on_air = snapshot(*ward, "--interact", "medical-handset", frames=25, hold_right=True)
     assert on_air["player"][0] > frozen["player"][0] and on_air["novelVoicePlaying"], on_air
     assert on_air["sceneVariables"]["radio_used"] and on_air["novel"] == "medical-broadcast", on_air
+    pause_project = session / "pause-project"
+    shutil.copytree(project, pause_project)
+    manifest_path = pause_project / "project.cnproj"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["pauseMenu"] = "Assets/UI/test-pause.ui"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    (pause_project / manifest["pauseMenu"]).write_text(
+        '<rml version="2" role="rpg" input="modal" focus="resume">'
+        '<body><button id="resume" data-action="pause.resume">Resume</button></body></rml>',
+        encoding="utf-8",
+    )
+    pause_args = (*ward, "--project", str(pause_project), "--interact", "medical-handset", "--input", "key:Escape")
+    paused_line = snapshot(*pause_args)
+    assert paused_line["pauseMenuOpen"] and paused_line["novelVoicePlaying"], paused_line
+    resumed_line = snapshot(*pause_args, "--input", "key:Escape")
+    assert not resumed_line["pauseMenuOpen"] and resumed_line["novelVoicePlaying"], resumed_line
+    assert resumed_line["novel"] == paused_line["novel"] and resumed_line["novelLine"] == paused_line["novelLine"], resumed_line
     passed_input = snapshot(*ward, "--novel", "medical-broadcast", "--input", "key:E")
     assert passed_input["novel"] == "medical-conversation", passed_input
     radio_branch = snapshot(*menu, "--input", "choose:1", "--input", "advance",

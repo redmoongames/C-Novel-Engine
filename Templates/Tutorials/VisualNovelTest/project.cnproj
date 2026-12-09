@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "Visual Novel Test",
+  "packageName": "visual-novel-test",
+  "runtime": "cnovels",
+  "language": "ru",
+  "pauseMenu": "Assets/UI/pause.ui",
+  "saveMenu": "Assets/UI/saves.ui",
+  "settingsMenu": "Assets/UI/settings.ui",
+  "historyMenu": "Assets/UI/history.ui",
+  "startup": { "scene": "menu" },
+  "scenes": {
+    "menu": "Assets/Scenes/menu.scene",
+    "startup": "Assets/Scenes/startup.scene",
+    "portraits": "Assets/Scenes/portraits.scene",
+    "phone": "Assets/Scenes/phone.scene",
+    "ending": "Assets/Scenes/ending.scene"
+  },
+  "variables": { "light_on": true }
+}

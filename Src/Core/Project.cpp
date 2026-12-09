@@ -2,6 +2,7 @@
 #include "Core/Inventory.hpp"
 #include "Core/Project.hpp"
 #include "Core/Gameplay.hpp"
+#include "Core/GameplayModules.hpp"
 #include "Core/Interface.hpp"
 #include "Core/MapInstance.hpp"
 #include "Core/Novel.hpp"
@@ -11,13 +12,17 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -47,9 +52,10 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
 }
 
 void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata,
-                   const ItemCatalog& items,const Json& game,const Json& scene,bool parentEnabled,
-                   const Json* parent=nullptr,bool inMap=false) {
+                   const ItemCatalog& items,const Json& game,const Json& scene,std::string_view sceneId,Json& issues,bool parentEnabled,
+                   const Json* parent=nullptr,bool inMap=false,const Json* roots=nullptr) {
     if (!nodes.is_array()) throw std::runtime_error("objects must be an array");
+    if (!roots) roots=&nodes;
     for (const auto& node : nodes) {
         const auto id = node.at("id").get<std::string>();
         const auto type = sceneObjectType(node);
@@ -63,8 +69,9 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
             if (!children.is_array() || std::ranges::count_if(children,[](const Json& child){
                     return sceneObjectType(child)=="Map2D";
                 })>1) throw std::runtime_error(id+" can contain at most one Map 2D");
-            if (node.contains("mainCamera") && node.at("mainCamera")!="" && !mechanicMainCamera(node))
-                throw std::runtime_error(id+" has a Main Camera outside its hierarchy or without a Camera component");
+            if (const auto camera=node.find("mainCamera");camera!=node.end() &&
+                (!camera->is_string() || (*camera!="" && !mechanicMainCamera(*roots,node))))
+                throw std::runtime_error(id+" has an invalid Main Camera reference: "+camera->dump());
         }
         if (type=="Map2D" && node.contains("mapSize")) readMapGridSize(node.at("mapSize"));
         if (type=="Map2D" && node.contains("spawnPoints")) validateMapSpawnPoints(node.at("spawnPoints"));
@@ -98,7 +105,7 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 (!input.empty() && input!="modal" && input!="overlay"))
                 throw std::runtime_error(id+" has invalid Canvas settings");
             const auto file=project.asset(asset);
-            if (file.extension()!=".ui" || uiDocument(file,UiRole::Rpg).version!=2)
+            if (file.extension()!=".ui" || uiDocument(file).version!=2)
                 throw std::runtime_error(id+" requires a version 2 .ui asset for Canvas settings");
         }
         bool textNovel=false;
@@ -109,8 +116,20 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 const auto file=project.asset(asset);
                 const auto source=readText(file);
                 textNovel=isTextNovel(source);
-                if (textNovel)
-                    validateNovel(compileNovel(source,file),project,mode,game,scene,node.value("entry",std::string{}));
+                if (textNovel) {
+                    try {
+                        validateNovel(compileProjectNovel(source,file,project.data),project,mode,game,scene,
+                                      node.value("entry",std::string{}));
+                    } catch (const NovelSourceError& error) {
+                        issues.push_back({{"code","novel.invalid"},{"severity","error"},
+                                          {"path",error.file.lexically_relative(project.root()).generic_string()},
+                                          {"line",error.line},{"scene",sceneId},{"object",id},{"message",error.detail}});
+                    }
+                }
+            }
+            if (const auto* canvas=novelViewCanvas(*roots,node)) {
+                if (!textNovel) throw std::runtime_error(id+" requires a text novel to use a scene Canvas");
+                textNovelView(project.asset(canvas->at("asset")));
             }
         }
         for (const auto key : {"asset", "layout", "style"}) {
@@ -121,8 +140,9 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
             if (!fs::is_regular_file(path)) throw std::runtime_error(id + " references missing " + file);
             if (textNovel && std::string_view(key)=="layout") textNovelView(path);
             else if (path.extension()==".ui") {
-                if (type=="Interface" && std::string_view(key)=="asset")
-                    interfaceElements(path,UiRole::Rpg);
+                if (type=="Interface" && std::string_view(key)=="asset") {
+                    if (uiDocument(path).version==1) interfaceElements(path,UiRole::Rpg);
+                }
                 else if (type=="VisualNovel" && std::string_view(key)=="layout")
                     interfaceElements(path,novelUiRole(node.value("mode",std::string{"modal"})));
             }
@@ -191,7 +211,7 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                     }
         const bool childrenInMap=type=="Map2D" || type=="TopDownMechanic" || (inMap && type!="Interface");
         if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,
-                                                     enabled,&node,childrenInMap);
+                                                     sceneId,issues,enabled,&node,childrenInMap,roots);
     }
 }
 }
@@ -296,6 +316,15 @@ bool sceneRoot(const Json& node) {
     return type=="Map2D" || type=="Interface" || type=="TopDownMechanic";
 }
 
+const Json* novelViewCanvas(const Json& objects,const Json& novel) {
+    const auto id=novel.value("viewCanvas",std::string{});
+    if (id.empty()) return nullptr;
+    const auto at=std::ranges::find_if(objects,[&](const Json& node){ return node.at("id")==id; });
+    if (at==objects.end() || sceneObjectType(*at)!="Interface" || at->value("asset",std::string{}).empty())
+        throw std::runtime_error("Novel View must reference a Canvas in the scene: "+id);
+    return &*at;
+}
+
 const Json* mechanicMember(const Json& mechanic,std::string_view type) {
     const auto children=mechanic.find("children");
     if (children==mechanic.end() || !children->is_array()) return nullptr;
@@ -378,6 +407,34 @@ const Json* mechanicMainCamera(const Json& mechanic,bool activeOnly) {
     return find(find,children);
 }
 
+namespace {
+const Json* sceneLevelCamera(const Json& nodes,const Json& id,bool activeOnly) {
+    for (const auto& node:nodes) {
+        if (sceneRoot(node) || (activeOnly && !node.value("enabled",true))) continue;
+        if (node.at("id")==id && hasCameraComponent(node)) return &node;
+        if (sceneObjectType(node)=="Group" && node.contains("children"))
+            if (const auto* camera=sceneLevelCamera(node.at("children"),id,activeOnly)) return camera;
+    }
+    return nullptr;
+}
+}
+
+const Json* mechanicMainCamera(const Json& nodes,const Json& mechanic,bool activeOnly) {
+    if (activeOnly && !mechanic.value("enabled",true)) return nullptr;
+    if (const auto* camera=mechanicMainCamera(mechanic,activeOnly)) return camera;
+    const auto id=mechanic.find("mainCamera");
+    if (id==mechanic.end() || !id->is_string() || *id=="") return nullptr;
+    return sceneLevelCamera(nodes,*id,activeOnly);
+}
+
+bool canUseMechanicMainCamera(const Json& nodes,const Json& mechanic,const Json& camera) {
+    if (!hasCameraComponent(camera)) return false;
+    const auto& id=camera.at("id");
+    const auto children=mechanic.find("children");
+    return (children!=mechanic.end() && findNode(*children,id.get_ref<const std::string&>())) ||
+        sceneLevelCamera(nodes,id,false);
+}
+
 void normalizeMechanicObjects(Json& nodes) {
     const auto moveFields=[](Json& node,const char* key,std::initializer_list<const char*> fields){
         if (!node.contains(key)) node[key]=Json::object();
@@ -449,24 +506,29 @@ void normalizeMechanicObjects(Json& nodes) {
     migrateFollow(migrateFollow,nodes,nullptr);
 }
 
-const Json* maplessMechanicCamera(const Json& nodes) {
-    for (const auto& node:nodes)
-        if (sceneObjectType(node)=="TopDownMechanic" && node.value("enabled",true) && !mechanicMember(node,"Map2D"))
-            if (const auto* camera=mechanicMainCamera(node,true)) return camera;
+const Json* maplessMechanicCamera(const Json& nodes,bool borrowedOnly) {
+    for (const auto& node:nodes) {
+        if (sceneObjectType(node)!="TopDownMechanic" || !node.value("enabled",true) || mechanicMember(node,"Map2D"))
+            continue;
+        const auto* camera=mechanicMainCamera(nodes,node,true);
+        if (camera && (!borrowedOnly || !topDownMechanic(nodes,camera->at("id").get_ref<const std::string&>())))
+            return camera;
+    }
     return nullptr;
 }
 
 const Json* topDownMechanic(const Json& nodes,std::string_view id) {
+    const Json objectId=id;
     for (const auto& node:nodes)
         if (sceneObjectType(node)=="TopDownMechanic" &&
-            (node.at("id")==id || (node.contains("children") && findNode(node.at("children"),id)))) return &node;
+            (node.at("id")==objectId || (node.contains("children") && findNode(node.at("children"),id)))) return &node;
     return nullptr;
 }
 
 bool isMechanicMap(const Json& nodes,std::string_view id) {
     const auto* mechanic=topDownMechanic(nodes,id);
     const auto* map=mechanic?mechanicMember(*mechanic,"Map2D"):nullptr;
-    return map && map->at("id")==id;
+    return map && map->at("id")==Json(id);
 }
 
 const Json& mapItemRoot(const Json& nodes,const Json& map) {
@@ -554,10 +616,11 @@ bool isMapFile(const Json& data) {
 }
 
 const Json* findSceneMap(const Json& nodes,std::string_view id) {
+    const Json objectId=id;
     for (const auto& node : nodes) {
         if (!node.value("enabled",true)) continue;
         if (node.value("type","")=="Map2D" && (node.contains("mapFile") || node.contains("tileGrid") || !mapTileSource(node).value("asset","").empty()) &&
-            (id.empty() || node.at("id")==id)) return &node;
+            (id.empty() || node.at("id")==objectId)) return &node;
         if (node.contains("children"))
             if (const auto* found=findSceneMap(node.at("children"),id)) return found;
     }
@@ -673,7 +736,35 @@ Json readMapFile(const Project& project,const std::string& path) {
     return file;
 }
 
-MapResource readMapResource(const Project& project,const Json& instance) {
+struct MapAssetCatalog {
+    std::map<std::string,std::vector<std::string>,std::less<>> paths;
+};
+
+namespace {
+
+std::shared_ptr<const MapAssetCatalog> buildMapAssetCatalog(const Project& project) {
+    auto catalog=std::make_shared<MapAssetCatalog>();
+    const auto assets=project.asset("Assets");
+    if (!fs::is_directory(assets)) return catalog;
+    for (const auto& entry:fs::recursive_directory_iterator(assets,fs::directory_options::skip_permission_denied)) {
+        if (entry.path().extension()!=".map" || entry.is_symlink() || !entry.is_regular_file()) continue;
+        const auto relative=entry.path().lexically_relative(project.root()).generic_string();
+        try {
+            const auto file=readJson(entry.path());
+            if (!isMapFile(file)) continue;
+            const auto id=file.find("assetId");
+            if (id!=file.end() && id->is_string() && !id->get_ref<const std::string&>().empty())
+                catalog->paths[id->get_ref<const std::string&>()].push_back(relative);
+        } catch (const std::exception&) {
+            // A direct reference reports an unreadable map with its path.
+        }
+    }
+    for (auto& [id,paths]:catalog->paths) std::ranges::sort(paths);
+    return catalog;
+}
+
+MapResource readMapResource(const Project& project,const Json& instance,
+                            std::shared_ptr<const MapAssetCatalog>& catalog) {
     const auto hint=instance.at("mapFile").get<std::string>();
     if (!instance.contains("mapAssetId")) return {hint,readMapFile(project,hint)};
 
@@ -682,32 +773,48 @@ MapResource readMapResource(const Project& project,const Json& instance) {
         throw std::runtime_error("Invalid Map 2D asset ID in reference: "+hint);
     const auto& assetId=id.get_ref<const std::string&>();
     const auto assets=project.asset("Assets");
-    if (!containsPath(assets,project.asset(hint))) throw std::runtime_error("Map 2D asset is outside Assets: "+hint);
-    const auto matchingMap=[&](const std::string& path) -> std::optional<MapResource> {
-        try {
-            auto file=readMapFile(project,path);
-            if (file.value("assetId","")==assetId) return MapResource{path,std::move(file)};
-        } catch (const std::exception&) {}
-        return std::nullopt;
-    };
-    if (auto match=matchingMap(hint)) return std::move(*match);
+    const auto hintPath=project.asset(hint);
+    if (!containsPath(assets,hintPath)) throw std::runtime_error("Map 2D asset is outside Assets: "+hint);
+    if (!catalog) catalog=buildMapAssetCatalog(project);
+    const auto found=catalog->paths.find(assetId);
+    if (found!=catalog->paths.end() && found->second.size()!=1)
+        throw std::runtime_error("Ambiguous Map 2D asset ID: "+assetId);
 
-    std::optional<MapResource> match;
-    if (fs::is_directory(assets)) {
-        for (const auto& entry:fs::recursive_directory_iterator(assets,fs::directory_options::skip_permission_denied)) {
-            if (entry.path().extension()!=".map" || entry.is_symlink() || !entry.is_regular_file()) continue;
-            auto candidate=matchingMap(entry.path().lexically_relative(project.root()).generic_string());
-            if (!candidate) continue;
-            if (match) throw std::runtime_error("Ambiguous Map 2D asset ID: "+assetId);
-            match=std::move(candidate);
+    // Older projects can point directly at map data with a different suffix.
+    // Compare aliases by their resolved path to avoid counting the same file twice.
+    if (fs::is_regular_file(hintPath) && (hintPath.extension()!=".map" || fs::is_symlink(hintPath))) {
+        std::optional<Json> direct;
+        try {
+            auto resource=readMapFile(project,hint);
+            if (resource.value("assetId","")==assetId) direct=std::move(resource);
+        } catch (const std::exception&) {}
+        if (direct) {
+            if (found!=catalog->paths.end() &&
+                fs::canonical(hintPath)!=fs::canonical(project.asset(found->second.front())))
+                throw std::runtime_error("Ambiguous Map 2D asset ID: "+assetId);
+            return {hint,std::move(*direct)};
         }
     }
-    if (!match) throw std::runtime_error("Missing Map 2D asset ID: "+assetId+" (last path: "+hint+")");
-    return std::move(*match);
+
+    if (found==catalog->paths.end())
+        throw std::runtime_error("Missing Map 2D asset ID: "+assetId+" (last path: "+hint+")");
+    const auto& path=found->second.front();
+    auto resource=readMapFile(project,path);
+    if (!resource.contains("assetId") || resource.at("assetId")!=assetId)
+        throw std::runtime_error("Map 2D asset ID changed while reading "+path);
+    return {path,std::move(resource)};
 }
 
-namespace {
 constexpr std::string_view mapInstanceFields[]={"name","enabled","tag","layer","editorName","editorIcon","gridColor","gridWidth","spawnPoints"};
+}
+
+void Project::indexMapAssets() {
+    mapAssetCatalog=buildMapAssetCatalog(*this);
+}
+
+MapResource readMapResource(const Project& project,const Json& instance) {
+    auto catalog=project.mapAssetCatalog;
+    return readMapResource(project,instance,catalog);
 }
 
 Json mapInstanceProperties(const Json& map) {
@@ -719,6 +826,7 @@ Json mapInstanceProperties(const Json& map) {
 
 void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing) {
     std::set<fs::path> resources;
+    auto catalog=project.mapAssetCatalog;
     const auto sceneId=scene.value("id",std::string{});
     const auto loadMaps=[&](auto& self,Json& nodes)->void {
         for (auto& node:nodes) {
@@ -734,10 +842,10 @@ void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing) {
                     resources.insert(fs::weakly_canonical(project.asset(node.at("mapFile"))));
                     continue;
                 }
-                auto [path,file]=readMapResource(project,node);
+                auto [path,file]=readMapResource(project,node,catalog);
                 const auto resolved=fs::weakly_canonical(project.asset(path));
-                const bool scoped=node.value("mapObjectScope",false) || resources.contains(resolved);
-                instantiateMapObjects(file,node,sceneId,scoped);
+                const bool scoped=node.value("mapObjectScope",resources.contains(resolved));
+                auto aliases=instantiateMapObjects(file,node,sceneId,scoped);
                 auto source=std::move(file.at("object"));
                 if (const auto properties=node.find("mapInstance");properties!=node.end()) {
                     if (!properties->is_object() || mapInstanceProperties(*properties)!=*properties)
@@ -747,7 +855,8 @@ void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing) {
                 }
                 source["mapFile"]=path;
                 if (file.contains("assetId")) source["mapAssetId"]=file.at("assetId");
-                if (scoped) source["mapObjectScope"]=true;
+                if (scoped || node.contains("mapObjectScope")) source["mapObjectScope"]=scoped;
+                if (!aliases.empty()) source["mapObjectAliases"]=std::move(aliases);
                 if (file.contains("editorFolders")) {
                     for (const auto& [key,folder]:file.at("editorFolders").items())
                         if (scene.contains("editorFolders") && scene.at("editorFolders").contains(key))
@@ -776,7 +885,19 @@ Json Project::readScene(std::string_view id) const {
 
 Json Project::validate() const {
     Json issues = Json::array();
+    const auto catalog=mapAssetCatalog?mapAssetCatalog:buildMapAssetCatalog(*this);
+    for (const auto& [id,paths]:catalog->paths)
+        if (paths.size()>1)
+            issues.push_back({{"code","asset.duplicate_id"},{"severity","error"},{"path",paths.front()},
+                              {"related",paths},{"message","Ambiguous Map 2D asset ID: "+id}});
     try {
+        validateGameplayModules(data);
+    } catch (const std::exception& error) {
+        issues.push_back({{"code","module.invalid"},{"severity","error"},{"path",manifest.filename().generic_string()},
+                          {"field","modules"},{"message",error.what()}});
+    }
+    try {
+        readAudioBusGains(data);
         const auto& startup = data.at("startup");
         if (startup.contains("source")) {
             const auto source = startup.at("source").get<std::string>();
@@ -787,12 +908,19 @@ Json Project::validate() const {
         issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
     }
     try {
-        const auto pause=data.value("pauseMenu",std::string{});
-        if (!pause.empty()) {
-            const auto file=asset(pause);
+        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu"}) {
+            const auto path=data.value(key,std::string{});
+            if (path.empty()) continue;
+            const auto file=asset(path);
             const auto layout=uiDocument(file,UiRole::Rpg);
             if (file.extension()!=".ui" || layout.version!=2 || !layout.modal)
-                throw std::runtime_error("Pause menu requires a modal version 2 .ui document");
+                throw std::runtime_error(std::string(key)+" requires a modal version 2 .ui document");
+            if (std::string_view(key)!="pauseMenu") {
+                const auto package=data.value("packageName",std::string{});
+                if (package.empty() || package=="." || package==".." ||
+                    package.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")!=std::string::npos)
+                    throw std::runtime_error(std::string(key)+" requires a valid packageName");
+            }
         }
     } catch (const std::exception& error) {
         issues.push_back({{"path",manifest.filename().string()},{"message",error.what()}});
@@ -810,19 +938,27 @@ Json Project::validate() const {
         try {
             const auto scene = readScene(id);
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
+            validateSceneMusic(*this,readSceneMusic(scene));
             const auto defaultMap=scene.value("defaultMap",std::string{});
             if (!defaultMap.empty() && !findSceneMap(scene.at("objects"),defaultMap))
                 throw std::runtime_error("Unavailable default map: "+defaultMap);
+            const auto backgroundScene=scene.value("backgroundScene",std::string{});
             const auto backgroundMap=scene.value("backgroundMap",std::string{});
-            if (!backgroundMap.empty()) {
-                const auto background=readScene(scene.at("backgroundScene").get_ref<const std::string&>());
+            if ((!backgroundScene.empty() || !backgroundMap.empty()) && !data.at("scenes").contains(backgroundScene)) {
+                const auto message=backgroundScene.empty()?"A background map requires a background scene":
+                    "Unknown background scene: "+backgroundScene;
+                issues.push_back({{"code","scene.reference"},{"severity","error"},{"path",file},{"scene",id},
+                                  {"field","backgroundScene"},{"message",message}});
+            } else if (!backgroundMap.empty()) {
+                const auto background=readScene(backgroundScene);
                 if (!findSceneMap(background.at("objects"),backgroundMap))
-                    throw std::runtime_error("Unavailable background map: "+backgroundMap);
+                    issues.push_back({{"code","scene.reference"},{"severity","error"},{"path",file},{"scene",id},
+                                      {"field","backgroundMap"},{"message","Unavailable background map: "+backgroundMap}});
             }
             std::set<std::string> ids{"scene"};
-            validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),true);
+            validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),id,issues,true);
         } catch (const std::exception& error) {
-            issues.push_back({{"path", file}, {"message", error.what()}});
+            issues.push_back({{"path", file}, {"scene",id}, {"message", error.what()}});
         }
     }
     return issues;
@@ -874,6 +1010,131 @@ void Document::retainExistingSelection() {
 
 bool Document::dirty() const { return data != saved_; }
 
+namespace {
+
+constexpr std::size_t historyLimit=16*1024*1024;
+constexpr std::size_t historySteps=128;
+
+std::string memberPath(const std::string& path,std::string_view name) {
+    auto result=path+'/';
+    for (const auto ch:name) {
+        if (ch=='~') result+="~0";
+        else if (ch=='/') result+="~1";
+        else result+=ch;
+    }
+    return result;
+}
+
+void splicePatch(Json& patch,const std::string& path,std::size_t first,std::size_t remove,
+                 const Json& target,std::size_t insert) {
+    for (auto index=first+remove;index>first;--index)
+        patch.push_back({{"op","remove"},{"path",path+'/'+std::to_string(index-1)}});
+    for (auto index=first;index<first+insert;++index)
+        patch.push_back({{"op","add"},{"path",path+'/'+std::to_string(index)},{"value",target.at(index)}});
+}
+
+void documentDelta(const Json& before,const Json& after,const std::string& path,Json& backward,Json& forward) {
+    if (before==after) return;
+    if (before.is_object() && after.is_object()) {
+        for (const auto& [key,value]:before.items()) {
+            const auto next=after.find(key);
+            const auto field=memberPath(path,key);
+            if (next!=after.end()) documentDelta(value,*next,field,backward,forward);
+            else {
+                backward.push_back({{"op","add"},{"path",field},{"value",value}});
+                forward.push_back({{"op","remove"},{"path",field}});
+            }
+        }
+        for (const auto& [key,value]:after.items()) {
+            if (before.contains(key)) continue;
+            const auto field=memberPath(path,key);
+            backward.push_back({{"op","remove"},{"path",field}});
+            forward.push_back({{"op","add"},{"path",field},{"value",value}});
+        }
+    } else if (before.is_array() && after.is_array()) {
+        if (before.size()==after.size()) {
+            for (std::size_t index=0;index<before.size();++index)
+                documentDelta(before.at(index),after.at(index),path+'/'+std::to_string(index),backward,forward);
+        } else {
+            std::size_t first=0,tail=0;
+            const auto common=std::min(before.size(),after.size());
+            while (first<common && before.at(first)==after.at(first)) ++first;
+            while (tail<common-first && before.at(before.size()-tail-1)==after.at(after.size()-tail-1)) ++tail;
+            const auto removed=before.size()-first-tail;
+            const auto inserted=after.size()-first-tail;
+            splicePatch(forward,path,first,removed,after,inserted);
+            splicePatch(backward,path,first,inserted,before,removed);
+        }
+    } else {
+        backward.push_back({{"op","replace"},{"path",path},{"value",before}});
+        forward.push_back({{"op","replace"},{"path",path},{"value",after}});
+    }
+}
+
+std::pair<std::string,std::string> historyDelta(const Json& before,const Json& after) {
+    auto backward=Json::array(), forward=Json::array();
+    documentDelta(before,after,{},backward,forward);
+    return {backward.dump(),forward.dump()};
+}
+
+void dropHistory(auto& history,std::size_t count) {
+    const auto end=history.begin()+count;
+    for (auto entry=history.begin();entry!=end;++entry)
+        if (entry->group) entry->group->retained=false;
+    history.erase(history.begin(),end);
+}
+
+void pruneDroppedGroups(auto& history) {
+    for (std::size_t count=history.size();count>0;--count) {
+        const auto& group=history[count-1].group;
+        if (group && !group->retained) {
+            // Older deltas depend on crossing this now unavailable operation.
+            dropHistory(history,count);
+            return;
+        }
+    }
+}
+
+bool applyArraySplice(Json& data,const Json& patch) {
+    if (patch.empty()) return false;
+    const auto& operation=patch.front().at("op").get_ref<const std::string&>();
+    const bool insert=operation=="add";
+    if (!insert && operation!="remove") return false;
+    const auto& firstPath=(insert?patch.front():patch.back()).at("path").get_ref<const std::string&>();
+    const auto slash=firstPath.rfind('/');
+    if (slash==firstPath.npos) return false;
+    const auto parent=firstPath.substr(0,slash);
+    const auto firstIndex=firstPath.data()+slash+1;
+    const auto end=firstPath.data()+firstPath.size();
+    std::size_t first=0;
+    const auto number=std::from_chars(firstIndex,end,first);
+    if (number.ec!=std::errc{} || number.ptr!=end) return false;
+    auto& target=data.at(Json::json_pointer(parent));
+    if (!target.is_array() || first>target.size()) return false;
+    auto& array=target.get_ref<Json::array_t&>();
+    const auto count=patch.size();
+    if ((insert && count>array.max_size()-array.size()) || (!insert && count>array.size()-first))
+        return false;
+    for (std::size_t index=0;index<count;++index) {
+        const auto& entry=patch.at(index);
+        const auto position=insert?first+index:first+count-index-1;
+        if (entry.at("op")!=operation || entry.at("path")!=parent+'/'+std::to_string(position))
+            return false;
+    }
+
+    // Allocate and copy before changing the array so a failed preflight leaves data intact.
+    if (insert) {
+        std::vector<Json> values;
+        values.reserve(count);
+        for (const auto& entry:patch) values.push_back(entry.at("value"));
+        array.reserve(array.size()+count);
+        array.insert(array.begin()+first,std::make_move_iterator(values.begin()),std::make_move_iterator(values.end()));
+    } else array.erase(array.begin()+first,array.begin()+first+count);
+    return true;
+}
+
+}
+
 void Document::change(const std::function<void(Json&)>& edit) {
     auto updated = data;
     edit(updated);
@@ -881,20 +1142,31 @@ void Document::change(const std::function<void(Json&)>& edit) {
 }
 
 void Document::replace(Json updated,HistoryGroup group) {
-    if (updated == data) return;
-    if (undo_.size() == 128) undo_.erase(undo_.begin());
-    undo_.emplace_back(std::move(data),std::move(group));
-    redo_.clear();
-    data = std::move(updated);
+    if (auto edit=prepareReplace(std::move(updated))) applyReplace(std::move(*edit),std::move(group));
 }
 
-Document::HistoryGroup Document::historyGroup(bool redo) const {
+std::optional<Document::PreparedEdit> Document::prepareReplace(Json updated) const {
+    if (updated==data) return std::nullopt;
+    auto [backward,forward]=historyDelta(data,updated);
+    return PreparedEdit{std::move(updated),std::move(backward),std::move(forward)};
+}
+
+void Document::applyReplace(PreparedEdit edit,HistoryGroup group) {
+    reserveHistoryStep(false);
+    dropHistory(redo_,redo_.size());
+    undo_.push_back({std::move(edit.backward),std::move(edit.forward),std::move(group)});
+    data=std::move(edit.data);
+    limitHistory();
+}
+
+Document::HistoryGroup Document::historyGroup(bool redo) {
+    pruneHistory();
     const auto& history=redo?redo_:undo_;
     return history.empty()?nullptr:history.back().group;
 }
 
 bool Document::hasGroupedHistory() const {
-    const auto grouped=[](const auto& entry){ return entry.group && entry.group->ids.size()>1; };
+    const auto grouped=[](const auto& entry){ return entry.group && entry.group->retained && entry.group->ids.size()>1; };
     return std::ranges::any_of(undo_,grouped) || std::ranges::any_of(redo_,grouped);
 }
 
@@ -903,20 +1175,83 @@ void Document::reserveHistoryStep(bool redo) {
     if (history.size()==history.capacity()) history.reserve(history.size()+1);
 }
 
-bool Document::undo() {
-    if (undo_.empty()) return false;
-    redo_.emplace_back(std::move(data),undo_.back().group);
-    data = std::move(undo_.back().data);
-    undo_.pop_back();
+void Document::pruneHistory() {
+    pruneDroppedGroups(undo_);
+    pruneDroppedGroups(redo_);
+}
+
+void Document::limitHistory() {
+    pruneHistory();
+    std::size_t bytes=0;
+    for (const auto* history:{&undo_,&redo_})
+        for (const auto& entry:*history) bytes+=entry.backward.size()+entry.forward.size();
+    while (undo_.size()+redo_.size()>1 && (undo_.size()+redo_.size()>historySteps || bytes>historyLimit)) {
+        auto& history=undo_.size()>1 || redo_.empty()?undo_:redo_;
+        bytes-=history.front().backward.size()+history.front().forward.size();
+        dropHistory(history,1);
+    }
+}
+
+std::optional<Json> Document::previewHistoryStep(bool redo) {
+    pruneHistory();
+    auto& history=redo?redo_:undo_;
+    if (history.empty()) return std::nullopt;
+    const auto& patch=redo?history.back().forward:history.back().backward;
+    return data.patch(Json::parse(patch));
+}
+
+void Document::transferHistoryStep(bool redo) {
+    auto& from=redo?redo_:undo_;
+    auto& to=redo?undo_:redo_;
+    to.push_back(std::move(from.back()));
+    from.pop_back();
+}
+
+void Document::applyHistoryStep(bool redo,Json updated) {
+    if ((redo?redo_:undo_).empty()) throw std::logic_error("No prepared document history step");
+    reserveHistoryStep(!redo);
+    transferHistoryStep(redo);
+    data=std::move(updated);
+}
+
+bool Document::stepHistory(bool redo) {
+    pruneHistory();
+    const auto& source=redo?redo_:undo_;
+    if (source.empty()) return false;
+    const auto patch=Json::parse(redo?source.back().forward:source.back().backward);
+    reserveHistoryStep(!redo);
+    if (!applyArraySplice(data,patch)) data=data.patch(patch);
+    transferHistoryStep(redo);
     return true;
 }
 
+bool Document::undo() {
+    return stepHistory(false);
+}
+
 bool Document::redo() {
-    if (redo_.empty()) return false;
-    undo_.emplace_back(std::move(data),redo_.back().group);
-    data = std::move(redo_.back().data);
-    redo_.pop_back();
-    return true;
+    return stepHistory(true);
+}
+
+void Document::rebaseCurrent(Json normalized) {
+    if (normalized==data) {
+        data=std::move(normalized);
+        return;
+    }
+    const auto previous=previewHistoryStep(false);
+    const auto next=previewHistoryStep(true);
+    auto backward=previous?historyDelta(*previous,normalized):std::pair<std::string,std::string>{};
+    auto forward=next?historyDelta(normalized,*next):std::pair<std::string,std::string>{};
+    if (previous) {
+        undo_.back().backward=std::move(backward.first);
+        undo_.back().forward=std::move(backward.second);
+    }
+    if (next) {
+        redo_.back().backward=std::move(forward.first);
+        redo_.back().forward=std::move(forward.second);
+    }
+    data=std::move(normalized);
+    limitHistory();
 }
 
 void Document::save(const std::function<void(Json&)>& saveAssets) {

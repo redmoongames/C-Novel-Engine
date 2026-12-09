@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Build a game project or interact with C-Novel-Studio."""
 import argparse
+from base64 import b32encode
+import hashlib
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -8,6 +11,7 @@ import platform
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,10 +43,13 @@ def write(path, data):
         temp.unlink(missing_ok=True)
 
 
-def project(value):
+def project_file_path(value):
     path = Path(value).expanduser().resolve()
-    if path.is_dir():
-        path /= "project.cnproj"
+    return (path / "project.cnproj").resolve() if path.is_dir() else path
+
+
+def project(value):
+    path = project_file_path(value)
     manifest = read(path)
     if manifest["schema"] != 1:
         raise ValueError("Unsupported project schema")
@@ -56,20 +63,41 @@ def within(root, filename):
     return location
 
 
-def read_map_resource(root, entry):
+def read_map_file(root, label):
+    data = read(within(root, label))
+    if data.get("format") != "cnovels-map" or data.get("schema") != 2 or data["object"].get("type") != "Map2D":
+        raise ValueError(f"Invalid Map 2D file: {label}")
+    if "assetId" in data and (not isinstance(data["assetId"], str) or not data["assetId"]):
+        raise ValueError(f"Invalid Map 2D asset ID: {label}")
+    return data
+
+
+class MapResourceCatalog:
+    def __init__(self, root):
+        self.by_id = {}
+        within(root, "Assets")
+        for candidate in sorted((root / "Assets").rglob("*.map")):
+            if candidate.suffix != ".map" or candidate.is_symlink() or not candidate.is_file():
+                continue
+            label = candidate.relative_to(root).as_posix()
+            try:
+                asset_id = read_map_file(root, label).get("assetId")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if asset_id:
+                self.by_id.setdefault(asset_id, []).append(label)
+
+    def duplicates(self):
+        return ({"code": "asset.duplicate_id", "severity": "error", "path": labels[0],
+                 "message": f"Ambiguous Map 2D asset ID: {asset_id}", "related": labels}
+                for asset_id, labels in self.by_id.items() if len(labels) > 1)
+
+
+def read_map_resource(root, entry, catalog):
     hint = entry["mapFile"]
-
-    def read_map(path, label):
-        data = read(path)
-        if data.get("format") != "cnovels-map" or data.get("schema") != 2 or data["object"].get("type") != "Map2D":
-            raise ValueError(f"Invalid Map 2D file: {label}")
-        if "assetId" in data and (not isinstance(data["assetId"], str) or not data["assetId"]):
-            raise ValueError(f"Invalid Map 2D asset ID: {label}")
-        return data
-
     path = within(root, hint)
     if "mapAssetId" not in entry:
-        return hint, read_map(path, hint)
+        return hint, read_map_file(root, hint)
     asset_id = entry["mapAssetId"]
     if not isinstance(asset_id, str) or not asset_id:
         raise ValueError(f"Invalid Map 2D asset ID in reference: {hint}")
@@ -77,30 +105,25 @@ def read_map_resource(root, entry):
     if not path.is_relative_to(assets):
         raise ValueError(f"Map 2D asset is outside Assets: {hint}")
 
-    def matching_map(candidate, label):
+    candidates = catalog.by_id.get(asset_id, [])
+    if len(candidates) > 1:
+        raise ValueError(f"Ambiguous Map 2D asset ID: {asset_id}")
+    if path.is_file() and (Path(hint).suffix != ".map" or (root / hint).is_symlink()):
         try:
-            data = read_map(candidate, label)
-            if data.get("assetId") == asset_id:
-                return label, data
+            data = read_map_file(root, hint)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass
-        return None
-
-    match = matching_map(path, hint)
-    if match:
-        return match
-    for candidate in (root / "Assets").rglob("*.map"):
-        if candidate.is_symlink() or not candidate.is_file():
-            continue
-        label = candidate.relative_to(root).as_posix()
-        found = matching_map(within(root, label), label)
-        if found:
-            if match:
+            data = {}
+        if data.get("assetId") == asset_id:
+            if candidates and within(root, candidates[0]) != path:
                 raise ValueError(f"Ambiguous Map 2D asset ID: {asset_id}")
-            match = found
-    if not match:
+            return hint, data
+    if not candidates:
         raise ValueError(f"Missing Map 2D asset ID: {asset_id} (last path: {hint})")
-    return match
+    label = candidates[0]
+    data = read_map_file(root, label)
+    if data.get("assetId") != asset_id:
+        raise ValueError(f"Map 2D asset ID changed while reading {label}")
+    return label, data
 
 
 def project_map_objects(resource, instance, scene_id, scoped):
@@ -160,8 +183,17 @@ def project_map_objects(resource, instance, scene_id, scoped):
     return {remap[key]: folder for key, folder in folders.items()}
 
 
-def read_scene(root, file, on_issue=None):
+def map_tile_source(node):
+    if "asset" in node or "tileGrid" in node:
+        return node
+    return next((child for child in node.get("children", [])
+                 if child.get("type") == "TileMap2D" and "asset" in child and "tileLayer" not in child), node)
+
+
+def read_scene(root, file, on_issue=None, *, map_resources=None):
     scene = read(within(root, file))
+    if map_resources is None:
+        map_resources = MapResourceCatalog(root)
     resources = set()
 
     def load_maps(nodes):
@@ -173,17 +205,15 @@ def read_scene(root, file, on_issue=None):
             if not binding:
                 continue
             try:
-                if "tileGrid" in entry or "asset" in entry or any(
-                    child.get("type") == "TileMap2D" and "asset" in child for child in entry.get("children", [])
-                ):
+                tile_source = map_tile_source(entry)
+                if "tileGrid" in tile_source or "asset" in tile_source:
                     resources.add(within(root, binding))
                     continue
-                resolved, data = read_map_resource(root, entry)
+                resolved, data = read_map_resource(root, entry, map_resources)
                 location = within(root, resolved)
-                scoped = entry.get("mapObjectScope", False)
+                scoped = entry.get("mapObjectScope", location in resources)
                 if type(scoped) is not bool:
                     raise ValueError(f"Invalid Map 2D object scope on {entry['id']}")
-                scoped = scoped or location in resources
                 folders = project_map_objects(data, entry, scene.get("id", ""), scoped)
                 obj = data["object"]
                 if "mapInstance" in entry:
@@ -196,8 +226,8 @@ def read_scene(root, file, on_issue=None):
                 obj["mapFile"] = resolved
                 if "assetId" in data:
                     obj["mapAssetId"] = data["assetId"]
-                if scoped:
-                    obj["mapObjectScope"] = True
+                if scoped or "mapObjectScope" in entry:
+                    obj["mapObjectScope"] = scoped
                 if folders:
                     scene_folders = scene.setdefault("editorFolders", {})
                     if scene_folders.keys() & folders.keys():
@@ -214,8 +244,21 @@ def read_scene(root, file, on_issue=None):
     return scene
 
 
-def validate(root, manifest):
-    issues = []
+def validate(root, manifest, dependencies=None, *, map_resources=None):
+    if map_resources is None:
+        map_resources = MapResourceCatalog(root)
+    issues = list(map_resources.duplicates())
+    if issues:
+        return issues
+    audio = manifest.get("audio", {})
+    buses = audio.get("buses", {}) if isinstance(audio, dict) else None
+    if not isinstance(buses, dict):
+        issues.append({"path": "project.cnproj", "message": "Audio buses must be an object"})
+    else:
+        for bus in ("master", "music", "voice", "sfx", "ui"):
+            gain = buses.get(bus, 1)
+            if type(gain) not in (int, float) or not 0 <= gain <= 1:
+                issues.append({"path": "project.cnproj", "message": f"Audio bus {bus} requires volume in [0,1]"})
     tags = {"Untagged", "Respawn", "Finish", "MainCamera", "Player", "GameController"}
     layers = {"0": "Default", "1": "TransparentFX", "2": "Ignore Raycast", "4": "Water", "5": "UI"}
 
@@ -240,8 +283,13 @@ def validate(root, manifest):
             layers[slot] = layer
 
     def check(location):
-        if not within(root, location).is_file():
+        path = within(root, location)
+        if not path.is_file():
             issues.append({"path": location, "message": "Missing file"})
+        elif dependencies is not None:
+            relative = Path(os.path.normpath(location))
+            if not relative.is_absolute():
+                dependencies.add(relative.as_posix())
     checked_tilesets = set()
     checked_furniture = {}
     checked_room_kits = {}
@@ -358,7 +406,7 @@ def validate(root, manifest):
             for item in read(path)["tilesets"]:
                 tileset(item["asset"])
 
-    def interface(location, expected_role, scene, require_version_two=False):
+    def interface(location, expected_role, scene, require_version_two=False, canvas=False):
         if not location or Path(location).suffix != ".ui":
             return
         path = within(root, location)
@@ -370,6 +418,8 @@ def validate(root, manifest):
                 raise ValueError(".ui requires an <rml> root with version 1 or 2")
             if require_version_two and ui.get("version") != "2":
                 raise ValueError("Visual Novel View requires a version 2 .ui asset")
+            if canvas and ui.get("version") == "1":
+                expected_role = "rpg"
             if ui.get("version") == "2":
                 if ui.find("body") is None:
                     raise ValueError("UI document requires a <body>")
@@ -416,7 +466,8 @@ def validate(root, manifest):
         if scene_id not in scene_sources:
             location = manifest["scenes"].get(scene_id)
             path = within(root, location) if location else None
-            scene_sources[scene_id] = read_scene(root, location, issues.append) if path and path.is_file() else {}
+            scene_sources[scene_id] = (read_scene(root, location, issues.append, map_resources=map_resources)
+                                       if path and path.is_file() else {})
         return scene_sources[scene_id]
 
     def has_camera(node):
@@ -431,7 +482,22 @@ def validate(root, manifest):
                 return found
         return None
 
-    def visit(nodes, ids, scene, parent_enabled=True, parent_type=None, inherited_grid=None):
+    def scene_camera(nodes, key):
+        for node in nodes:
+            kind = node.get("type")
+            if kind in ("Map2D", "Interface", "TopDownMechanic"):
+                continue
+            if node.get("id") == key and has_camera(node):
+                return node
+            if kind == "Group":
+                found = scene_camera(node.get("children", []), key)
+                if found is not None:
+                    return found
+        return None
+
+    def visit(nodes, ids, scene, parent_enabled=True, parent_type=None, inherited_grid=None, roots=None):
+        if roots is None:
+            roots = nodes
         for node in nodes:
             key = node["id"]
             kind = node.get("type")
@@ -453,9 +519,13 @@ def validate(root, manifest):
                 if sum(child.get("type") == "Map2D" for child in children) > 1:
                     issues.append({"path": scene, "message": f"{key} can contain at most one Map 2D"})
                 main_camera = node.get("mainCamera", "")
-                camera = find_descendant(children, main_camera) if isinstance(main_camera, str) and main_camera else None
-                if main_camera != "" and (camera is None or not has_camera(camera)):
-                    issues.append({"path": scene, "message": f"{key} has a Main Camera outside its hierarchy or without a Camera component"})
+                if main_camera != "":
+                    camera = None
+                    if isinstance(main_camera, str):
+                        camera = find_descendant(children, main_camera) or scene_camera(roots, main_camera)
+                    if camera is None or not has_camera(camera):
+                        target = json.dumps(main_camera, ensure_ascii=False, separators=(",", ":"))
+                        issues.append({"path": scene, "message": f"{key} has an invalid Main Camera reference: {target}"})
             for component in ("camera", "player", "mapItems", "movement", "followObject"):
                 if component in node and not isinstance(node[component], dict):
                     issues.append({"path": scene, "message": f"{key} has an invalid component: {component}"})
@@ -486,7 +556,7 @@ def validate(root, manifest):
                 if node.get(field):
                     check(node[field])
             if node.get("type") == "Interface":
-                interface(node.get("asset"), "rpg", scene)
+                interface(node.get("asset"), None, scene, canvas=True)
                 if "canvas" in node:
                     canvas = node["canvas"]
                     asset = node.get("asset", "")
@@ -516,6 +586,12 @@ def validate(root, manifest):
                     issues.append({"path": scene, "message": f"{key} requires a version 2 .ui View"})
                 role = None if text_novel else ("radio" if mode == "overlay" else "visual-novel")
                 interface(layout, role, scene, require_version_two=bool(text_novel))
+                if canvas_id := node.get("viewCanvas"):
+                    linked = next((root for root in roots if root.get("id") == canvas_id and root.get("type") == "Interface"), None)
+                    if not text_novel or not linked or Path(linked.get("asset", "")).suffix != ".ui":
+                        issues.append({"path": scene, "message": f"{key} requires a text novel and a version 2 scene Canvas: {canvas_id}"})
+                    else:
+                        interface(linked["asset"], None, scene, require_version_two=True)
             if "tileLayer" in node:
                 settings = node["tileLayer"]
                 order = settings.get("orderInLayers", 0) if isinstance(settings, dict) else None
@@ -529,6 +605,8 @@ def validate(root, manifest):
                 asset = definition.get("asset", "") if isinstance(definition, dict) else ""
                 if node.get("type") != "Object" or not isinstance(definition, dict):
                     issues.append({"path": scene, "message": f"{key}: invalid {component} component"})
+                elif component == "script" and definition.get("mode", "behavior") not in ("behavior", "gameplay"):
+                    issues.append({"path": scene, "message": f"{key}: invalid Script mode"})
                 elif asset:
                     check(asset)
                     if Path(asset).suffix != extension:
@@ -541,6 +619,8 @@ def validate(root, manifest):
             artwork = node.get("sprite", {}) if node.get("type") == "Object" else node
             if node.get("type") == "Object":
                 source = node.get("audioSource", {})
+                if source.get("bus", "sfx") not in ("sfx", "ui"):
+                    issues.append({"path": scene, "message": f"{key}: Audio Source uses the sfx or ui bus"})
                 audio = source.get("asset", "")
                 if audio:
                     if Path(audio).suffix not in (".wav", ".WAV"):
@@ -597,7 +677,7 @@ def validate(root, manifest):
                         elif "map" in action and (not isinstance(action["map"], str) or
                                 (action["map"] and not has_map(scene_source(target).get("objects", []), action["map"]))):
                             issues.append({"path": scene, "message": f"Unavailable map {action['map']!r} on {key} ({field})"})
-            visit(children, ids, scene, enabled, kind, node.get("tileSize") if kind == "TopDownMechanic" else None)
+            visit(children, ids, scene, enabled, kind, node.get("tileSize") if kind == "TopDownMechanic" else None, roots)
     if "source" in manifest["startup"]:
         check(manifest["startup"]["source"])
     if manifest["startup"]["scene"] not in manifest["scenes"]:
@@ -607,6 +687,23 @@ def validate(root, manifest):
         path = within(root, file)
         if path.is_file():
             scene = scene_source(key)
+            music = scene.get("music", {})
+            if not isinstance(music, dict):
+                issues.append({"path": file, "message": "Scene music must be an object"})
+            else:
+                mode = music.get("mode", "continue")
+                track = music.get("asset", "")
+                fade = music.get("fadeSeconds", 1)
+                if mode not in ("continue", "replace", "stop"):
+                    issues.append({"path": file, "message": f"Unknown scene music mode: {mode!r}"})
+                if not isinstance(track, str) or (track and Path(track).suffix not in (".wav", ".WAV")):
+                    issues.append({"path": file, "message": "Scene music requires a WAV asset"})
+                elif mode == "replace" and not track:
+                    issues.append({"path": file, "message": "Choose a track for scene music"})
+                elif track and mode != "stop":
+                    check(track)
+                if type(fade) not in (int, float) or not 0 <= fade <= 30:
+                    issues.append({"path": file, "message": "Scene music fade must be between 0 and 30 seconds"})
             for field, owner in (("defaultMap", scene), ("backgroundMap", scene_source(scene.get("backgroundScene", "")))):
                 map_id = scene.get(field, "")
                 if not isinstance(map_id, str) or (map_id and not has_map(owner.get("objects", []), map_id)):
@@ -617,14 +714,79 @@ def validate(root, manifest):
     return issues
 
 
-def run(argv, log=None, env=None, cwd=None):
+@cache
+def bundled_player():
+    kit = ENGINE / "PlayerKit" / "Contents"
+    player = kit / "MacOS" / "cnovels_player"
+    if NATIVE == "macos" and player.is_file() and (kit / "Frameworks").is_dir():
+        return player
+    return None
+
+
+@cache
+def preparation_tool(explicit=None):
+    name = "cnovels_prepare.exe" if NATIVE == "windows" else "cnovels_prepare"
+    selected = explicit or os.environ.get("CNOVELS_PREPARE")
+    if selected:
+        path = Path(selected).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"Cannot find the project preparation tool: {path}")
+        return path
+    installed = Path(__file__).resolve().with_name(name)
+    if installed.is_file():
+        return installed
+    if bundled_player() is not None:
+        installed = ENGINE.parent / "MacOS" / name
+        if not installed.is_file():
+            raise ValueError(f"Cannot find the bundled project preparation tool: {installed}")
+        return installed
+
+    build_dir = ENGINE / "Output" / "Build" / "ProjectPreparation"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    executable = build_dir / "Bin" / name
+    log = build_dir / "build.log"
+    try:
+        if not (build_dir / "CMakeCache.txt").is_file():
+            configure(build_dir, "Release", log)
+        run(["cmake", "--build", build_dir, "--target", "cnovels_prepare", "--parallel", "4"], log)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Could not build the project preparation tool. See {log}") from error
+    return executable
+
+
+def validate_for_tools(project_file, root, manifest, *, native_tool=None, dependencies=None):
+    executable = preparation_tool(native_tool)
+    result = subprocess.run([executable, project_file], capture_output=True, text=True, encoding="utf-8")
+    try:
+        prepared = json.loads(result.stdout)
+        issues = prepared["issues"]
+        if not isinstance(issues, list) or result.returncode not in (0, 1) or prepared["ok"] != (result.returncode == 0):
+            raise ValueError("Inconsistent project preparation result")
+        if dependencies is not None:
+            dependencies.update(prepared.get("files", []))
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"Invalid response from {executable}: {result.stderr.strip()}") from error
+    # Keep existing asset-format checks until their loaders are part of preparation.
+    try:
+        format_issues = validate(root, manifest, dependencies)
+    except (KeyError, OSError, TypeError, ValueError):
+        if issues:
+            return issues
+        raise
+    for issue in format_issues:
+        if not any(issue["path"] == other["path"] and issue["message"] == other["message"] for other in issues):
+            issues.append(issue)
+    return issues
+
+
+def run(argv, log=None, env=None, cwd=None, timeout=None):
     if log is None:
-        subprocess.run(argv, check=True, env=env, cwd=cwd)
+        subprocess.run(argv, check=True, env=env, cwd=cwd, timeout=timeout)
         return
     with log.open("ab") as output:
         output.write(("\n$ " + subprocess.list2cmdline([str(item) for item in argv]) + "\n").encode())
         output.flush()
-        subprocess.run(argv, check=True, stdout=output, stderr=subprocess.STDOUT, env=env, cwd=cwd)
+        subprocess.run(argv, check=True, stdout=output, stderr=subprocess.STDOUT, env=env, cwd=cwd, timeout=timeout)
 
 
 def dependencies(path):
@@ -632,7 +794,7 @@ def dependencies(path):
     return [line.strip().split(" (compatibility version",1)[0] for line in result.splitlines()[1:] if line.startswith("\t")]
 
 
-def mac_libraries(bundle, executables, log):
+def mac_libraries(bundle, executables, log, *, sign=True):
     frameworks = bundle / "Contents" / "Frameworks"
     frameworks.mkdir(parents=True, exist_ok=True)
     done = {}
@@ -669,6 +831,11 @@ def mac_libraries(bundle, executables, log):
             run(["install_name_tool","-change",name,"@loader_path/"+relative,dest],log)
     for original, dest in executables:
         patch(original,dest)
+    if sign:
+        sign_mac_bundle(bundle, log)
+
+
+def sign_mac_bundle(bundle, log):
     run(["codesign","--force","--deep","--sign","-",bundle],log)
     run(["codesign","--verify","--deep","--strict",bundle],log)
 
@@ -678,14 +845,16 @@ def copy_tree(source, destination):
 
 
 def package_legacy_font(destination):
+    fonts = ENGINE / ("Fonts" if bundled_player() is not None else "Assets/Fonts")
     destination.mkdir(parents=True, exist_ok=True)
     for name in ("Montserrat-Regular.ttf", "Montserrat-OFL.txt"):
         if not (destination/name).is_file():
-            shutil.copy2(ENGINE/"Assets/Fonts"/name, destination/name)
+            shutil.copy2(fonts/name, destination/name)
 
 
 def package_ui_fonts(resources):
-    copy_tree(ENGINE/"Assets/Fonts/UI", resources/"Fonts/UI")
+    fonts = ENGINE / ("Fonts" if bundled_player() is not None else "Assets/Fonts")
+    copy_tree(fonts/"UI", resources/"Fonts/UI")
 
 
 def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False):
@@ -697,28 +866,129 @@ def configure(build_dir, config, log, *, locked_project="", entry="", arch="", s
     run(args,log)
 
 
-def publish(source,dest):
-    old = dest.with_name("." + dest.name + ".previous")
-    if old.exists(): raise ValueError(f"Recover a previous package first: {old}")
-    if dest.exists(): dest.rename(old)
+def publish(*outputs):
+    plan = [(source, dest, dest.with_name("." + dest.name + ".previous")) for source, dest in outputs]
+    for source, _, old in plan:
+        if os.path.lexists(old):
+            raise ValueError(f"Recover a previous package first: {old}")
+        if not source.exists():
+            raise ValueError(f"Missing staged package: {source}")
+    backups = []
+    installed = []
     try:
-        source.rename(dest)
+        for _, dest, old in plan:
+            if os.path.lexists(dest):
+                dest.rename(old)
+                backups.append((old, dest))
+        for source, dest, _ in plan:
+            source.rename(dest)
+            installed.append((dest, source))
     except OSError:
-        if old.exists(): old.rename(dest)
+        for dest, source in reversed(installed):
+            dest.rename(source)
+        for old, dest in reversed(backups):
+            old.rename(dest)
         raise
-    if old.is_dir(): shutil.rmtree(old)
-    elif old.exists(): old.unlink()
-    return dest
+    for old, _ in backups:
+        if old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
+        else:
+            old.unlink()
+    return tuple(dest for _, dest in outputs)
+
+
+def export_asset_files(root, directory, ancestors):
+    if not directory.is_dir():
+        return
+    resolved = directory.resolve()
+    if not resolved.is_relative_to(root) or resolved in ancestors:
+        return
+    for entry in directory.iterdir():
+        if entry.name in {".DS_Store", ".cnovels"}:
+            continue
+        if entry.is_dir():
+            yield from export_asset_files(root, entry, (*ancestors, resolved))
+        elif entry.is_file() and entry.resolve().is_relative_to(root):
+            yield entry.relative_to(root).as_posix()
+
+
+def export_source_files(project_file, root, dependencies):
+    def fingerprint(location):
+        source = within(root, location)
+        info = source.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular project file: {location}")
+        return source, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    locations = set(export_asset_files(root, root/"Assets", (root,)))
+    locations.update(Path(os.path.normpath(location)).as_posix() for location in dependencies)
+    sources = {location: fingerprint(location) for location in locations if location != "project.cnproj"}
+    sources["project.cnproj"] = fingerprint(project_file)
+    return sources
+
+
+def stage_managed_project(project_file, root, manifest, dependencies, destination):
+    destination = destination.resolve()
+    before = export_source_files(project_file, root, dependencies)
+    for location, (source, _) in sorted(before.items()):
+        target = within(destination, location)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(within(root, source), target)
+    after = export_source_files(project_file, root, dependencies)
+    if before != after or read(destination/"project.cnproj") != manifest:
+        raise RuntimeError("Project files changed while taking the export snapshot")
+
+
+def export_input_manifest(snapshot):
+    files = []
+    for path in sorted(snapshot.rglob("*"), key=lambda file: file.relative_to(snapshot).as_posix()):
+        if not path.is_file():
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        files.append({"path": path.relative_to(snapshot).as_posix(), "sha256": digest.hexdigest()})
+    serialized = json.dumps(files, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {"schema": 1, "revision": hashlib.sha256(serialized).hexdigest(), "files": files}
+
+
+def smoke_staged_player(executable, staging, manifest, log):
+    env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software", SDL_AUDIODRIVER="dummy")
+    with tempfile.TemporaryDirectory(prefix="smoke-", dir=staging) as folder:
+        work = Path(folder)
+        state = work/"state.json"
+        run([executable, "--frames", "2", "--state", state], log, env=env, cwd=work, timeout=30)
+        reached = read(state)["scene"]
+    if reached not in manifest["scenes"]:
+        raise ValueError(f"Staged Player reached an unknown scene: {reached}")
+    return {"status": "passed", "startupScene": manifest["startup"]["scene"], "reachedScene": reached}
+
+
+def macos_bundle_identifier(package_name):
+    if re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", package_name):
+        return f"com.cnovels.{package_name}"
+    # Keep identifiers for other names in a separate namespace from existing slugs.
+    digest = hashlib.sha256(package_name.encode("utf-8")).digest()
+    token = b32encode(digest).decode("ascii").rstrip("=").lower()
+    return f"com.cnovels.export.{token}"
 
 
 def build_project(args):
-    root, manifest = project(args.project)
-    issues = validate(root,manifest)
-    if issues:
-        return {"ok":False,"issues":issues}
+    project_file = project_file_path(args.project).resolve()
+    root, manifest = project(project_file)
+    locked = manifest.get("runtime") == "locked"
+    startup = manifest["startup"]
+    managed = not locked and "source" not in startup
+    installed = bundled_player()
+    if installed is not None and (not managed or args.config != "Release" or args.build_dir):
+        raise ValueError("The Studio exporter supports standard projects in Release. Use Tools/cnovels from the engine checkout for native builds or custom build profiles.")
+    if not managed:
+        issues = validate(root, manifest)
+        if issues:
+            return {"ok":False,"issues":issues}
     if args.platform != NATIVE:
         raise ValueError(f"{args.platform} must be built on a {args.platform} machine. Use this same command on its runner.")
-    locked = manifest.get("runtime") == "locked"
     if locked and not (root/"CMakeLists.txt").is_file():
         raise ValueError("The compatibility project must include its CMakeLists.txt")
     default_arch = platform.machine().lower().replace("amd64","x86_64")
@@ -732,96 +1002,138 @@ def build_project(args):
     log = root/".cnovels"/"build.log"
     log.parent.mkdir(exist_ok=True)
     log.write_text("",encoding="utf-8")
-    name = manifest.get("packageName",manifest["name"])
-    name = re.sub(r"[^\w.-]+","-",name,flags=re.UNICODE).strip("-.") or "Game"
+    package_name = manifest.get("packageName",manifest["name"])
+    name = re.sub(r"[^\w.-]+","-",package_name,flags=re.UNICODE).strip("-.") or "Game"
     version = args.version or "0.1.0"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",version):
         raise ValueError("Version must have the form major.minor.patch")
     target = "locked" if locked else "cnovels_player"
+    suffix = ".exe" if NATIVE == "windows" else ""
     editor_artifact = None
+    smoke = None
+    inputs = {}
     def status(phase, **data):
-        write(state,{"phase":phase,"platform":args.platform,"config":args.config,"log":str(log),**data})
+        write(state,{"phase":phase,"platform":args.platform,"config":args.config,"log":str(log),**inputs,**data})
+    def reject(issues):
+        status("failed", issues=issues)
+        return {"ok":False, "issues":issues, "log":str(log)}
     try:
-        status("configure")
-        startup = manifest["startup"]
-        entry = within(root,startup["source"]) if not locked and "source" in startup else ""
-        configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch)
-        status("compile")
-        targets = [target, "locked_tile_editor"] if locked and NATIVE == "macos" else [target]
-        run(["cmake","--build",build_dir,"--target",*targets,"-j",str(args.jobs)],log)
-        status("package")
-        binary = build_dir/"Bin"/(target + (".exe" if NATIVE=="windows" else ""))
-        with tempfile.TemporaryDirectory(prefix=".cn-package-",dir=out) as folder:
-            staging = Path(folder)
-            if NATIVE == "macos":
-                bundle = staging/(name+".app")
-                executable = bundle/"Contents"/"MacOS"/name
-                resources = bundle/"Contents"/"Resources"
-                executable.parent.mkdir(parents=True)
-                resources.mkdir(parents=True)
+        if installed is None:
+            status("configure")
+            entry = within(root,startup["source"]) if not locked and "source" in startup else ""
+            configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch)
+        with tempfile.TemporaryDirectory(prefix="cn-project-") as input_folder:
+            snapshot = None
+            if managed:
+                status("prepare")
+                if installed is None:
+                    run(["cmake","--build",build_dir,"--target","cnovels_prepare","-j",str(args.jobs)],log)
+                    native_tool = build_dir/"Bin"/("cnovels_prepare"+suffix)
+                else:
+                    native_tool = preparation_tool()
+                dependencies = set()
+                issues = validate_for_tools(project_file, root, manifest, native_tool=native_tool, dependencies=dependencies)
+                if issues:
+                    return reject(issues)
+                snapshot = Path(input_folder).resolve()/"project"
+                stage_managed_project(project_file, root, manifest, dependencies, snapshot)
+                issues = validate_for_tools(snapshot/"project.cnproj", snapshot, manifest, native_tool=native_tool)
+                if issues:
+                    return reject(issues)
+                input_manifest = export_input_manifest(snapshot)
+                input_path = root/".cnovels"/"build-inputs.json"
+                write(input_path, input_manifest)
+                inputs = {"inputRevision":input_manifest["revision"], "inputManifest":str(input_path)}
+            if installed is None:
+                status("compile")
+                targets = [target, "locked_tile_editor"] if locked and NATIVE == "macos" else [target]
+                run(["cmake","--build",build_dir,"--target",*targets,"-j",str(args.jobs)],log)
+            status("package")
+            binary = installed if installed is not None else build_dir/"Bin"/(target+suffix)
+            with tempfile.TemporaryDirectory(prefix=".cn-package-",dir=out) as folder:
+                staging = Path(folder)
+                macos = NATIVE == "macos"
+                staged_game = staging/(name+".app" if macos else name)
+                resources = staged_game/"Contents"/"Resources" if macos else staged_game
+                if macos:
+                    # codesign can crash when the executable's Unicode name has a decomposed form.
+                    executable = staged_game/"Contents"/"MacOS"/(name if name.isascii() else target)
+                else:
+                    executable = staged_game/(name+suffix)
+                resources.parent.mkdir(parents=True, exist_ok=True)
+                if snapshot is not None:
+                    shutil.move(snapshot, resources)
+                else:
+                    resources.mkdir()
+                    shutil.copy2(project_file,resources/"project.cnproj")
+                    copy_tree(root/"Assets",resources/"Assets")
+                executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
-                shutil.copy2(root/"project.cnproj",resources/"project.cnproj")
-                copy_tree(root/"Assets",resources/"Assets")
                 if not locked:
                     if not (resources/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
                         package_legacy_font(resources/"Assets/Fonts")
-                    package_ui_fonts(resources)
-                for license in root.glob("LICENSE*"):
-                    shutil.copy2(license,resources/license.name)
-                if not locked:
-                    shutil.copy2(build_dir/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
-                    shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",resources/"Lua-LICENSE.txt")
-                info = {"CFBundleExecutable":name,"CFBundleName":manifest["name"],"CFBundleDisplayName":manifest["name"],
-                    "CFBundleIdentifier":"com.cnovels."+re.sub(r"[^a-z0-9-]","-",name.lower()).strip("-") or "com.cnovels.game",
-                    "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":version,"NSHighResolutionCapable":True}
-                icon = root/"Packaging"/"MacOS"/"locked.icns"
-                if icon.exists():
-                    shutil.copy2(icon,resources/icon.name)
-                    info["CFBundleIconFile"]=icon.name
-                (bundle/"Contents"/"Info.plist").write_bytes(plistlib.dumps(info))
-                mac_libraries(bundle,[(binary,executable)],log)
-                zipped = staging/f"{name}-{version}-macOS-{arch}.zip"
-                run(["ditto","-c","-k","--keepParent",bundle,zipped],log)
-                if locked:
-                    map_editor_name = name + " Map Editor.app"
-                    source_editor = build_dir/"Bin"/"locked_tile_editor.app"
-                    map_editor = staging/map_editor_name
-                    copy_tree(source_editor,map_editor)
-                    entry_path = Path("Contents/MacOS/locked_tile_editor")
-                    mac_libraries(map_editor,[(source_editor/entry_path,map_editor/entry_path)],log)
-                    editor_artifact = publish(map_editor,out/map_editor_name)
-                artifact = publish(bundle,out/bundle.name)
-                archive = publish(zipped,out/zipped.name)
-            else:
-                distribution = staging/name
-                distribution.mkdir()
-                shutil.copy2(binary,distribution/(name+binary.suffix))
-                copy_tree(root/"Assets",distribution/"Assets")
-                if not locked:
-                    if not (distribution/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
-                        package_legacy_font(distribution/"Assets/Fonts")
-                    package_ui_fonts(distribution/"Resources")
-                shutil.copy2(root/"project.cnproj",distribution/"project.cnproj")
-                if not locked:
-                    shutil.copy2(build_dir/"RmlUi-LICENSE.txt",distribution/"RmlUi-LICENSE.txt")
-                if NATIVE=="windows":
+                    package_ui_fonts(resources if macos else resources/"Resources")
+                    licenses = ENGINE if installed is not None else build_dir
+                    shutil.copy2(licenses/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+                    if macos:
+                        lua_license = ENGINE/("Lua-LICENSE.txt" if installed is not None else "Third-Party/Lua/LICENSE.txt")
+                        shutil.copy2(lua_license,resources/"Lua-LICENSE.txt")
+                launcher = executable
+                if macos:
+                    for license in root.glob("LICENSE*"):
+                        shutil.copy2(license,resources/license.name)
+                    info = {"CFBundleExecutable":executable.name,"CFBundleName":manifest["name"],"CFBundleDisplayName":manifest["name"],
+                        "CFBundleIdentifier":macos_bundle_identifier(package_name),
+                        "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":version,"NSHighResolutionCapable":True}
+                    icon = root/"Packaging"/"MacOS"/"locked.icns"
+                    if icon.exists():
+                        shutil.copy2(icon,resources/icon.name)
+                        info["CFBundleIconFile"]=icon.name
+                    (staged_game/"Contents"/"Info.plist").write_bytes(plistlib.dumps(info))
+                    if installed is None:
+                        mac_libraries(staged_game,[(binary,executable)],log)
+                    else:
+                        copy_tree(installed.parent.parent/"Frameworks", staged_game/"Contents"/"Frameworks")
+                        sign_mac_bundle(staged_game, log)
+                elif NATIVE == "windows":
                     for library in build_dir.glob("**/*.dll"):
-                        shutil.copy2(library,distribution/library.name)
+                        shutil.copy2(library,staged_game/library.name)
                 else:
                     for line in subprocess.check_output(["ldd",binary],text=True).splitlines():
                         fields=line.split()
                         if len(fields)>2 and fields[1]=="=>" and fields[0].startswith(("libSDL","libfreetype","libharfbuzz")):
                             lib=Path(fields[2])
-                            if lib.is_file(): shutil.copy2(lib,distribution/lib.name)
-                    if any(distribution.glob("*.so*")):
-                        launcher=distribution/"run"
+                            if lib.is_file(): shutil.copy2(lib,staged_game/lib.name)
+                    if any(staged_game.glob("*.so*")):
+                        launcher = staged_game/"run"
                         launcher.write_text('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\nexport LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec "./'+name+'" "$@"\n',encoding="utf-8")
                         launcher.chmod(0o755)
-                package = shutil.make_archive(str(staging/f"{name}-{version}-{NATIVE}-{arch}"),
-                                              "zip" if NATIVE=="windows" else "gztar",staging,name)
-                artifact = publish(distribution,out/name)
-                archive = publish(Path(package),out/Path(package).name)
-        packages = {"artifact":str(artifact),"archive":str(archive)}
+                if managed:
+                    status("smoke")
+                    smoke = smoke_staged_player(launcher, staging, manifest, log)
+                extras = []
+                if macos:
+                    package = staging/f"{name}-{version}-macOS-{arch}.zip"
+                    run(["ditto","-c","-k","--keepParent",staged_game,package],log)
+                    if locked:
+                        map_editor_name = name + " Map Editor.app"
+                        source_editor = build_dir/"Bin"/"locked_tile_editor.app"
+                        map_editor = staging/map_editor_name
+                        copy_tree(source_editor,map_editor)
+                        entry_path = Path("Contents/MacOS/locked_tile_editor")
+                        mac_libraries(map_editor,[(source_editor/entry_path,map_editor/entry_path)],log)
+                        editor_artifact = out/map_editor_name
+                        extras.append((map_editor,editor_artifact))
+                else:
+                    package = Path(shutil.make_archive(str(staging/f"{name}-{version}-{NATIVE}-{arch}"),
+                                                       "zip" if NATIVE=="windows" else "gztar",staging,name))
+                artifact, archive, *_ = publish((staged_game,out/staged_game.name), (package,out/package.name), *extras)
+        packages = {"artifact":str(artifact),"archive":str(archive),**inputs}
+        if managed:
+            packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
+                            playerProfile="bundled-release" if installed is not None else "source")
+        if smoke is not None:
+            packages["smoke"] = smoke
         if editor_artifact:
             packages["editorArtifact"] = str(editor_artifact)
         status("complete",**packages)
@@ -904,23 +1216,46 @@ def studio(args):
         source = build_dir/"Bin"/APP
         bundle = Path(folder)/APP
         copy_tree(source,bundle)
-        shutil.copy2(build_dir/"RmlUi-LICENSE.txt",bundle/"Contents"/"Resources"/"RmlUi-LICENSE.txt")
-        shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",bundle/"Contents"/"Resources"/"Lua-LICENSE.txt")
-        player = bundle/"Contents"/"MacOS"/"cnovels_player"
-        run([tool,bundle,f"-executable={player}","-no-codesign"],log)
-        qt_conf=bundle/"Contents"/"Resources"/"qt.conf"
+        contents = bundle/"Contents"
+        resources = contents/"Resources"
+        shutil.copy2(build_dir/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+        shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",resources/"Lua-LICENSE.txt")
+        player = contents/"MacOS"/"cnovels_player"
+        prepare = contents/"MacOS"/"cnovels_prepare"
+        shutil.copy2(build_dir/"Bin"/"cnovels_prepare", prepare)
+        run([tool,bundle,f"-executable={player}",f"-executable={prepare}","-no-codesign"],log)
+        if args.config == "Release":
+            tools = resources/"Tools"
+            tools.mkdir(exist_ok=True)
+            shutil.copy2(Path(__file__).resolve(), tools/"cnovels")
+            shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
+            kit = resources/"PlayerKit"
+            kit_player = kit/"Contents"/"MacOS"/"cnovels_player"
+            kit_player.parent.mkdir(parents=True)
+            source_player = build_dir/"Bin"/"cnovels_player"
+            shutil.copy2(source_player, kit_player)
+            mac_libraries(kit, [(source_player, kit_player)], log, sign=False)
+        qt_conf=resources/"qt.conf"
         if not qt_conf.is_file():
             qt_conf.write_text("[Paths]\nPlugins = PlugIns\n",encoding="ascii")
         if not (bundle/"Contents"/"PlugIns"/"platforms"/"libqcocoa.dylib").is_file():
             raise RuntimeError("The Qt Studio bundle is missing the Cocoa platform plugin")
+        # A direct invocation can resolve the configured path from Contents/MacOS.
+        (contents/"MacOS"/"PlugIns").symlink_to("../PlugIns", target_is_directory=True)
         verify_qt_bundle(bundle,log)
-        run(["codesign","--force","--deep","--sign","-",bundle],log)
-        run(["codesign","--verify","--deep","--strict",bundle],log)
-        starter=bundle/"Contents"/"Resources"/"Starter"
+        sign_mac_bundle(bundle, log)
+        plugin_env={key:value for key,value in os.environ.items()
+                    if key not in {"QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"}}
+        run([contents/"MacOS"/"C-Novel-Studio","--check-platform-plugin"],log,env=plugin_env,timeout=15)
+        starter=resources/"Starter"
         env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
         run([player,"--project",starter,"--activate","start-playing","--expect-scene","startup","--frames","1"],
             log,env=env)
-        artifact=publish(bundle,out/APP)
+        tutorial=resources/"Tutorials"/"VisualNovelTest"
+        run([player,"--project",tutorial,"--activate","new-game","--input","activate:next","--expect-scene","startup","--frames","1"],
+            log,env=env)
+        run([prepare,tutorial/"project.cnproj"],log)
+        artifact,=publish((bundle,out/APP))
     return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
 
 
@@ -1030,19 +1365,37 @@ def migrate_hierarchy(args):
 
 def migrate_maps(args):
     root, manifest = project(args.project)
-    issues = validate(root, manifest)
+    map_resources = MapResourceCatalog(root)
+    issues = validate(root, manifest, map_resources=map_resources)
     if issues:
         return {"ok": False, "issues": issues}
 
-    scenes, resources, created = {}, {}, set()
+    scenes, originals, resources, created = {}, {}, {}, set()
 
     def asset_id(key):
         return uuid.uuid5(uuid.NAMESPACE_URL, f"cnovels-map-migration/{key}").hex
 
+    def maps_in_scene(nodes, active_only=False):
+        for node in nodes:
+            if active_only and not node.get("enabled", True):
+                continue
+            if node["type"] == "Map2D":
+                yield node
+            yield from maps_in_scene(node.get("children", []), active_only)
+
     for scene_id, file in manifest["scenes"].items():
         scene = read(within(root, file))
         folders = scene.get("editorFolders", {})
+        original = read_scene(root, file, map_resources=map_resources)
+        originals[file] = original
+        scopes = {node["id"]: node.get("mapObjectScope", False) for node in maps_in_scene(original["objects"])}
         changed = False
+        if "legacyMapStateOwner" not in scene:
+            for node in maps_in_scene(original["objects"], active_only=True):
+                if "mapFile" in node or "tileGrid" in node or map_tile_source(node).get("asset"):
+                    scene["legacyMapStateOwner"] = node["id"]
+                    changed = True
+                    break
 
         def bind_maps(nodes):
             nonlocal changed
@@ -1053,12 +1406,12 @@ def migrate_maps(args):
                 if node["type"] != "Map2D":
                     continue
                 identifier = node["id"]
-                has_contents = bool(node.get("asset")) or "tileGrid" in node or any(
-                    child.get("type") == "TileMap2D" and child.get("asset") for child in node.get("children", [])
-                )
+                tile_source = map_tile_source(node)
+                has_contents = bool(tile_source.get("asset")) or "tileGrid" in tile_source
                 if "mapFile" in node:
-                    path, data = read_map_resource(root, node)
-                    if node.get("mapAssetId") and node["mapFile"] == path:
+                    path, data = read_map_resource(root, node, map_resources)
+                    current_binding = node.get("mapAssetId") and node["mapFile"] == path
+                    if current_binding and (has_contents or "mapObjectScope" in node):
                         continue
                     if has_contents:
                         raise ValueError(f"Save the inline edits to map {identifier} in {file} before migrating")
@@ -1069,7 +1422,7 @@ def migrate_maps(args):
                     if "assetId" not in data:
                         data["assetId"] = asset_id(path)
                         resources[path] = data
-                    node.update(mapFile=path, mapAssetId=data["assetId"])
+                    node.update(mapFile=path, mapAssetId=data["assetId"], mapObjectScope=scopes[identifier])
                 else:
                     if not has_contents:
                         continue
@@ -1090,7 +1443,8 @@ def migrate_maps(args):
                     created.add(path)
                     props = {key: value for key, value in node.items() if key in MAP_INSTANCE_FIELDS}
                     nodes[index] = {"id": identifier, "type": "Map2D", "name": node.get("name", "Map 2D"),
-                                    "mapFile": path, "mapAssetId": stable_id, "mapInstance": props}
+                                    "mapFile": path, "mapAssetId": stable_id, "mapInstance": props,
+                                    "mapObjectScope": False}
                 changed = True
 
         bind_maps(scene["objects"])
@@ -1109,8 +1463,8 @@ def migrate_maps(args):
         raise ValueError("Choose a new output directory outside the source project")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    def playable_scene(location, file):
-        scene = read_scene(location, file)
+    def playable_scene(scene):
+        scene.pop("legacyMapStateOwner", None)
         if not scene.get("editorFolders"):
             scene.pop("editorFolders", None)
 
@@ -1119,6 +1473,8 @@ def migrate_maps(args):
                 if node["type"] == "Map2D":
                     node.pop("mapFile", None)
                     node.pop("mapAssetId", None)
+                    node.pop("mapObjectScope", None)
+                    node.pop("mapObjectAliases", None)
                 strip_locations(node.get("children", []))
 
         strip_locations(scene["objects"])
@@ -1129,11 +1485,13 @@ def migrate_maps(args):
         shutil.copytree(root, staged, ignore=shutil.ignore_patterns(".git", ".cnovels", "Output", ".DS_Store"))
         for file, data in (*resources.items(), *scenes.items()):
             write(within(staged, file), data)
-        issues = validate(staged, manifest)
+        staged_maps = MapResourceCatalog(staged)
+        issues = validate(staged, manifest, map_resources=staged_maps)
         if issues:
             return {"ok": False, "issues": issues}
-        for file in manifest["scenes"].values():
-            if playable_scene(root, file) != playable_scene(staged, file):
+        for file, original in originals.items():
+            migrated = read_scene(staged, file, map_resources=staged_maps)
+            if playable_scene(original) != playable_scene(migrated):
                 return {"ok": False, "issues": [{"path": file, "message": "Map migration changed the resolved scene"}]}
         staged.rename(destination)
     return {**report, "output": str(destination / "project.cnproj")}
@@ -1179,10 +1537,14 @@ def main():
     if args.command=="migrate-maps": return migrate_maps(args)
     root,manifest=project(args.project)
     if args.command=="validate":
-        issues=validate(root,manifest)
+        issues=validate_for_tools(project_file_path(args.project),root,manifest)
         return {"ok":not issues,"issues":issues}
+    map_resources = MapResourceCatalog(root)
+    duplicate = next(map_resources.duplicates(), None)
+    if duplicate is not None:
+        raise ValueError(duplicate["message"])
     return {"ok":True,"project":str(root),"manifest":manifest,
-            "scenes":{key:read_scene(root,file) for key,file in manifest["scenes"].items()}}
+            "scenes":{key:read_scene(root,file,map_resources=map_resources) for key,file in manifest["scenes"].items()}}
 
 
 if __name__=="__main__":

@@ -1,0 +1,26 @@
+<rml version="2" role="rpg" input="overlay">
+  <head>
+    <title>Учебный двор</title>
+    <style>
+      body { width: 100%; height: 100%; margin: 0; color: #eef4ed; }
+      .title { position: absolute; top: 3%; left: 3%; padding: 6dp 10dp; background-color: #15252f; }
+      h1 { display: block; font-size: 19dp; margin: 0; }
+      .yard { position: absolute; bottom: 3%; left: 3%; width: 90%; padding: 9dp 12dp; background-color: #16252fee; }
+      .actions { display: flex; gap: 7dp; }
+      button { padding: 5dp 10dp; color: #eef4ed; background-color: #254754; border: 1dp #6ba59d; tab-index: auto; }
+      button:hover, button:focus { background-color: #39686f; border-color: #b6e2d3; }
+      .notice { display: block; margin: 6dp 0 0; color: #f0d7ae; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <div class="title"><h1>Учебный двор</h1>Движение · WASD или стрелки</div>
+    <div class="yard">
+      <div class="actions">
+        <button id="push-crate" data-action="script_event yard-controller push" data-key="1">Толкнуть ящик [1]</button>
+        <button id="build-barricade" data-action="script_event yard-controller build" data-key="2">Поставить баррикаду [2]</button>
+        <button id="pause" data-action="pause.open">Пауза [Esc]</button>
+      </div>
+      <p class="notice">{{ scene_vars.notice }}</p>
+    </div>
+  </body>
+</rml>

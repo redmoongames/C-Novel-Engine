@@ -21,9 +21,9 @@
   </head>
   <body data-model="ui" data-class-fullscreen="novel_fullscreen" data-class-radio="novel_radio">
     <img id="background" class="backdrop" data-if="novel_background != ''" data-attr-src="novel_background" />
-    <img id="sprite-left" class="sprite left" data-if="novel_left != ''" data-attr-src="novel_left" />
-    <img id="sprite-center" class="sprite center" data-if="novel_center != ''" data-attr-src="novel_center" />
-    <img id="sprite-right" class="sprite right" data-if="novel_right != ''" data-attr-src="novel_right" />
+    <img id="sprite-left" class="sprite left" data-if="novel_left != ''" data-attr-src="novel_left" data-style-margin-bottom="novel_left_lift + 'dp'" />
+    <img id="sprite-center" class="sprite center" data-if="novel_center != ''" data-attr-src="novel_center" data-style-margin-bottom="novel_center_lift + 'dp'" />
+    <img id="sprite-right" class="sprite right" data-if="novel_right != ''" data-attr-src="novel_right" data-style-margin-bottom="novel_right_lift + 'dp'" />
     <div id="dialogue" class="dialogue">
       <img id="portrait" class="portrait" data-if="portrait != ''" data-attr-src="portrait" />
       <p id="speaker" class="speaker" data-if="speaker != ''">{{ speaker }}</p>

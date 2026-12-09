@@ -1,0 +1,16 @@
+<rml version="2" role="rpg" input="modal" focus="resume">
+  <head>
+    <title>Пауза</title>
+    <link type="text/rcss" href="menus.rcss" />
+  </head>
+  <body data-model="ui">
+    <div class="panel">
+      <h1>Пауза</h1>
+      <button id="resume" data-action="pause.resume" data-key="Return">Продолжить</button>
+      <button id="save-game" data-if="can_save_novel" data-action="saves.open save">Сохранить</button>
+      <button id="load-game" data-action="saves.open load">Загрузить</button>
+      <button id="open-settings" data-action="settings.open">Настройки</button>
+      <button id="return-to-menu" data-action="pause.main_menu">Главное меню</button>
+    </div>
+  </body>
+</rml>

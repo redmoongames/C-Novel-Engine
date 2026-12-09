@@ -1,10 +1,13 @@
 #pragma once
 
-#include "Core/Project.hpp"
+#include "Core/AudioSettings.hpp"
 
 #include <optional>
 
 namespace cn {
+
+enum class ScriptMode { Behavior, Gameplay };
+ScriptMode scriptMode(const Json& component);
 
 struct VariableRef {
     enum class Scope { Game, Scene };
@@ -27,6 +30,7 @@ void setVariable(const VariableRef& ref, Json& game, Json& scene, const Json& va
 void rewriteObjectLinks(Json& node,const std::function<std::string(const std::string&,const char*)>& rewrite);
 struct AudioSource {
     std::string asset;
+    AudioBus bus = AudioBus::Sfx;
     bool enabled = true, playOnAwake = false, loop = false;
     float volume = 1.f, range = 0.f;
     std::optional<VariableRef> enabledWhen;

@@ -12,13 +12,16 @@ endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Bin")
 set(CNE_LOCKED_PROJECT "" CACHE PATH "Optional external compatibility project with the Locked C++ runtime")
 option(CNE_STUDIO "Build the Qt Widgets Studio editor" ON)
+option(CNE_SDL_MIXER_PROTOTYPE "Use a single SDL3_mixer device for game audio" OFF)
 set(CNE_ENTRY "" CACHE FILEPATH "C++ entry source for a C-Novels game")
 
 include(CTest)
 find_package(SDL3 CONFIG REQUIRED)
 find_package(SDL3_ttf CONFIG REQUIRED)
 find_package(LibXml2 REQUIRED)
-find_package(harfbuzz CONFIG QUIET)
+if(NOT TARGET harfbuzz::harfbuzz)
+  find_package(harfbuzz CONFIG QUIET)
+endif()
 if(TARGET harfbuzz::harfbuzz)
   set(cne_harfbuzz harfbuzz::harfbuzz)
 else()
@@ -60,8 +63,8 @@ set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp"
 target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp")
 configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/RmlUi-LICENSE.txt" COPYONLY)
 
-add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/MapInstance.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
-target_sources(cne_core PRIVATE Src/Core/Novel.cpp)
+add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/MapInstance.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/Prefab.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
+target_sources(cne_core PRIVATE Src/Core/Novel.cpp Src/Core/AudioSettings.cpp Src/Core/GameplayModules.cpp)
 set(cne_novel_view "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Studio/novel-view.ui")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cne_novel_view}")
 file(READ "${cne_novel_view}" cne_novel_view_source)
@@ -71,6 +74,10 @@ R"NovelView(@cne_novel_view_source@)NovelView"
 target_include_directories(cne_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(cne_core PUBLIC LibXml2::LibXml2)
 target_include_directories(cne_core PUBLIC Src Third-Party)
+if(MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # Clang's cpuid.h macro conflicts with the MinGW intrinsics included by SDL.
+  target_compile_definitions(cne_core PUBLIC NLOHMANN_JSON_NO_TARGET_ATTRIBUTE)
+endif()
 if(APPLE)
   enable_language(OBJCXX)
   target_sources(cne_core PRIVATE Src/Core/ProjectDirectoryMac.mm)
@@ -80,6 +87,13 @@ if(APPLE)
 elseif(WIN32)
   target_link_libraries(cne_core PRIVATE shell32 ole32 uuid)
 endif()
+
+add_library(cne_scripting STATIC Src/AI/LuaVm.cpp Src/AI/LuaBehavior.cpp Src/AI/LuaGameplayModule.cpp)
+target_link_libraries(cne_scripting PUBLIC cne_core PRIVATE cne_lua)
+add_library(cne_project_preparation STATIC Src/Core/ProjectPreparation.cpp)
+target_link_libraries(cne_project_preparation PUBLIC cne_core PRIVATE cne_scripting)
+add_executable(cnovels_prepare Src/Core/PrepareMain.cpp)
+target_link_libraries(cnovels_prepare PRIVATE cne_project_preparation)
 
 add_library(cne_images STATIC Src/World/Png.cpp)
 target_include_directories(cne_images PUBLIC Third-Party)
@@ -115,11 +129,20 @@ target_link_libraries(cne_ui_shaping PUBLIC RmlUi::Core PRIVATE Freetype::Freety
 add_library(cne_ui STATIC Src/UI/ResponsiveUi.cpp Src/UI/ImageDecorator.cpp Src/UI/SdlUiLayers.cpp)
 target_link_libraries(cne_ui PUBLIC cne_core SDL3::SDL3 PRIVATE cne_ui_shaping cne_images)
 
-add_library(cne_runtime STATIC Src/Player/Runtime.cpp Src/Player/Audio.cpp Src/Player/PreviewHost.cpp Src/AI/LuaBehavior.cpp Src/Player/CombatWorld.cpp Src/World/Navigation.cpp)
-target_link_libraries(cne_runtime PUBLIC cne_world cne_ui SDL3_ttf::SDL3_ttf PRIVATE cne_lua)
+add_library(cne_runtime STATIC Src/Runtime/Runtime.cpp Src/Runtime/LuaGameplay.cpp Src/Runtime/MapPropEdit.cpp Src/Runtime/Audio.cpp Src/Runtime/AudioSystem.cpp Src/Runtime/PreviewHost.cpp Src/Runtime/CombatWorld.cpp Src/World/Navigation.cpp)
+target_link_libraries(cne_runtime PUBLIC cne_world cne_ui SDL3_ttf::SDL3_ttf PRIVATE cne_lua cne_scripting)
+if(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(cne_runtime PRIVATE Threads::Threads)
+endif()
+if(CNE_SDL_MIXER_PROTOTYPE)
+  find_package(SDL3_mixer 3.2.6 CONFIG REQUIRED)
+  target_compile_definitions(cne_runtime PRIVATE CNE_SDL_MIXER_PROTOTYPE)
+  target_link_libraries(cne_runtime PRIVATE SDL3_mixer::SDL3_mixer)
+endif()
 add_library(CNovels::Runtime ALIAS cne_runtime)
 if(NOT CNE_ENTRY)
-  set(CNE_ENTRY "${CMAKE_CURRENT_SOURCE_DIR}/Src/Player/Main.cpp")
+  set(CNE_ENTRY "${CMAKE_CURRENT_SOURCE_DIR}/Src/Runtime/Main.cpp")
 endif()
 add_executable(cnovels_player "${CNE_ENTRY}")
 get_filename_component(cne_entry_dir "${CNE_ENTRY}" DIRECTORY)
@@ -135,8 +158,16 @@ add_custom_command(TARGET cnovels_player POST_BUILD
   VERBATIM)
 
 if(BUILD_TESTING OR CNE_STUDIO)
-  add_library(cne_studio_core STATIC Src/Studio/AssetStore.cpp Src/Studio/HierarchyEditing.cpp Src/Studio/InspectorEditing.cpp Src/Studio/MapPlacement.cpp Src/Studio/SceneEditing.cpp Src/Studio/SceneSave.cpp)
+  add_library(cne_studio_core STATIC
+    Src/Studio/AssetStore.cpp Src/Studio/HierarchyEditing.cpp Src/Studio/InspectorEditing.cpp
+    Src/Studio/MapPlacement.cpp Src/Studio/PlaytestSnapshot.cpp Src/Studio/ProjectSaveJournal.cpp
+    Src/Studio/SceneEditing.cpp Src/Studio/WorkspaceLayout.cpp)
   target_link_libraries(cne_studio_core PUBLIC cne_world)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(cne_engine_baseline EXCLUDE_FROM_ALL Tests/EngineBaseline.cpp)
+  target_link_libraries(cne_engine_baseline PRIVATE cne_studio_core)
 endif()
 
 set(cne_starter_project "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter")
@@ -200,16 +231,58 @@ if(BUILD_TESTING)
   set_tests_properties(cne_player_start cne_player_new_game cne_player_interactions PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software" TIMEOUT 20)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME cne_runtime_transactions COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/RuntimeTransactions.py" "$<TARGET_FILE:cnovels_player>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/CratesAndBarricades" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+    set_tests_properties(cne_runtime_transactions PROPERTIES
+      ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 25)
+    add_test(NAME cne_compatibility_baseline COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/CompatibilityBaseline.py" "$<TARGET_FILE:cnovels_player>")
+    set_tests_properties(cne_compatibility_baseline PROPERTIES
+      ENVIRONMENT "CNOVELS_PREPARE=$<TARGET_FILE:cnovels_prepare>" TIMEOUT 60)
+    add_test(NAME cne_project_preparation COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ProjectPreparation.py" "$<TARGET_FILE:cnovels_prepare>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels" "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials")
+    set_tests_properties(cne_project_preparation PROPERTIES TIMEOUT 30)
+    add_test(NAME cne_gameplay_modules COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameplayModules.py" "$<TARGET_FILE:cnovels_prepare>"
+      "$<TARGET_FILE:cnovels_player>" "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+    set_tests_properties(cne_gameplay_modules PROPERTIES TIMEOUT 25)
+    add_test(NAME cne_release_novel COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReleaseNovel.py" verify "$<TARGET_FILE:cnovels_player>"
+      --template "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"
+      --font "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+    set_tests_properties(cne_release_novel PROPERTIES TIMEOUT 30)
+    add_test(NAME cne_release_hybrid COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReleaseHybrid.py" verify "$<TARGET_FILE:cnovels_player>")
+    set_tests_properties(cne_release_hybrid PROPERTIES TIMEOUT 30)
+    if(UNIX)
+      add_test(NAME cne_preview_transport COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Tests/PreviewTransport.py" "$<TARGET_FILE:cnovels_player>"
+        "${cne_starter_project}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+      set_tests_properties(cne_preview_transport PROPERTIES TIMEOUT 25)
+    endif()
+    add_test(NAME cne_export_preparation COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ExportPreparation.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels" "$<TARGET_FILE:cnovels_prepare>"
+      "$<TARGET_FILE:cnovels_player>" "${cne_starter_project}")
+    set_tests_properties(cne_export_preparation PROPERTIES TIMEOUT 40)
     add_test(NAME cne_novel_workflow COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/NovelWorkflow.py" "$<TARGET_FILE:cnovels_player>"
       "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_novel_workflow PROPERTIES
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 25)
+    add_test(NAME cne_novel_save_slots COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/NovelSaveSlots.py" "$<TARGET_FILE:cnovels_player>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+    set_tests_properties(cne_novel_save_slots PROPERTIES
+      ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 40)
     add_test(NAME cne_scene_validation COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SceneValidation.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels" "$<TARGET_FILE:cnovels_player>"
       "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_scene_validation PROPERTIES
-      ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 20)
+      ENVIRONMENT "CNOVELS_PREPARE=$<TARGET_FILE:cnovels_prepare>;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 20)
   endif()
 endif()

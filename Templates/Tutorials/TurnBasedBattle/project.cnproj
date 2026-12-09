@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "name": "Turn-Based Battle",
+  "packageName": "turn-based-battle",
+  "runtime": "cnovels",
+  "language": "ru",
+  "startup": { "scene": "intro" },
+  "scenes": {
+    "intro": "Assets/Scenes/intro.scene",
+    "battle": "Assets/Scenes/battle.scene",
+    "aftermath": "Assets/Scenes/aftermath.scene"
+  },
+  "variables": { "battle_won": false }
+}

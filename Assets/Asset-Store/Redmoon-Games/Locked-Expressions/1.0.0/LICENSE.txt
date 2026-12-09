@@ -1,0 +1,22 @@
+Locked / Взаперти — Poses and Expressions
+The generated dialogue sprites in this package are released under CC0 1.0 Universal.
+
+The original Redmoon Games character sprite references also carry the following license.
+
+Assets license: CC0 1.0 Universal (public domain dedication)
+
+The art, music, sound effects and script of "Взаперти / Locked" included in
+Assets/ are original works by the Redmoon Games team. Following the project
+owner's decision for this port they are released under CC0 1.0 Universal:
+
+  https://creativecommons.org/publicdomain/zero/1.0/
+
+You may copy, modify, distribute and use them, even commercially, without
+asking permission and without attribution (credit is still welcome).
+
+Characters, story and the "Взаперти" name remain the cultural work of their
+authors; please be respectful when reusing them.
+
+Galmuri, Montserrat, Noto Sans Symbols 2 and the local Mana Seed sample
+retain their own licenses. This dedication only applies to the original
+Redmoon Games assets.

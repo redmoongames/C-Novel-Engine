@@ -1,0 +1,77 @@
+{
+  "caption": "Пойдём. Расскажешь мне по дороге.",
+  "combat": {},
+  "doors": {},
+  "game": {
+    "light_on": false
+  },
+  "health": 5,
+  "inventory": {
+    "lightsOn": true,
+    "picked": {},
+    "slots": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "map": "",
+  "novel": {
+    "block": "start",
+    "id": "story",
+    "line": 29,
+    "session": {
+      "actors": [
+        "mira",
+        "",
+        "nika"
+      ],
+      "background": "Assets/Art/room.png",
+      "cursor": 17,
+      "portrait": "",
+      "returns": [],
+      "revision": 12942148449984126347,
+      "sprites": [
+        "Assets/Art/mira.png",
+        "",
+        "Assets/Art/nika-surprised.png"
+      ],
+      "version": 1,
+      "voice": ""
+    }
+  },
+  "novelHistory": [
+    {
+      "choice": false,
+      "speaker": "",
+      "text": "Последний автобус ушёл, и улица за окном опустела."
+    },
+    {
+      "choice": false,
+      "speaker": "Ника",
+      "text": "Домой? Или посидим ещё немного?"
+    },
+    {
+      "choice": true,
+      "speaker": "",
+      "text": "Погасим лампу. Уже пора."
+    },
+    {
+      "choice": false,
+      "speaker": "Ника",
+      "text": "Пойдём. Расскажешь мне по дороге."
+    }
+  ],
+  "player": [
+    64.0,
+    64.0
+  ],
+  "scene": "startup",
+  "scenes": {
+    "startup": {}
+  },
+  "speedBoost": 0.0
+}

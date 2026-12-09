@@ -1,0 +1,26 @@
+<rml version="2" role="rpg" input="modal" focus="new-game">
+  <head>
+    <title>Огонёк в окне</title>
+    <link type="text/rcss" href="menus.rcss" />
+    <style>
+      body { justify-content: flex-start; }
+      .backdrop, .shade { position: absolute; width: 100%; height: 100%; top: 0; left: 0; }
+      .shade { background-color: #10182278; }
+      .panel { position: relative; margin-left: 7%; max-width: 280dp; background-color: #172331ee; }
+      h1 { font-size: 32dp; }
+    </style>
+  </head>
+  <body>
+    <img class="backdrop" src="../Art/room.png" />
+    <div class="shade"></div>
+    <div class="panel">
+      <h1>Огонёк в окне</h1>
+      <button id="new-game" data-action="new_game startup" data-key="Return">Спрайты в полный рост</button>
+      <button id="play-portraits" data-action="new_game portraits">Портреты по краям</button>
+      <button id="play-phone" data-action="new_game phone">Переписка в телефоне</button>
+      <button id="load-game" data-action="saves.open load">Загрузить</button>
+      <button id="open-settings" data-action="settings.open">Настройки</button>
+      <button id="quit" data-action="quit">Выйти</button>
+    </div>
+  </body>
+</rml>

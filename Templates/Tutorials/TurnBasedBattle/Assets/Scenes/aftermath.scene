@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "aftermath",
+  "name": "После дуэли",
+  "saveNovel": true,
+  "objects": [
+    { "id": "result-ui", "name": "Повторить игру", "type": "Interface", "asset": "Assets/UI/result.ui" },
+    { "id": "result-story", "name": "Развязка", "type": "VisualNovel",
+      "asset": "Assets/Novels/crossing.novel", "entry": "aftermath", "mode": "fullscreen", "autoplay": true }
+  ]
+}

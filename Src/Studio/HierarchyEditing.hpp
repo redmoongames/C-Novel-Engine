@@ -11,7 +11,8 @@ void setObjectEditorName(Json& object,std::string_view name);
 
 Json copySceneObjects(const Document& document, const std::vector<std::string>& ids);
 std::vector<std::string> duplicateSceneObjects(const Project& project,Document& document,const std::vector<std::string>& ids);
-std::vector<std::string> pasteSceneObjects(const Project& project, Document& document, const std::string& parent, Json objects);
+std::vector<std::string> pasteSceneObjects(const Project& project, Document& document, const std::string& parent, Json objects,
+                                           std::string_view sourceScene={});
 std::string importSceneComponent(const Project& project,Document& document,Json object,const Json& folders);
 enum class HierarchyDrop { Inside, Before, After };
 const Json* editorFolder(const Json& scene,std::string_view id);
@@ -27,9 +28,17 @@ struct SceneObjectEdit {
 };
 
 using ReadScene = std::function<const Json&(const std::string&)>;
+using ReadReferenceIndex = std::function<Json()>;
 SceneObjectEdit planSceneDeletion(const Project& project,const std::string& scene,const std::vector<std::string>& ids,
-                                  const ReadScene& readScene);
+                                  const ReadScene& readScene,const ReadReferenceIndex& readReferences={});
 SceneObjectEdit planMapFileEdit(const Project& project,const std::string& scene,const std::string& target,
-                                const std::string& path,const ReadScene& readScene);
+                                const std::string& path,const ReadScene& readScene,const ReadReferenceIndex& readReferences={});
+
+struct PreparedSceneEdit {
+    std::string id;
+    Document::PreparedEdit change;
+};
+std::vector<PreparedSceneEdit> prepareSceneEdits(SceneObjectEdit& plan,
+                                                const std::function<Document&(const std::string&)>& document);
 
 }

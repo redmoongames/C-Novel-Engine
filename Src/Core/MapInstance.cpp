@@ -42,13 +42,9 @@ void projectMapObjects(Json& resource,const std::string& rootId,std::string_view
     const auto apply=[&](auto& self,Json& node)->void {
         node["id"]=ids.at(node.at("id").get_ref<const std::string&>());
         rewriteObjectLinks(node,[&](const std::string& target,const char*){ return translate(target); });
-        for (const auto* field:{"on_interaction","on_enter"}) {
-            const auto actions=node.find(field);
-            if (actions==node.end() || !actions->is_array()) continue;
-            for (auto& action:*actions)
-                if (action.is_object() && action.value("type","")=="load_scene" && !sceneId.empty() &&
-                    action.value("target","")==sceneId && action.value("map","")==oldRoot) action["map"]=rootId;
-        }
+        rewriteMapSceneLinks(node,sceneId,sceneId,[&](const std::string& map) {
+            return map==oldRoot?&rootId:nullptr;
+        });
         if (node.contains("children")) for (auto& child:node.at("children")) self(self,child);
     };
     apply(apply,object);
@@ -66,30 +62,63 @@ void projectMapObjects(Json& resource,const std::string& rootId,std::string_view
 
 }
 
-void instantiateMapObjects(Json& resource,const Json& instance,std::string_view sceneId,bool scoped) {
+void rewriteMapSceneLinks(Json& node,std::string_view sourceScene,std::string_view destinationScene,
+                          const std::function<const std::string*(const std::string&)>& replacement) {
+    if (sourceScene.empty()) return;
+    for (const auto* field:{"on_interaction","on_enter"}) {
+        const auto actions=node.find(field);
+        if (actions==node.end() || !actions->is_array()) continue;
+        for (auto& action:*actions) {
+            if (!action.is_object() || action.value("type","")!="load_scene" ||
+                action.value("target","")!=sourceScene || !action.contains("map")) continue;
+            if (const auto* target=replacement(action.at("map").get_ref<const std::string&>())) {
+                action["map"]=*target;
+                action["target"]=destinationScene;
+            }
+        }
+    }
+}
+
+Json instantiateMapObjects(Json& resource,const Json& instance,std::string_view sceneId,bool scoped) {
     const auto id=instance.at("id").get<std::string>();
     const auto prefix=objectPrefix(id);
-    const auto aliases=instance.value("mapObjectAliases",Json::object());
+    auto aliases=instance.value("mapObjectAliases",Json::object());
     if (!aliases.is_object()) throw std::runtime_error("Invalid Map 2D object aliases on "+id);
     for (const auto& alias:aliases)
         if (!alias.is_string()) throw std::runtime_error("Invalid Map 2D object aliases on "+id);
+    auto activeAliases=Json::object();
     projectMapObjects(resource,id,sceneId,[&](const std::string& local) {
-        return scoped?aliases.value(local,prefix+local):local;
+        if (!scoped) return local;
+        const auto alias=aliases.find(local);
+        if (alias==aliases.end()) return prefix+local;
+        activeAliases[local]=*alias;
+        return alias->get<std::string>();
     });
+    if (!scoped) return aliases;
+    return activeAliases;
 }
 
-Json storeMapObjects(Json& resource,const std::string& resourceId,std::string_view sceneId,bool scoped) {
+Json storeMapObjects(Json& resource,const std::string& resourceId,std::string_view sceneId,bool scoped,const Json& instanceAliases) {
     auto aliases=Json::object();
-    if (!scoped && resource.at("object").at("id")==resourceId) return aliases;
+    if (!scoped && resource.at("object").at("id")==resourceId) return instanceAliases;
+    std::map<std::string,std::string,std::less<>> localIds;
+    if (scoped)
+        for (const auto& [local,id]:instanceAliases.items())
+            localIds.emplace(id.get<std::string>(),local);
     const auto prefix=objectPrefix(resource.at("object").at("id").get_ref<const std::string&>());
     projectMapObjects(resource,resourceId,sceneId,[&](const std::string& id) {
         if (!scoped) return id;
+        if (const auto alias=localIds.find(id);alias!=localIds.end()) {
+            aliases[alias->second]=id;
+            return alias->second;
+        }
         if (id.starts_with(prefix)) return id.substr(prefix.size());
         // An editor-created object keeps its scene ID in the authoring instance.
         const auto local="@new:"+prefix+id;
         aliases[local]=id;
         return local;
     });
+    if (!scoped) return instanceAliases;
     return aliases;
 }
 

@@ -1,50 +1,17 @@
 #include "AI/LuaBehavior.hpp"
 
+#include "AI/LuaVm.hpp"
+
 #include "Core/Project.hpp"
 
 extern "C" {
 #include <lauxlib.h>
-#include <lualib.h>
 }
 
 #include <array>
-#include <cstdlib>
 
 namespace cn {
 namespace {
-
-constexpr size_t memoryLimit=1024*1024;
-constexpr int instructionLimit=20000;
-
-void* allocate(void* context,void* pointer,size_t oldSize,size_t size) {
-    auto& used=*static_cast<size_t*>(context);
-    if (!pointer) oldSize=0;
-    if (size==0) {
-        std::free(pointer);
-        used-=oldSize;
-        return nullptr;
-    }
-    if (size>memoryLimit || used-oldSize>memoryLimit-size) return nullptr;
-    auto* result=std::realloc(pointer,size);
-    if (result) used=used-oldSize+size;
-    return result;
-}
-
-void limit(lua_State* state,lua_Debug*) {
-    luaL_error(state,"behavior exceeded its instruction budget");
-}
-
-int call(lua_State* state,int arguments,int results) {
-    lua_sethook(state,limit,LUA_MASKCOUNT,instructionLimit);
-    const auto status=lua_pcall(state,arguments,results,0);
-    lua_sethook(state,nullptr,0,0);
-    return status;
-}
-
-std::string errorMessage(lua_State* state) {
-    const auto* message=lua_tostring(state,-1);
-    return message?message:"behavior failed";
-}
 
 void number(lua_State* state,const char* key,float value) {
     lua_pushnumber(state,value);
@@ -104,11 +71,10 @@ constexpr std::array intents{
 }
 
 struct LuaBehavior::State {
-    size_t memory=0;
-    lua_State* lua=lua_newstate(allocate,&memory);
+    LuaVm vm;
+    lua_State* lua=vm.state();
     int data=LUA_NOREF, tick=LUA_NOREF, start=LUA_NOREF;
     std::array<int,eventNames.size()> events{};
-    ~State() { if (lua) lua_close(lua); }
 };
 
 std::string_view behaviorEventName(BehaviorEvent event) {
@@ -117,17 +83,7 @@ std::string_view behaviorEventName(BehaviorEvent event) {
 
 LuaBehavior::LuaBehavior(const fs::path& path,const std::string* overrideSource):vm_(std::make_unique<State>()) {
     auto* state=vm_->lua;
-    if (!state) throw std::runtime_error("Could not initialize Lua");
-    luaL_requiref(state,LUA_MATHLIBNAME,luaopen_math,1);
-    for (const auto* key : {"random","randomseed"}) {
-        lua_pushnil(state);
-        lua_setfield(state,-2,key);
-    }
-    lua_pop(state,1);
-    const auto bytes=overrideSource?*overrideSource:readText(path);
-    const auto filename="@"+path.filename().string();
-    if (luaL_loadbufferx(state,bytes.data(),bytes.size(),filename.c_str(),"t")!=LUA_OK ||
-        call(state,0,1)!=LUA_OK) throw std::runtime_error(errorMessage(state));
+    vm_->vm.loadModule(path,overrideSource);
     if (!lua_istable(state,-1)) throw std::runtime_error("A behavior must return a table");
     lua_getfield(state,-1,"fixed_update");
     if (!lua_isfunction(state,-1)) throw std::runtime_error("A behavior needs fixed_update(self, context, dt)");
@@ -158,8 +114,8 @@ bool LuaBehavior::start() {
     luaL_unref(state,LUA_REGISTRYINDEX,vm_->start);
     vm_->start=LUA_NOREF;
     lua_rawgeti(state,LUA_REGISTRYINDEX,vm_->data);
-    if (call(state,1,0)==LUA_OK) return true;
-    error_=errorMessage(state);
+    if (LuaVm::call(state,1,0)==LUA_OK) return true;
+    error_=LuaVm::error(state);
     lua_settop(state,0);
     return false;
 }
@@ -172,8 +128,8 @@ bool LuaBehavior::notify(BehaviorEvent event,const BehaviorEventData& data) {
     lua_pushlightuserdata(state,const_cast<BehaviorEventData*>(&data));
     lua_pushinteger(state,callback);
     lua_pushinteger(state,vm_->data);
-    if (call(state,3,0)==LUA_OK) return true;
-    error_=errorMessage(state);
+    if (LuaVm::call(state,3,0)==LUA_OK) return true;
+    error_=LuaVm::error(state);
     lua_settop(state,0);
     return false;
 }
@@ -186,7 +142,7 @@ BehaviorIntent LuaBehavior::update(float dt,const BehaviorContext& context) {
     lua_pushnumber(state,dt);
     lua_pushinteger(state,vm_->tick);
     lua_pushinteger(state,vm_->data);
-    if (call(state,4,1)!=LUA_OK) error_=errorMessage(state);
+    if (LuaVm::call(state,4,1)!=LUA_OK) error_=LuaVm::error(state);
     else if (lua_type(state,-1)==LUA_TSTRING) {
         const std::string_view intent=lua_tostring(state,-1);
         for (const auto& [name,value] : intents) {

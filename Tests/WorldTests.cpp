@@ -1,4 +1,5 @@
 #include "World/Map2D.hpp"
+#include "Studio/HierarchyEditing.hpp"
 #include "Studio/MapPlacement.hpp"
 #include "Studio/SceneEditing.hpp"
 
@@ -98,27 +99,35 @@ void sharedMapInstances(const cn::fs::path& directory) {
 
     cn::fs::copy_file(project.asset(relocated),project.asset("Assets/duplicate.map"));
     const auto issues=project.validate();
-    require(issues.size()==1 && issues.front().at("path")=="Assets/first.scene" &&
-            issues.front().at("message").get<std::string>().find("Ambiguous Map 2D asset ID")!=std::string::npos,
-            "A stale path with multiple matching resources must report an ambiguous ID");
+    const auto duplicate=std::ranges::find_if(issues,[](const Json& issue){ return issue.value("code","")=="asset.duplicate_id"; });
+    require(duplicate!=issues.end() && duplicate->at("related")==Json::array({relocated,"Assets/duplicate.map"}),
+            "The asset catalog must identify both conflicting resources");
 }
 
 void sharedMapInOneScene(const cn::fs::path& directory) {
     using cn::Json;
     cn::fs::remove_all(directory);
     cn::writeJson(directory/"project.cnproj",{{"schema",1},{"name","Two instances"},
-        {"startup",{{"scene","room"}}},{"scenes",{{"room","Assets/room.scene"}}}});
+        {"startup",{{"scene","room"}}},{"scenes",{{"room","Assets/room.scene"},{"other","Assets/other.scene"}}}});
     const auto project=cn::Project::open(directory);
     constexpr auto path="Assets/shared.map";
     auto resource=cn::studio::newEditableMapAsset("shared-root");
     resource["object"]["children"].push_back({{"id","source"},{"type","Object"},{"audioSource",{{"enabled",false}}}});
     resource["object"]["children"].push_back({{"id","switch"},{"type","Trigger"},
         {"on_interaction",Json::array({{{"type","set_audio_enabled"},{"target","source"},{"value",true}}})}});
+    const auto portal=[](const char* id,const char* scene,const char* map) {
+        return Json{{"id",id},{"type","Trigger"},
+            {"on_interaction",Json::array({{{"type","load_scene"},{"target",scene},{"map",map}}})}};
+    };
+    resource["object"]["children"].push_back(portal("return","room","shared-root"));
+    resource["object"]["children"].push_back(portal("exit","other","east"));
     resource["editorFolders"]["controls"]={{"owner","shared-root"},{"parent","shared-root"},
         {"name","Controls"},{"members",{"source","switch"}}};
     cn::writeJson(project.asset(path),resource);
     cn::writeJson(project.scenePath("room"),{{"schema",1},{"id","room"},{"name","Room"},
         {"objects",Json::array({{{"id","west"},{"type","Map2D"},{"mapFile",path}}})}});
+    cn::writeJson(project.scenePath("other"),{{"schema",1},{"id","other"},
+        {"objects",Json::array({cn::studio::newEditableMapAsset("east").at("object")})}});
     cn::Document doc(project.scenePath("room"),[&](Json& data){ cn::loadSceneMapFiles(project,data); });
     cn::studio::addMapInstance(project,doc,"east",path);
     require(doc.undo() && doc.data.at("objects").size()==1 && doc.redo(),"Adding an instance must support Undo and Redo");
@@ -165,6 +174,83 @@ void sharedMapInOneScene(const cn::fs::path& directory) {
     catch (const std::exception& error) { conflict=std::string_view(error.what()).find(path)!=std::string_view::npos; }
     require(conflict && cn::readMapFile(project,path)==stored && cn::readJson(doc.path)==disk,
             "Conflicting edits to the same resource must be rejected before either file is written");
+
+    auto legacy=disk;
+    legacy["defaultMap"]="east";
+    legacy.at("objects").at(0).erase("mapObjectScope");
+    auto& eastReference=legacy.at("objects").at(1);
+    eastReference.erase("mapObjectScope");
+    const auto sourceAlias="@map:4:east:display-source";
+    eastReference["mapObjectAliases"]["source"]=sourceAlias;
+    eastReference["mapObjectAliases"]["controls"]="east-controls";
+    const auto aliases=eastReference.at("mapObjectAliases");
+    cn::writeJson(doc.path,legacy);
+    const auto load=[&](Json& data){ cn::loadSceneMapFiles(project,data); };
+    const auto save=[&](cn::Document& document) {
+        document.save([&](Json& data){ cn::studio::saveSceneMapAssets(project,data,cn::writeJson,&document.savedData()); });
+    };
+    cn::Document reordered(doc.path,load);
+    reordered.change([&](Json& sceneDraft){
+        auto& maps=sceneDraft.at("objects");
+        std::swap(maps.at(0),maps.at(1));
+        (*cn::findNode(maps.at(0).at("children"),sourceAlias))["x"]=88;
+    });
+    save(reordered);
+    const auto reorderedDisk=cn::readJson(doc.path);
+    const auto& reorderedMaps=reorderedDisk.at("objects");
+    require(reorderedDisk.at("legacyMapStateOwner")=="west" && reorderedDisk.at("defaultMap")=="east" &&
+            reorderedMaps.at(0).at("mapObjectScope")==true && reorderedMaps.at(0).at("mapObjectAliases")==aliases &&
+            reorderedMaps.at(1).at("mapObjectScope")==false,
+            "Reordering legacy map instances must pin both scopes, aliases and the original save-state owner");
+    const auto reloaded=project.readScene("room");
+    const auto& maps=reloaded.at("objects");
+    const auto& reloadedEast=maps.at(0).at("children");
+    const auto& reloadedWest=maps.at(1).at("children");
+    require(cn::findNode(reloadedEast,sourceAlias)->at("x")==88 &&
+            cn::findNode(reloadedEast,"@map:4:east:switch")->at("on_interaction").front().at("target")==sourceAlias &&
+            cn::findNode(reloadedWest,"source")->at("x")==88 &&
+            reloaded.at("editorFolders").at("east-controls").at("members").front()==sourceAlias &&
+            cn::findNode(cn::readMapFile(project,path).at("object").at("children"),"source")!=nullptr,
+            "Saving projected aliases must preserve the shared local object IDs, links and editor folders");
+    reordered.change([](Json& sceneDraft){ sceneDraft["name"]="Saved again"; });
+    save(reordered);
+    require(cn::readJson(doc.path).at("legacyMapStateOwner")=="west",
+            "A second save from the same document must keep the original legacy owner");
+
+    cn::Document authoring(doc.path,load);
+    constexpr auto replacement="Assets/replacement.map";
+    cn::writeJson(project.asset(replacement),cn::studio::newEditableMapAsset("replacement-resource"));
+    cn::studio::addMapInstance(project,authoring,"third",replacement);
+    authoring.change([&](Json& sceneDraft){ cn::studio::bindMapFile(project,sceneDraft,"west",replacement); });
+    require(cn::findNode(authoring.data.at("objects"),"west")->at("mapObjectScope")==false,
+            "Replacing an explicitly unscoped map with an already used asset must retain its scope");
+
+    const auto duplicateId=cn::studio::duplicateSceneObjects(project,authoring,{"east"}).front();
+    const auto* duplicateMap=cn::findNode(authoring.data.at("objects"),duplicateId);
+    const auto duplicateAssetId=duplicateMap->at("mapAssetId");
+    const auto duplicateFile=duplicateMap->at("mapFile").get<std::string>();
+    require(duplicateAssetId!=resource.at("assetId") && duplicateMap->at("mapObjectScope")==false,
+            "Duplicating a map must allocate an independent resource ID with an explicit scope");
+    const auto checkPortals=[&](const Json& children,const std::string& sceneId,const std::string& mapId) {
+        const auto& self=cn::findNode(children,"@map:4:east:return-copy")->at("on_interaction").front();
+        const auto& external=cn::findNode(children,"@map:4:east:exit-copy")->at("on_interaction").front();
+        require(self.at("target")==sceneId && self.at("map")==mapId &&
+                external.at("target")=="other" && external.at("map")=="east",
+                "A copied map must target its new instance while keeping external scene transitions intact");
+    };
+    checkPortals(duplicateMap->at("children"),"room",duplicateId);
+    save(authoring);
+    const auto finalScene=cn::readJson(doc.path);
+    const auto* savedDuplicate=cn::findNode(finalScene.at("objects"),duplicateId);
+    require(savedDuplicate->at("mapAssetId")==duplicateAssetId &&
+            cn::readMapFile(project,duplicateFile).at("assetId")==duplicateAssetId &&
+            !savedDuplicate->contains(cn::studio::mapFileDraftField) && project.validate().empty(),
+            "The independent map must retain its allocated ID when saving and reopening");
+
+    cn::Document pasted(project.scenePath("other"),load);
+    auto clipboard=cn::studio::copySceneObjects(authoring,{"east"});
+    const auto pastedId=cn::studio::pasteSceneObjects(project,pasted,"scene",std::move(clipboard),"room").front();
+    checkPortals(cn::findNode(pasted.data.at("objects"),pastedId)->at("children"),"other",pastedId);
 }
 
 SDL_Color sample(SDL_Surface* surface, int x, int y) {

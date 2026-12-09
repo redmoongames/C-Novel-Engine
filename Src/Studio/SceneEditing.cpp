@@ -36,11 +36,32 @@ const Json* previousMapInstance(const Json& node,const Json* savedScene) {
 }
 
 Json readMapInstance(const Project& project,const Json& scene,const std::string& id,const std::string& path,bool scoped) {
-    Json reference={{"id",id},{"type","Map2D"},{"mapFile",path}};
-    if (scoped) reference["mapObjectScope"]=true;
+    Json reference={{"id",id},{"type","Map2D"},{"mapFile",path},{"mapObjectScope",scoped}};
     Json selected={{"id",scene.value("id",std::string{})},{"objects",Json::array({std::move(reference)})}};
     loadSceneMapFiles(project,selected);
     return selected;
+}
+
+void preserveLegacyMapOwner(const Project& project,Json& scene,const Json* savedScene) {
+    constexpr auto field="legacyMapStateOwner";
+    if (!savedScene || scene.contains(field)) return;
+    if (savedScene->contains(field)) {
+        scene[field]=savedScene->at(field);
+        return;
+    }
+
+    // History retains the hydrated scene, while the actual saved file may include this compatibility field.
+    const auto id=scene.value("id",std::string{});
+    if (project.data.at("scenes").contains(id)) {
+        const auto persisted=readJson(project.scenePath(id));
+        if (persisted.contains(field)) {
+            scene[field]=persisted.at(field);
+            return;
+        }
+    }
+    const auto* before=findSceneMap(savedScene->at("objects"));
+    const auto* after=findSceneMap(scene.at("objects"));
+    if (before && after && before->at("id")!=after->at("id")) scene[field]=before->at("id");
 }
 
 void mergeMapFolders(Json& scene,const Json& imported) {
@@ -144,6 +165,7 @@ Json mapFileData(const Json& node,const Json& scene,const Json* stored,Json* ali
     content.erase("mapAssetId");
     content.erase("mapObjectScope");
     content.erase("mapObjectAliases");
+    content.erase(mapFileDraftField);
     content.erase("storageAsset");
     mapTileSource(content).erase(mapAssetDraftField);
     if (stored) {
@@ -158,7 +180,8 @@ Json mapFileData(const Json& node,const Json& scene,const Json* stored,Json* ali
         for (const auto& [key,folder]:scene.at("editorFolders").items())
             if (folder.at("owner")==node.at("id")) file["editorFolders"][key]=folder;
     const auto& resourceId=(stored?stored->at("object"):node).at("id").get_ref<const std::string&>();
-    auto kept=storeMapObjects(file,resourceId,scene.value("id",std::string{}),node.value("mapObjectScope",false));
+    auto kept=storeMapObjects(file,resourceId,scene.value("id",std::string{}),node.value("mapObjectScope",false),
+                              node.value("mapObjectAliases",Json::object()));
     if (aliases) *aliases=std::move(kept);
     return file;
 }
@@ -172,6 +195,14 @@ std::string nextMapFile(const Project& project,const Json& scene) {
         const auto candidate="Assets/Map/Map2D"+(suffix?"-"+std::to_string(suffix):std::string{})+".map";
         if (!fs::exists(fs::symlink_status(project.asset(candidate))) && !used.contains(candidate)) return candidate;
     }
+}
+
+void assignNewMapFile(const Project& project,const Json& scene,Json& map) {
+    map["mapFile"]=nextMapFile(project,scene);
+    map["mapAssetId"]=newMapAssetId();
+    map["mapObjectScope"]=false;
+    map[mapFileDraftField]=true;
+    map.erase("mapObjectAliases");
 }
 
 std::string bindMapFile(const Project& project,Json& scene,const std::string& target,const std::string& path) {
@@ -198,8 +229,9 @@ std::string bindMapFile(const Project& project,Json& scene,const std::string& ta
     const auto file=fs::weakly_canonical(project.asset(path));
     const auto binding=file.lexically_relative(project.root()).generic_string();
     if (map && map->value("mapFile","")==binding) return {};
-    bool scoped=map && map->value("mapObjectScope",false);
-    visitMapNodes(roots,[&](const Json& other){
+    bool scoped=false;
+    if (map && map->contains("mapObjectScope")) scoped=map->at("mapObjectScope").get<bool>();
+    else visitMapNodes(roots,[&](const Json& other){
         if (&other!=map && other.contains("mapFile")) scoped=scoped || fs::weakly_canonical(project.asset(other.at("mapFile")))==file;
     });
     auto selected=readMapInstance(project,scene,id,binding,scoped);
@@ -294,16 +326,6 @@ bool hasUnsavedMapAssets(const Project& project,const Json& scene,const Json* sa
     return pending;
 }
 
-bool hasSharedMapInstances(const Json& scene) {
-    std::set<std::string,std::less<>> resources;
-    bool shared=false;
-    visitMapNodes(scene.at("objects"),[&](const Json& node) {
-        if (node.contains("mapFile") && !resources.insert(node.value("mapAssetId",node.at("mapFile").get<std::string>())).second)
-            shared=true;
-    });
-    return shared;
-}
-
 void saveMapAsset(const Project& project,const Json& node,const JsonWriter& write) {
     const auto& tileMap=mapTileSource(node);
     const auto draft=tileMap.find(mapAssetDraftField);
@@ -317,6 +339,7 @@ void saveMapAsset(const Project& project,const Json& node,const JsonWriter& writ
 }
 
 void saveSceneMapAssets(const Project& project,Json& scene,const JsonWriter& write,const Json* savedScene) {
+    preserveLegacyMapOwner(project,scene,savedScene);
     std::set<std::string> folderOwners;
     std::map<fs::path,Json> writes;
     const JsonWriter collect=[&](const fs::path& path,const Json& data) {
@@ -333,26 +356,32 @@ void saveSceneMapAssets(const Project& project,Json& scene,const JsonWriter& wri
         auto assetId=node.value("mapAssetId",std::string{});
         const auto scoped=node.value("mapObjectScope",false);
         auto aliases=node.value("mapObjectAliases",Json::object());
-        if (!assetId.empty() || fs::exists(project.asset(asset))) {
+        const auto* previous=previousMapInstance(node,savedScene);
+        const bool present=fs::exists(project.asset(asset));
+        const bool newFile=node.value(mapFileDraftField,false) && !previous && !present;
+        if (!newFile && (!assetId.empty() || present)) {
             const auto resource=readMapResource(project,node);
             asset=resource.path;
             const auto& stored=resource.data;
             assetId=stored.value("assetId",std::string{});
             const auto content=mapFileData(node,scene,&stored,&aliases);
             const auto onDisk=mapFileData(stored.at("object"),stored,&stored);
-            const auto* previous=previousMapInstance(node,savedScene);
             const auto baseline=previous?mapFileData(*previous,*savedScene,&stored):onDisk;
             if (baseline!=content && onDisk!=content) {
                 if (onDisk!=baseline) throw std::runtime_error("Файл карты изменился на диске: "+asset);
                 collect(project.asset(asset),content);
             }
-        } else collect(project.asset(asset),mapFileData(node,scene,nullptr,&aliases));
+        } else {
+            auto resource=mapFileData(node,scene,nullptr,&aliases);
+            if (!assetId.empty()) resource["assetId"]=assetId;
+            collect(project.asset(asset),resource);
+        }
         folderOwners.insert(node.at("id").get<std::string>());
         auto properties=mapInstanceProperties(node);
         node={{"id",node.at("id")},{"name",node.value("name","Map 2D")},{"type","Map2D"},{"mapFile",asset}};
         node["mapInstance"]=std::move(properties);
         if (!assetId.empty()) node["mapAssetId"]=assetId;
-        if (scoped) node["mapObjectScope"]=true;
+        node["mapObjectScope"]=scoped;
         if (!aliases.empty()) node["mapObjectAliases"]=std::move(aliases);
     });
     for (const auto& [path,data]:writes) write(path,data);
@@ -441,7 +470,7 @@ void setObjectComponent(const Project& project, Document& document, const std::s
                 tileLayerOrder(value);
                 auto& map=*findNode(roots,owner->at("id").get_ref<const std::string&>());
                 normalizeMapSource(map);
-                if (!map.contains("mapFile")) map["mapFile"]=nextMapFile(project,data);
+                if (!map.contains("mapFile")) assignNewMapFile(project,data,map);
             }
             const auto& items=mapItemRoot(roots,*owner);
             if (&items!=owner) {
@@ -515,36 +544,6 @@ void setObjectComponent(const Project& project, Document& document, const std::s
         validateCombatComponents(project,*node);
         validateObjectAudio(project,*node,data);
     });
-}
-
-Json prefabFromObject(const Json& object) {
-    if (object.value("type","")!="Object" || (object.contains("children") && !object.at("children").empty()))
-        throw std::runtime_error("Для шаблона выберите один Object без дочерних объектов");
-    auto attributes=object;
-    for (const auto* key : {"id","x","y","editorName","prefab","children"}) attributes.erase(key);
-    for (const auto* field : {"on_interaction","on_enter"})
-        for (auto& action : attributes.value(field,Json::array()))
-            if (!action.value("target",std::string{}).empty() && action.value("type","")!="load_scene")
-                throw std::runtime_error("Уберите из шаблона действия со ссылками на конкретные объекты сцены");
-    return {{"schema",1},{"object",std::move(attributes)}};
-}
-
-Json objectPrefab(const Project& project,const std::string& asset) {
-    const auto file=project.asset(asset);
-    if (file.extension()!=".prefab" || !fs::is_regular_file(file))
-        throw std::runtime_error("Выберите .prefab внутри проекта");
-    const auto definition=readJson(file);
-    if (definition.value("schema",0)!=1) throw std::runtime_error("Неподдерживаемая версия Prefab");
-    auto attributes=prefabFromObject(definition.at("object")).at("object");
-    validateCombatComponents(project,attributes);
-    if (attributes.contains("wall")) readWallComponent(attributes);
-    for (const auto& value : {attributes,attributes.value("sprite",Json::object()),attributes.value("audioSource",Json::object())})
-        for (const char* key : {"asset","overlayAsset","openAsset"}) {
-            const auto path=value.value(key,std::string{});
-            if (!path.empty() && !fs::is_regular_file(project.asset(path)))
-                throw std::runtime_error("В Prefab отсутствует ассет: "+path);
-        }
-    return attributes;
 }
 
 namespace {

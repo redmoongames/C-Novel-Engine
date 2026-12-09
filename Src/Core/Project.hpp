@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@ namespace cn {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 struct Project;
+struct MapAssetCatalog;
 inline constexpr auto scriptAssetsDirectory = "Assets/Scripts";
 
 std::string readText(const fs::path& path);
@@ -30,6 +32,8 @@ const Json* sceneOwner(const Json& nodes,std::string_view id);
 const Json* topDownMechanic(const Json& nodes,std::string_view id);
 const Json* mechanicMember(const Json& mechanic,std::string_view type);
 const Json* mechanicMainCamera(const Json& mechanic,bool activeOnly=false);
+const Json* mechanicMainCamera(const Json& nodes,const Json& mechanic,bool activeOnly=false);
+bool canUseMechanicMainCamera(const Json& nodes,const Json& mechanic,const Json& camera);
 bool hasCameraComponent(const Json& node);
 bool hasCameraTargetPosition(const Json& node);
 const Json& componentSettings(const Json& node,std::string_view component);
@@ -37,7 +41,7 @@ bool canFollowObject(const Json& nodes,const Json& camera,const Json& target);
 const Json* cameraFollowTarget(const Json& nodes,const Json& camera);
 bool cameraFollowsLegacyPlayer(const Json& camera);
 void normalizeMechanicObjects(Json& nodes);
-const Json* maplessMechanicCamera(const Json& nodes);
+const Json* maplessMechanicCamera(const Json& nodes,bool borrowedOnly=false);
 bool isMechanicMap(const Json& nodes,std::string_view id);
 const Json& mapItemRoot(const Json& nodes,const Json& map);
 const Json* findSceneMap(const Json& nodes,std::string_view id={});
@@ -54,6 +58,7 @@ int tileLayerOrder(const Json& settings);
 void normalizeTileObjects(Json& nodes);
 bool isMapFile(const Json& data);
 bool sceneRoot(const Json& node);
+const Json* novelViewCanvas(const Json& objects,const Json& novel);
 struct WallComponent { int columns, faceRows, capRows; };
 WallComponent readWallComponent(const Json& object);
 std::string sceneObjectType(const Json& node);
@@ -62,6 +67,7 @@ std::vector<std::uint8_t> wallCells(const Json& map, const Json& edits);
 struct Project {
     fs::path manifest;
     Json data;
+    std::shared_ptr<const MapAssetCatalog> mapAssetCatalog{};
 
     static Project open(const fs::path& path);
     static Project create(const fs::path& directory, const std::string& name, const fs::path& starter);
@@ -72,6 +78,7 @@ struct Project {
     fs::path asset(const std::string& relative) const;
     fs::path scenePath(std::string_view id) const;
     Json readScene(std::string_view id) const;
+    void indexMapAssets();
     std::string name() const { return data.at("name"); }
     std::string startupScene() const { return data.at("startup").at("scene"); }
     bool locked() const { return data.value("runtime", std::string{}) == "locked"; }
@@ -93,8 +100,13 @@ struct Document {
         std::string origin;
         bool applied=true;
         bool saved=false;
+        bool retained=true;
     };
     using HistoryGroup = std::shared_ptr<LinkedScenes>;
+    struct PreparedEdit {
+        Json data;
+        std::string backward,forward;
+    };
     explicit Document(fs::path file,const std::function<void(Json&)>& loadAssets={});
     fs::path path;
     Json data;
@@ -113,20 +125,29 @@ struct Document {
     bool dirty() const;
     void change(const std::function<void(Json&)>& edit);
     void replace(Json updated,HistoryGroup group={});
-    HistoryGroup historyGroup(bool redo) const;
+    std::optional<PreparedEdit> prepareReplace(Json updated) const;
+    void applyReplace(PreparedEdit edit,HistoryGroup group={});
+    HistoryGroup historyGroup(bool redo);
     bool hasGroupedHistory() const;
     void reserveHistoryStep(bool redo);
+    std::optional<Json> previewHistoryStep(bool redo);
+    void applyHistoryStep(bool redo,Json updated);
     bool undo();
     bool redo();
+    void rebaseCurrent(Json normalized);
     void save(const std::function<void(Json&)>& saveAssets={});
     void markSaved(std::string revision,Json snapshot);
     void bindSavedFile(fs::path file);
 
 private:
     struct HistoryEntry {
-        Json data;
+        std::string backward,forward;
         HistoryGroup group;
     };
+    void pruneHistory();
+    void limitHistory();
+    void transferHistoryStep(bool redo);
+    bool stepHistory(bool redo);
     std::string disk_;
     Json saved_;
     std::vector<HistoryEntry> undo_, redo_;

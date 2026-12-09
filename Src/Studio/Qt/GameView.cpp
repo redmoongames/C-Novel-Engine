@@ -1,4 +1,5 @@
 #include "Studio/Qt/GameView.hpp"
+#include "Core/FrameProfile.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -64,7 +65,9 @@ void GameView::finish() {
     timer_.stop();
     session_.clear();
     image_={};
-    frames_.clear();
+    partialFrame_.clear();
+    imageFrame_=0;
+    finishProfile();
     setProperty("hasFrame",false);
     input_.clear();
     motion_.reset();
@@ -80,7 +83,12 @@ QRect GameView::frameRect() const {
 void GameView::paintEvent(QPaintEvent*) {
     QPainter painter(this);
     painter.fillRect(rect(),QColor(21,21,23));
-    if (!image_.isNull()) painter.drawImage(frameRect(),image_);
+    if (!image_.isNull()) {
+        auto entry=presentation_.find(imageFrame_);
+        auto* time=entry!=presentation_.end() && !entry->paintMs?&entry->paintMs.emplace(0.):nullptr;
+        ProfileTimer paint(time);
+        painter.drawImage(frameRect(),image_);
+    }
     else {
         painter.setPen(palette().color(QPalette::WindowText));
         painter.drawText(rect(),Qt::AlignCenter,session_.empty()?tr("Нажмите Play для запуска сцены"):tr("Запуск игры…"));
@@ -101,36 +109,66 @@ void GameView::poll() {
 }
 
 void GameView::receiveFrames(QByteArray bytes) {
-    if (session_.empty()) return;
-    frames_.append(bytes);
-    qsizetype start=0,end=0;
+    if (session_.empty() || bytes.isEmpty()) return;
+    if (!partialFrame_.isEmpty()) {
+        partialFrame_.append(bytes);
+        bytes=std::move(partialFrame_);
+    }
+    qsizetype consumed=0,imageStart=0,imageSize=0;
+    quint64 frame=0;
     for (;;) {
-        const auto sync=frames_.indexOf("CNF1",end);
+        const auto sync=bytes.indexOf("CNF",consumed);
         if (sync<0) {
-            frames_.remove(0,std::max(end,frames_.size()-3));
-            return;
+            consumed=std::max(consumed,bytes.size()-2);
+            break;
         }
-        end=sync;
-        if (frames_.size()-end<8) break;
-        const auto size=qFromBigEndian<quint32>(frames_.constData()+end+4);
-        if (size==0 || size>64*1024*1024) { ++end; continue; }
-        if (frames_.size()-end-8<size) break;
-        start=end+8;
-        end=start+size;
-        // Only decode the latest complete frame within this batch.
-        const auto next=frames_.indexOf("CNF1",end);
-        if (next>=0 && frames_.size()-next>=8) {
-            const auto nextSize=qFromBigEndian<quint32>(frames_.constData()+next+4);
-            if (nextSize>0 && nextSize<=64*1024*1024 && frames_.size()-next-8>=nextSize) continue;
+        consumed=sync;
+        if (bytes.size()-sync<8) break;
+        const auto version=bytes[sync+3];
+        const qsizetype header=version=='2'?16:8;
+        const auto size=qFromBigEndian<quint32>(bytes.constData()+sync+4);
+        if ((version!='1' && version!='2') || size==0 || size>64*1024*1024) {
+            ++consumed;
+            continue;
         }
-        QImage nextImage=QImage::fromData(reinterpret_cast<const uchar*>(frames_.constData()+start),size,"BMP");
+        if (bytes.size()-sync<header+size) break;
+        imageStart=sync+header;
+        imageSize=size;
+        frame=version=='2'?qFromBigEndian<quint64>(bytes.constData()+sync+8):0;
+        consumed=imageStart+imageSize;
+    }
+    if (imageSize) {
+        double decodeMs=0;
+        ProfileTimer decode(profiling_ && frame?&decodeMs:nullptr);
+        QImage nextImage=QImage::fromData(reinterpret_cast<const uchar*>(bytes.constData()+imageStart),imageSize,"BMP");
+        decode.stop();
         if (!nextImage.isNull()) {
             image_=std::move(nextImage);
+            imageFrame_=frame;
+            if (profiling_ && frame) presentation_.insert(frame,Presentation{decodeMs,{}});
             setProperty("hasFrame",true);
             update();
         }
     }
-    frames_.remove(0,end);
+    // The complete packets in a ready-read are consumed together. Retain only the unfinished tail.
+    if (!consumed) partialFrame_=std::move(bytes);
+    else partialFrame_=QByteArray(bytes.constData()+consumed,bytes.size()-consumed);
+}
+
+void GameView::beginProfile() {
+    presentation_.clear();
+    profiling_=true;
+}
+
+void GameView::finishProfile(Json* capture) {
+    if (capture) for (auto& sample:capture->at("frames")) {
+        const auto entry=presentation_.constFind(sample.at("frame").get<quint64>());
+        if (entry==presentation_.cend()) continue;
+        sample["decodeMs"]=entry->decodeMs;
+        if (entry->paintMs) sample["paintMs"]=*entry->paintMs;
+    }
+    profiling_=false;
+    presentation_.clear();
 }
 
 void GameView::send(Json event) {

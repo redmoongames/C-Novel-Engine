@@ -11,6 +11,8 @@
 
 namespace cn {
 
+struct FrameProfile;
+
 enum class LightShape { Radial, Window, Ordinary, Lamp, Flashlight, Count };
 enum class WallSide { North, South, West, East };
 
@@ -60,7 +62,7 @@ class SceneLighting {
   void add_occluder(SDL_FRect bounds);
   void add_wall_receiver(WallLightReceiver receiver);
   void add_light(SceneLight light);
-  bool apply(SDL_Renderer* renderer, int width, int height, SDL_Color ambient);
+  bool apply(SDL_Renderer* renderer, int width, int height, SDL_Color ambient, FrameProfile* profile=nullptr);
 
  private:
   struct DestroyTexture {

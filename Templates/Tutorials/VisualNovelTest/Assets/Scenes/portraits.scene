@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "portraits",
+  "name": "Огонёк в окне · Портреты",
+  "saveNovel": true,
+  "objects": [
+    {
+      "id": "story",
+      "type": "VisualNovel",
+      "name": "Visual Novel",
+      "asset": "Assets/Novels/story.novel",
+      "entry": "start",
+      "viewCanvas": "portraits-canvas",
+      "mode": "fullscreen",
+      "autoplay": true
+    },
+    {
+      "id": "portraits-canvas",
+      "type": "Interface",
+      "name": "Canvas",
+      "editorName": "Портреты по краям",
+      "asset": "Assets/UI/portraits.ui"
+    }
+  ]
+}

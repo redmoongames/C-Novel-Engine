@@ -1,18 +1,22 @@
 #include "Studio/Qt/AssetEditor.hpp"
 
 #include "AI/LuaBehavior.hpp"
+#include "AI/LuaGameplayModule.hpp"
+#include "AI/LuaVm.hpp"
 #include "Core/Interface.hpp"
 #include "Core/Novel.hpp"
+#include "Studio/Qt/NovelTextEditor.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 
 #include <QGraphicsScene>
+#include <QGraphicsPixmapItem>
 #include <QGraphicsTextItem>
 #include <QGraphicsView>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSplitter>
-#include <QStringList>
 #include <QVBoxLayout>
 
 namespace cn::studio::qt {
@@ -28,7 +32,8 @@ void textAt(QGraphicsScene* scene,const std::string& value,const QRectF& rect) {
 }
 
 AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs::path fallbackFont)
-    :QWidget(parent),path(std::move(file)),root_(project.root()),saved_(readText(path)),source_(new QPlainTextEdit(this)) {
+    :QWidget(parent),path(std::move(file)),root_(project.root()),saved_(readText(path)),
+     source_(path.extension()==".novel"?createNovelTextEditor(this):new QPlainTextEdit(this)) {
     setObjectName("assetEditor");
     source_->setObjectName("assetSource");
     source_->setPlainText(string(saved_));
@@ -39,25 +44,38 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
     if (path.extension()==".rcss" || path.extension()==".lua" || path.extension()==".prefab") {
         layout->addWidget(source_);
         if (path.extension()==".lua") {
-            auto* diagnose=new QPushButton(tr("Проверить поведение Lua"),this);
-            diagnose->setObjectName("validateLuaBehavior");
             auto* status=new QLabel(this);
             status->setWordWrap(true);
             status->setTextFormat(Qt::PlainText);
             status->setTextInteractionFlags(Qt::TextSelectableByMouse);
             status->setObjectName("luaBehaviorStatus");
-            layout->addWidget(diagnose);
+            auto* checks=new QHBoxLayout;
+            auto* gameplay=new QPushButton(tr("Проверить игровой скрипт"),this);
+            auto* behavior=new QPushButton(tr("Проверить поведение Lua"),this);
+            gameplay->setObjectName("validateLuaGameplay");
+            behavior->setObjectName("validateLuaBehavior");
+            checks->addWidget(gameplay);
+            checks->addWidget(behavior);
+            layout->addLayout(checks);
             layout->addWidget(status);
             connect(source_,&QPlainTextEdit::textChanged,status,&QLabel::clear);
-            connect(diagnose,&QPushButton::clicked,this,[this,status]{
+            const auto validate=[this,status](bool gameplay){
                 try {
                     const auto draft=source();
-                    LuaBehavior behavior(path,&draft);
-                    status->setText(tr("Player может загрузить этот модуль поведения."));
+                    if (gameplay) {
+                        LuaVm vm;
+                        loadLuaGameplayModule(vm,path,&draft);
+                        status->setText(tr("Player может загрузить этот игровой скрипт."));
+                    } else {
+                        LuaBehavior script(path,&draft);
+                        status->setText(tr("Player может загрузить этот модуль поведения."));
+                    }
                 } catch (const std::exception& failure) {
                     status->setText(QString::fromUtf8(failure.what()));
                 }
-            });
+            };
+            connect(gameplay,&QPushButton::clicked,this,[validate]{ validate(true); });
+            connect(behavior,&QPushButton::clicked,this,[validate]{ validate(false); });
         }
         return;
     }
@@ -70,17 +88,38 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
     }
 
     preview_=new QGraphicsScene(0,0,480,270,this);
-    auto* render=new QPushButton(tr("Обновить предпросмотр"),this);
+    auto* render=new QPushButton(this);
+    render->setObjectName("previewNovelFromCursor");
+    auto* cursorPlay=new QPushButton(tr("Играть с курсора"),this);
+    cursorPlay->setObjectName("playNovelFromCursor");
     auto* play=new QPushButton(tr("Запустить с метки…"),this);
     play->setObjectName("playNovelFromLabel");
     auto* view=new QGraphicsView(preview_,this);
     auto* split=new QSplitter(Qt::Vertical,this);
     split->addWidget(source_);
     split->addWidget(view);
-    layout->addWidget(render);
-    layout->addWidget(play);
+    auto* tools=new QHBoxLayout;
+    tools->addWidget(render);
+    tools->addWidget(cursorPlay);
+    tools->addWidget(play);
+    tools->addStretch();
+    layout->addLayout(tools);
     layout->addWidget(split,1);
-    connect(render,&QPushButton::clicked,this,[this]{ preview(); });
+    const auto refreshTools=[this,render,cursorPlay]{
+        const bool text=isTextNovel(source());
+        render->setText(text?tr("Кадр с курсора"):tr("Обновить предпросмотр"));
+        cursorPlay->setVisible(text);
+    };
+    connect(source_,&QPlainTextEdit::textChanged,this,refreshTools);
+    refreshTools();
+    const auto cursorLine=[this]{ return source_->textCursor().blockNumber()+1; };
+    connect(render,&QPushButton::clicked,this,[this,cursorLine]{
+        if (isTextNovel(source()) && previewNovelLine) previewNovelLine(cursorLine(),true);
+        else preview();
+    });
+    connect(cursorPlay,&QPushButton::clicked,this,[this,cursorLine]{
+        if (previewNovelLine) previewNovelLine(cursorLine(),false);
+    });
     connect(play,&QPushButton::clicked,this,[this]{ if (playNovel) playNovel(); });
     preview();
 }
@@ -102,25 +141,34 @@ UiEditor* AssetEditor::createUiView(const Project& project,const fs::path& fallb
     return view;
 }
 
-void AssetEditor::save() {
-    if (!dirty()) return;
+std::optional<AssetEditor::SaveDraft> AssetEditor::prepareSave() const {
+    if (!dirty()) return std::nullopt;
     if (readText(path)!=saved_) throw std::runtime_error("Asset was changed externally: "+path.string());
-    const auto data=source_->toPlainText().toUtf8();
+    auto text=source();
     if (path.extension()==".novel") {
-        const std::string_view text(data.constData(),data.size());
         if (isTextNovel(text)) compileNovel(text,path);
         else readLegacyNovel(text);
     } else if (path.extension()==".prefab") {
-        const auto prefab=Json::parse(data.constData());
+        const auto prefab=Json::parse(text);
         if (prefab.value("schema",0)!=1 || prefab.at("object").value("type",std::string{})!="Object")
             throw std::runtime_error("Invalid object prefab");
     } else if (path.extension()!=".rcss" && path.extension()!=".lua") {
-        interfaceElements(std::string_view(data.constData(),data.size()),path);
+        interfaceElements(text,path);
     }
-    writeText(path,std::string_view(data.constData(),data.size()));
-    saved_=readText(path);
-    source_->document()->setModified(false);
+    return SaveDraft{saved_,std::move(text)};
+}
+
+void AssetEditor::markSaved(std::string content) {
+    saved_=std::move(content);
+    source_->document()->setModified(source()!=saved_);
     if (changed) changed();
+}
+
+void AssetEditor::save() {
+    if (auto draft=prepareSave()) {
+        writeText(path,draft->after);
+        markSaved(std::move(draft->after));
+    }
 }
 
 void AssetEditor::preview() {
@@ -134,13 +182,26 @@ void AssetEditor::preview() {
     }
 }
 
+void AssetEditor::showNovelFrame(const fs::path& image) {
+    const QPixmap picture(QString::fromStdU16String(image.u16string()));
+    if (picture.isNull()) {
+        showNovelMessage(tr("Не удалось открыть кадр предпросмотра"));
+        return;
+    }
+    preview_->clear();
+    auto* frame=preview_->addPixmap(picture.scaled(480,270,Qt::KeepAspectRatio,Qt::SmoothTransformation));
+    frame->setPos((480-frame->boundingRect().width())*.5,(270-frame->boundingRect().height())*.5);
+}
+
+void AssetEditor::showNovelMessage(const QString& message) {
+    preview_->clear();
+    textAt(preview_,message.toStdString(),QRectF(8,8,464,254));
+}
+
 void AssetEditor::drawNovel() {
     const auto text=source();
     if (isTextNovel(text)) {
-        const auto program=compileNovel(text,path);
-        QStringList labels;
-        for (const auto& label:program.labels) labels << string(label);
-        textAt(preview_,tr("Метки: %1").arg(labels.join(", ")).toStdString(),QRectF(8,8,464,254));
+        showNovelMessage(tr("Выберите строку сценария и нажмите «Кадр с курсора»."));
         return;
     }
     const auto story=readLegacyNovel(text);

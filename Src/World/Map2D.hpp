@@ -14,6 +14,8 @@
 
 namespace cn {
 
+struct FrameProfile;
+
 struct TileAtlas {
     std::uint32_t first;
     int count, columns, width, height, spacing, margin;
@@ -102,6 +104,18 @@ struct MapFurniture {
     FurnitureKind kind=FurnitureKind::FloorObject;
 };
 
+struct MapProp {
+    SDL_FPoint position;
+    std::size_t obstacle;
+    std::optional<std::size_t> caster;
+};
+
+struct MapPropArtwork {
+    MapFurniture furniture;
+    std::vector<MapSprite> sprites;
+    bool castsShadow=false;
+};
+
 struct MapPlaceholder {
     SDL_FRect bounds;
     int layer;
@@ -134,6 +148,7 @@ struct Map2D {
     std::vector<TileLayer> back, front;
     std::vector<MapSprite> sprites;
     std::map<std::string, MapFurniture> furniture;
+    std::map<std::string, MapProp, std::less<>> props;
     std::vector<SDL_FRect> walls, wallCollision, obstacles, casters;
     std::vector<MapPlaceholder> placeholders;
     std::vector<MapDoor> doors;
@@ -161,6 +176,9 @@ bool combatSafeAt(const Map2D& map,SDL_FPoint position);
 SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
 MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);
 bool canWalk(const Map2D& map, SDL_FRect body);
+MapPropArtwork readMapProp(const Project& project,const Map2D& map,const Json& object);
+void addMapProp(Map2D& map,const std::string& id,SDL_FPoint position,MapPropArtwork artwork);
+void moveMapProp(Map2D& map,const std::string& id,SDL_FPoint position);
 float cameraOffset(float center, float frame, float world);
 SDL_FPoint cameraTargetPosition(const Map2D& map,const Json& object);
 
@@ -183,7 +201,8 @@ class MapRenderer {
 public:
     void draw(SDL_Renderer* renderer, const Map2D& map, MapViewport view, SDL_FPoint player,
               SDL_Point facing, bool lighting = true, float walkTime = 0.f,
-              std::span<const MapSprite> dynamicSprites = {},std::span<const SceneLight> playerLights = {});
+              std::span<const MapSprite> dynamicSprites = {},std::span<const SceneLight> playerLights = {},
+              FrameProfile* profile=nullptr);
     SDL_Texture* image(SDL_Renderer* renderer, const fs::path& path);
 
 private:

@@ -47,6 +47,50 @@ void checkInventory() {
     catch (const std::exception&) { refused=true; }
     require(refused,"A saved lamp in the head slot must be rejected");
 }
+
+void checkDocumentHistory(const cn::fs::path& directory) {
+    using namespace cn;
+    const auto leftFile=directory/"history-left.json";
+    const auto rightFile=directory/"history-right.json";
+    const Json initial={{"objects",Json::array()},{"map/tiles~sheet",{1,2,3,4,5,6}}};
+    writeJson(leftFile,initial);
+    writeJson(rightFile,initial);
+    Document left(leftFile), right(rightFile);
+    left.change([](Json& scene) {
+        auto& tiles=scene.at("map/tiles~sheet");
+        tiles.erase(tiles.begin()+1,tiles.begin()+3);
+        scene["edited"]=true;
+    });
+    auto normalized=left.data;
+    normalized["savedMapScope"]=false;
+    left.rebaseCurrent(normalized);
+    require(left.undo() && left.data==initial,"Undo must restore the splice and the pre-save representation");
+    require(left.redo() && left.data==normalized,"Redo must restore the saved representation");
+
+    auto linked=std::make_shared<Document::LinkedScenes>();
+    linked->ids={"left","right"};
+    auto nextLeft=left.data, nextRight=right.data;
+    nextLeft["linked"]=true;
+    nextRight["linked"]=true;
+    left.replace(std::move(nextLeft),linked);
+    right.replace(std::move(nextRight),linked);
+    for (int step=0;step<128;++step) right.change([&](Json& scene){ scene["counter"]=step; });
+    for (int step=0;step<128;++step) require(right.undo(),"Recent operations must remain available");
+    require(!left.undo() && !right.undo() && left.data.at("linked")==true && right.data.at("linked")==true,
+            "Eviction must discard the whole linked operation and preserve the applied result");
+
+    Document branchLeft(leftFile), branchRight(rightFile);
+    linked=std::make_shared<Document::LinkedScenes>();
+    linked->ids={"left","right"};
+    auto linkedEdit=initial;
+    linkedEdit["linked"]=true;
+    branchLeft.replace(linkedEdit,linked);
+    branchRight.replace(linkedEdit,linked);
+    require(branchLeft.undo() && branchRight.undo(),"Both documents should undo the original change");
+    branchLeft.change([](Json& scene){ scene["next"]=true; });
+    require(!branchRight.redo() && branchRight.data==initial,
+            "A divergent branch must expire the whole linked Redo");
+}
 }
 
 int main(int argc,char** argv) {
@@ -149,6 +193,7 @@ int main(int argc,char** argv) {
                     "Unknown interaction target missing-destination on radio (on_interaction)")!=std::string::npos,
                 "Project validation must identify the scene, object and event of a missing transition");
         cn::writeJson(interactionPath,interactionScene);
+        checkDocumentHistory(project.root()/".cnovels");
         cn::Document doc(project.scenePath("mansion"));
         doc.change([](cn::Json& data) {data["name"]="Edited";});
         require(doc.dirty(),"Changing a scene should mark it dirty");

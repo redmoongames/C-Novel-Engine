@@ -2,7 +2,7 @@
 #include "Studio/Qt/StudioTheme.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/SceneEditing.hpp"
-#include "Studio/SceneSave.hpp"
+#include "Studio/ProjectSaveJournal.hpp"
 
 #include <QApplication>
 #include <QLockFile>
@@ -24,6 +24,12 @@ namespace fs=cn::fs;
 constexpr int interrupted=73;
 constexpr auto targetMap="Assets/Maps/recovery-source.map";
 constexpr auto referringMap="Assets/Maps/recovery-referring.map";
+constexpr auto texture="Assets/Transactions/original.bin";
+constexpr auto movedTexture="Assets/Transactions/renamed.bin";
+constexpr auto obsolete="Assets/Transactions/obsolete.bin";
+constexpr auto editedUi="Assets/Transactions/main.ui";
+constexpr auto style="chapter.rcss";
+const std::string originalBytes{"\0\xff\xde",3};
 
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -34,7 +40,7 @@ fs::path recoveryDraft(const Project& project,const std::string& id) {
 }
 
 void interruptSave(const Project& project) {
-    auto lockPath=cn::studio::sceneSaveJournal(project);
+    auto lockPath=cn::studio::projectSaveJournalPath(project);
     lockPath.replace_extension(".lock");
     QLockFile lock(QString::fromStdU16String(lockPath.u16string()));
     lock.setStaleLockTime(0);
@@ -44,15 +50,15 @@ void interruptSave(const Project& project) {
     const auto plan=cn::studio::planSceneDeletion(project,"interactions",{"room"},
         [&](const std::string& id) -> const Json& { return scenes.at(id); });
     require(plan.scenes.size()==2,"Deleting the map must affect both scenes");
-    cn::studio::SceneSaveFiles files;
+    cn::studio::ProjectFileContents files;
     const cn::JsonWriter collect=[&](const fs::path& path,const Json& value){ files.emplace(path,value.dump(2)+'\n'); };
     for (const auto& [id,scene]:plan.scenes) {
         auto serialized=scene;
         cn::studio::saveSceneMapAssets(project,serialized,collect);
         collect(project.scenePath(id),serialized);
     }
-    cn::studio::stageSceneSave(project,files,{recoveryDraft(project,"interactions"),recoveryDraft(project,"mansion")});
-    cn::studio::finishSceneSave(project,[&](const fs::path& file,std::string_view contents){
+    cn::studio::stageLegacySceneSave(project,files,{recoveryDraft(project,"interactions"),recoveryDraft(project,"mansion")});
+    cn::studio::replayProjectSaveJournal(project,[&](const fs::path& file,std::string_view contents){
         cn::writeDurableText(file,contents);
         if (file==project.scenePath("interactions")) std::_Exit(interrupted);
     });
@@ -90,7 +96,7 @@ void recoveryWorkflow(const fs::path& starter) {
     if (writer.exitStatus()!=QProcess::NormalExit || writer.exitCode()!=interrupted)
         throw std::runtime_error("Writer did not reach the interruption point: "+writer.readAllStandardError().toStdString());
     require(!cn::findNode(cn::readJson(source).at("objects"),"room") && cn::readText(dependent)==before &&
-            fs::is_regular_file(cn::studio::sceneSaveJournal(project)),
+            fs::is_regular_file(cn::studio::projectSaveJournalPath(project)),
             "The first scene must reach disk while the second scene is still at its old revision");
     require(!project.validate().empty(),"The interrupted save must leave a real dangling map reference on disk");
 
@@ -102,7 +108,7 @@ void recoveryWorkflow(const fs::path& starter) {
         bool rejected=false;
         try { studio.openProject(project.manifest,"interactions"); }
         catch (const std::exception&) { rejected=true; }
-        require(rejected && cn::readJson(dependent)==external && fs::exists(cn::studio::sceneSaveJournal(project)),
+        require(rejected && cn::readJson(dependent)==external && fs::exists(cn::studio::projectSaveJournalPath(project)),
                 "Recovery must preserve an external file change and keep the pending journal");
     }
     cn::writeText(dependent,before);
@@ -116,7 +122,7 @@ void recoveryWorkflow(const fs::path& starter) {
             "Studio startup must replay the referring scene and its map asset");
     require(project.validate().empty() && fs::is_regular_file(project.asset(targetMap)) &&
             !fs::exists(recoveryDraft(project,"interactions")) && !fs::exists(recoveryDraft(project,"mansion")) &&
-            !fs::exists(cn::studio::sceneSaveJournal(project)),
+            !fs::exists(cn::studio::projectSaveJournalPath(project)),
             "Recovery must leave a valid project, retain the original map asset and clear saved drafts");
 
     auto* tree=restarted.findChild<QTreeWidget*>("sceneHierarchy");
@@ -127,7 +133,86 @@ void recoveryWorkflow(const fs::path& starter) {
         require(id!="room","Studio must load the committed scene instead of its pre-save draft");
         canvas=canvas || id=="hud";
     }
-    require(canvas && !cn::studio::finishSceneSave(project),"Canvas must survive and a second replay must be a no-op");
+    require(canvas && !cn::studio::replayProjectSaveJournal(project),"Canvas must survive and a second replay must be a no-op");
+}
+
+void interruptProjectSave(const Project& project) {
+    auto lockPath=cn::studio::projectSaveJournalPath(project);
+    lockPath.replace_extension(".lock");
+    QLockFile lock(QString::fromStdU16String(lockPath.u16string()));
+    lock.setStaleLockTime(0);
+    require(lock.tryLock(),"The writer must acquire the project save lock");
+
+    auto manifest=project.data;
+    manifest["name"]="Recovered Project Save";
+    cn::studio::ProjectSavePlan save;
+    save.writes.emplace(project.manifest,manifest.dump(2)+'\n');
+    save.writes.emplace(project.asset(editedUi),"<rml><body>Published UI</body></rml>");
+    save.writes.emplace(project.asset(style),"body { color: white; }\n");
+    save.revisions.emplace(project.asset(style),"body { color: black; }\n");
+    save.moves.push_back({project.asset(texture),project.asset(movedTexture)});
+    save.deletes.push_back(project.asset(obsolete));
+    save.drafts.push_back(recoveryDraft(project,"interactions"));
+    cn::studio::stageProjectSave(project,save);
+    cn::studio::replayProjectSaveJournal(project,[&](const fs::path& file,std::string_view contents){
+        cn::writeDurableText(file,contents);
+        if (file==project.asset(editedUi)) std::_Exit(interrupted);
+    });
+    throw std::runtime_error("The project writer must exit after publishing the first document");
+}
+
+void projectCommitWorkflow(const fs::path& starter) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Temporary project directory must be available");
+    const auto project=Project::create(fs::path(directory.path().toStdU16String()),"Interrupted Project Save",starter);
+    cn::writeText(project.asset(texture),originalBytes);
+    cn::writeText(project.asset(obsolete),originalBytes);
+    cn::writeText(project.asset(editedUi),"<rml><body>Original UI</body></rml>");
+    cn::writeText(project.asset(style),"body { color: black; }\n");
+    const auto initialDraft=Json{{"base","Staged draft"},{"scene",Json::object()}}.dump();
+    cn::writeText(recoveryDraft(project,"interactions"),initialDraft);
+    const auto manifest=cn::readText(project.manifest);
+    const auto journal=cn::studio::projectSaveJournalPath(project);
+
+    cn::studio::ProjectSavePlan invalid;
+    invalid.moves.push_back({project.asset(texture),project.root()/".cnovels"/"private.bin"});
+    bool rejected=false;
+    try { cn::studio::stageProjectSave(project,invalid); }
+    catch (const std::exception&) { rejected=true; }
+    require(rejected && !fs::exists(journal) && cn::readText(project.asset(texture))==originalBytes,
+            "An out-of-scope file operation must fail before staging");
+
+    QProcess writer;
+    writer.start(QCoreApplication::applicationFilePath(),
+        {"--interrupt-project",QString::fromStdU16String(project.manifest.u16string())});
+    require(writer.waitForStarted(3000) && writer.waitForFinished(5000),"The interrupted project writer must finish");
+    if (writer.exitStatus()!=QProcess::NormalExit || writer.exitCode()!=interrupted)
+        throw std::runtime_error("Project writer did not reach the interruption point: "+writer.readAllStandardError().toStdString());
+    require(cn::readJson(journal).at("schema")==2 &&
+            !fs::exists(project.asset(texture)) && cn::readText(project.asset(movedTexture))==originalBytes &&
+            !fs::exists(project.asset(obsolete)) && cn::readText(project.manifest)==manifest &&
+            cn::readText(project.asset(editedUi)).find("Published UI")!=std::string::npos,
+            "The move, deletion and first write must reach disk before the manifest");
+
+    cn::writeText(project.asset(movedTexture),"External asset revision");
+    rejected=false;
+    try { cn::studio::replayProjectSaveJournal(project); }
+    catch (const std::exception&) { rejected=true; }
+    require(rejected && fs::exists(journal) && cn::readText(project.asset(movedTexture))=="External asset revision" &&
+            cn::readText(project.manifest)==manifest && cn::readText(project.asset(style))=="body { color: black; }\n",
+            "A moved asset changed outside Studio must block all remaining writes");
+
+    cn::writeText(project.asset(movedTexture),originalBytes);
+    const auto newerDraft=Json{{"base","Newer draft"},{"scene",Json::object()}}.dump();
+    cn::writeText(recoveryDraft(project,"interactions"),newerDraft);
+    cn::studio::qt::StudioWindow restarted;
+    restarted.openProject(project.manifest,"interactions");
+    require(Project::open(project.manifest).name()=="Recovered Project Save" &&
+            cn::readText(project.asset(style))=="body { color: white; }\n" &&
+            cn::readText(project.asset(movedTexture))==originalBytes && !fs::exists(project.asset(obsolete)) &&
+            cn::readText(recoveryDraft(project,"interactions"))==newerDraft && !fs::exists(journal) &&
+            !cn::studio::replayProjectSaveJournal(project),
+            "Startup must finish the group, keep a newer draft, and make replay idempotent");
 }
 
 }
@@ -136,9 +221,11 @@ int main(int argc,char** argv) {
     QApplication app(argc,argv);
     try {
         if (argc==3 && std::string_view(argv[1])=="--interrupt") interruptSave(Project::open(argv[2]));
+        if (argc==3 && std::string_view(argv[1])=="--interrupt-project") interruptProjectSave(Project::open(argv[2]));
         if (argc!=2 || !SDL_Init(0)) return 1;
         cn::studio::qt::applyStudioTheme(app);
         recoveryWorkflow(argv[1]);
+        projectCommitWorkflow(argv[1]);
         SDL_Quit();
         return 0;
     } catch (const std::exception& error) {

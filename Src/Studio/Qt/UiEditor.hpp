@@ -33,7 +33,8 @@ public:
     UiEditor(const std::filesystem::path& file,const Project& project,const std::filesystem::path& font,
              QPlainTextEdit* source,QWidget* parent=nullptr,bool docked=false);
     void refresh();
-    void setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background);
+    void setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background,Json variables,
+                         std::optional<UiState> novel={});
     void setOwnerGizmo(std::string_view icon);
     void attachInspector(QStackedWidget& inspector);
     void showInspector(QStackedWidget& inspector);
@@ -81,9 +82,10 @@ private:
     void chooseUiLink(const QString& type,const QString& elementPath={});
 
     std::filesystem::path path_,root_,font_;
-    Json gameVariables_,translations_;
+    Json gameVariables_,sceneVariables_=Json::object(),translations_;
     ItemCatalog inventoryCatalog_;
     std::optional<Json> previewRpgVariables_;
+    std::optional<UiState> novelPreview_;
     std::string language_, projectName_;
     QPlainTextEdit* source_;
     QDomDocument markup_;

@@ -1,5 +1,5 @@
 #include "AI/LuaBehavior.hpp"
-#include "Player/CombatWorld.hpp"
+#include "Runtime/CombatWorld.hpp"
 #include "World/Navigation.hpp"
 
 #include <cmath>

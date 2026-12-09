@@ -29,7 +29,7 @@ constexpr int manifestRole=Qt::UserRole;
 constexpr int folderRole=Qt::UserRole+1;
 constexpr int editedRole=Qt::UserRole+2;
 
-enum class Symbol { Search, NewProject, OpenProject, Folder };
+enum class Symbol { Search, NewProject, OpenProject, Folder, Book };
 
 QPixmap glyph(Symbol symbol,const QColor& color,int size) {
     QPixmap pixmap(size*2,size*2);
@@ -57,6 +57,10 @@ QPixmap glyph(Symbol symbol,const QColor& color,int size) {
     case Symbol::Folder:
         painter.drawPolygon(QPolygonF{{3,6},{9,6},{11,8},{21,8},{21,19},{3,19}});
         painter.drawLine(QPointF(3,11),QPointF(21,11));
+        break;
+    case Symbol::Book:
+        painter.drawPolyline(QPolygonF{{12,6},{8,4},{3,4},{3,18},{8,18},{12,20},{16,18},{21,18},{21,4},{16,4},{12,6}});
+        painter.drawLine(QPointF(12,6),QPointF(12,20));
         break;
     }
     return pixmap;
@@ -379,6 +383,11 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
     actions->addWidget(create);
     actions->addWidget(browse);
     actions->addWidget(reveal);
+    actions->addSpacing(8);
+    actions->addWidget(label(tr("Учебные проекты"),"launcherSection",commands));
+    auto* visualNovel=commandCard(QStringLiteral("Visual Novel Test"),tr("Короткая визуальная новелла с выбором"),Symbol::Book,commands);
+    visualNovel->setObjectName("launcherVisualNovelTutorial");
+    actions->addWidget(visualNovel);
     actions->addStretch();
 
     const auto openSelection=[this]{
@@ -393,12 +402,14 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
     connect(create,&QPushButton::clicked,this,[this]{ if (onCreate) onCreate(); });
     connect(browse,&QPushButton::clicked,this,[this]{ if (onBrowse) onBrowse(); });
     connect(reveal,&QPushButton::clicked,this,[this]{ if (onRevealDirectory) onRevealDirectory(); });
+    connect(visualNovel,&QPushButton::clicked,this,[this]{ if (onOpenVisualNovelTutorial) onOpenVisualNovelTutorial(); });
 
     setTabOrder(search_,projects_);
     setTabOrder(projects_,open_);
     setTabOrder(open_,create);
     setTabOrder(create,browse);
     setTabOrder(browse,reveal);
+    setTabOrder(reveal,visualNovel);
     setFocusProxy(search_);
 }
 

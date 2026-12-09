@@ -1,4 +1,5 @@
 #include "Core/Combat.hpp"
+#include "Core/Gameplay.hpp"
 
 #include <algorithm>
 #include <array>
@@ -55,7 +56,10 @@ void validateCombatComponents(const Project& project,const Json& object) {
         if (object.value("type",std::string{})!="Object" || !part->is_object())
             throw std::runtime_error("Combat components belong to Object: "+std::string(key));
         part->value("enabled",true);
-        if (key=="script") checkFile(project,part->value("asset",std::string{}),".lua");
+        if (key=="script") {
+            scriptMode(*part);
+            checkFile(project,part->value("asset",std::string{}),".lua");
+        }
         else if (key=="spawner") {
             checkFile(project,part->value("asset",std::string{}),".prefab");
             checkNumber(*part,"radius",8,4096);

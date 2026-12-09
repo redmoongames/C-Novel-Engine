@@ -7,9 +7,11 @@
 #include "Studio/SceneEditing.hpp"
 #include "Studio/Qt/InteractionEditor.hpp"
 #include "Studio/Qt/SmartTileEditor.hpp"
+#include "Core/Gameplay.hpp"
 #include "Core/Inventory.hpp"
 #include "Core/Interface.hpp"
 #include "Core/MapInstance.hpp"
+#include "Core/Novel.hpp"
 #include "Core/SmartTile.hpp"
 
 #include <QColorDialog>
@@ -511,8 +513,17 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         return result;
     };
     std::vector<ObjectReferenceChoice> cameras,followTargets;
-    if (mechanic && selectedType=="TopDownMechanic" && mechanic->contains("children"))
-        cameras=referenceChoices(mechanic->at("children"),hasCameraComponent);
+    if (mechanic && selectedType=="TopDownMechanic") {
+        const auto& roots=document->data.at("objects");
+        if (mechanic->contains("children"))
+            cameras=referenceChoices(mechanic->at("children"),hasCameraComponent);
+        auto borrowed=referenceChoices(roots,[&](const Json& candidate){
+            return hasCameraComponent(candidate) &&
+                !topDownMechanic(roots,candidate.at("id").get_ref<const std::string&>()) &&
+                canUseMechanicMainCamera(roots,*mechanic,candidate);
+        });
+        cameras.insert(cameras.end(),borrowed.begin(),borrowed.end());
+    }
     if (detail && detail->contains("followObject")) {
         const auto& roots=document->data.at("objects");
         if (mechanic) {
@@ -630,7 +641,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.text(tr("Файл интерфейса"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
         form.button(tr("Сохранить Canvas как…"),[this,id=ids.front()]{ if (onStoreComponent) onStoreComponent(id); })->setObjectName("storeComponentAs");
     } else if (type=="TopDownMechanic" && !multiple) {
-        const auto* main=mechanic?mechanicMainCamera(*mechanic):nullptr;
+        const auto* main=mechanic?mechanicMainCamera(document->data.at("objects"),*mechanic):nullptr;
         form.reference(QStringLiteral("Main Camera"),"mainCamera",scenePath,
             string(node.value("mainCamera",main?main->at("id").get<std::string>():std::string{})),std::move(cameras));
         std::optional<double> x,y;
@@ -735,6 +746,15 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.flag(tr("Заблокирован"),"locked",common<bool>(selected,[](const auto& item){return item.value("editorLocked",false);}));
     }
     if (root) {
+        const auto music=node.value("music",Json::object());
+        const auto musicMode=music.value("mode",std::string{"continue"});
+        form.group(tr("Музыка сцены"),"music","music");
+        form.choose(tr("При входе"),"mode",{{tr("Продолжить"),"continue"},{tr("Сменить"),"replace"},
+                    {tr("Остановить"),"stop"}},musicMode);
+        if (musicMode!="stop")
+            form.text(musicMode=="continue"?tr("Трек при запуске сцены (WAV)"):tr("Трек (WAV)"),"asset",
+                      music.value("asset",std::string{}),Form::InputKind::Asset);
+        form.number(tr("Переход, сек"),"fadeSeconds",music.value("fadeSeconds",1.),0,maxMusicFadeSeconds,2);
         form.group(tr("Корни сцены"),"sceneRoots");
         form.button(tr("Добавить Top Down Mechanic"),[this]{ if (onAddSceneRoot) onAddSceneRoot(false); })
             ->setObjectName("addInspectorTopDownMechanic");
@@ -880,6 +900,8 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.flag(tr("Автозапуск"),"playOnAwake",audio.value("playOnAwake",false));
         form.flag(tr("По кругу"),"loop",audio.value("loop",false));
         form.number(tr("Громкость"),"volume",audio.value("volume",1.),0,1);
+        form.choose(tr("Шина"),"bus",{{QStringLiteral("SFX"),"sfx"},{QStringLiteral("UI"),"ui"}},
+                    audio.value("bus",std::string{"sfx"}));
         form.number(tr("Дальность, px"),"range",audio.value("range",0.),0,100000);
         const auto condition=audio.value("enabledWhen",Json{});
         form.choose(tr("Условие"),"enabledWhen",boolVariables(*project,*document,condition),condition);
@@ -897,8 +919,10 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         fields(data);
     };
     combatComponent("Script","script",[&](const Json& data) {
+        form.choose(tr("Режим"),"mode",{{tr("Игровой скрипт"),"gameplay"},{tr("Поведение противника"),"behavior"}},
+                    data.value("mode",std::string{"behavior"}));
         form.text(tr("Файл Lua"),"asset",data.value("asset",std::string{}),Form::InputKind::Script);
-        if (!node.contains("health"))
+        if (scriptMode(data)==ScriptMode::Behavior && !node.contains("health"))
             form.row(tr("Запуск"),new QLabel(tr("Модуль поведения запускается у актёров с Health."),body));
         if (data.value("asset","").empty())
             form.button(tr("Создать из шаблона…"),[this,id=ids.front()]{ if (onCreateLua) onCreateLua(id); });
@@ -980,7 +1004,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             const auto asset=node.value("asset",std::string{});
             if (fs::path(asset).extension()==".ui") {
                 try {
-                    const auto doc=uiDocument(project->asset(asset),UiRole::Rpg);
+                    const auto doc=uiDocument(project->asset(asset));
                     if (doc.version==2) {
                         const auto canvas=node.value("canvas",Json::object());
                         form.group(tr("Экземпляр Canvas"),"canvas");
@@ -1010,7 +1034,21 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         }
         if (type=="VisualNovel") {
             form.text(tr("Начальная метка"),"entry",node.value("entry",std::string{}));
-            form.text(tr("Canvas View"),"layout",node.value("layout",std::string{}),Form::InputKind::Asset);
+            Choices canvases{{tr("Из файла или по умолчанию"),""}};
+            const auto story=node.value("asset",std::string{});
+            if (!story.empty() && fs::is_regular_file(project->asset(story)) && isTextNovel(readText(project->asset(story)))) {
+                for (const auto& candidate:document->data.at("objects")) {
+                    const auto asset=candidate.value("asset",std::string{});
+                    if (sceneObjectType(candidate)!="Interface" || fs::path(asset).extension()!=".ui") continue;
+                    try {
+                        if (uiDocument(project->asset(asset)).version==2)
+                            canvases.emplace_back(string(objectEditorName(candidate)),candidate.at("id"));
+                    } catch (const std::exception&) {}
+                }
+                form.choose(tr("Canvas сцены"),"viewCanvas",canvases,node.value("viewCanvas",std::string{}));
+            }
+            if (node.value("viewCanvas",std::string{}).empty())
+                form.text(tr("Canvas View"),"layout",node.value("layout",std::string{}),Form::InputKind::Asset);
             form.flag(tr("Запуск при входе в сцену"),"autoplay",node.value("autoplay",false));
             form.choose(tr("Режим"),"mode",{{tr("Во весь экран"),"fullscreen"},{tr("Диалог с паузой"),"modal"},
                 {tr("Радио поверх игры"),"overlay"}},node.value("mode",std::string{"modal"}));
@@ -1067,7 +1105,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             const std::pair<const char*,Json> definitions[]={
                 {"sprite",Json::object()},{"collider",true},{"audioSource",Json::object()},
                 {"lightSource",{{"offsetX",8},{"offsetY",8},{"radius",56},{"intensity",.65},{"color","#FFDDA6"}}},
-                {"on_interaction",Json::array()},{"script",Json::object()},{"health",{{"max",2}}},
+                {"on_interaction",Json::array()},{"script",{{"mode","gameplay"}}},{"health",{{"max",2}}},
                 {"navigationAgent",Json::object()},{"attack",Json::object()},{"loot",Json::object()},{"spawner",Json::object()},{"wall",Json::object()}};
             const QStringList labels={"Sprite","Collider 2D","Audio Source","Light Source","Interaction","Script","Health","Navigation Agent","Attack","Loot","Spawner","Wall"};
             for (std::size_t i=0;i<std::size(definitions);++i) {

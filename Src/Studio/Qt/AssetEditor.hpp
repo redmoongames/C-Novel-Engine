@@ -4,6 +4,7 @@
 #include "UI/ResponsiveUi.hpp"
 
 #include <QWidget>
+#include <optional>
 
 class QGraphicsScene;
 class QPlainTextEdit;
@@ -17,16 +18,24 @@ public:
     AssetEditor(fs::path file,const Project& project,QWidget* parent=nullptr,fs::path fallbackFont={});
 
     const fs::path path;
+    struct SaveDraft {
+        std::string before,after;
+    };
     bool dirty() const;
     void save();
+    std::optional<SaveDraft> prepareSave() const;
+    void markSaved(std::string content);
     std::string source() const;
     bool canUndo() const;
     bool canRedo() const;
     void history(bool redo);
     void refreshUi();
     UiEditor* createUiView(const Project& project,const fs::path& fallbackFont,QWidget* parent);
+    void showNovelFrame(const fs::path& image);
+    void showNovelMessage(const QString& message);
     std::function<void()> changed;
     std::function<void()> playNovel;
+    std::function<void(int,bool)> previewNovelLine;
     std::function<UiSources()> sourceOverrides;
     std::function<void(const fs::path&)> openStyle;
 

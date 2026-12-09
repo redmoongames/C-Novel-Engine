@@ -181,14 +181,22 @@ void StudioWindow::storeComponentAs(std::string selection) {
     if (map) {
         saveMapAsset(*project_,*node);
         const auto stored=fs::exists(file)?readMapFile(*project_,relative):Json{};
-        auto resource=mapFileData(*node,document_->data,stored.is_null()?nullptr:&stored);
-        if (stored.is_null()) resource["assetId"]=newMapAssetId();
+        Json aliases;
+        auto resource=mapFileData(*node,document_->data,stored.is_null()?nullptr:&stored,&aliases);
+        if (stored.is_null()) {
+            const auto preserveId=node->value("mapFile","")==relative && node->contains("mapAssetId");
+            resource["assetId"]=preserveId?node->at("mapAssetId").get<std::string>():newMapAssetId();
+        }
         writeJson(file,resource);
         document_->change([&](Json& data) {
             auto& target=*findNode(data.at("objects"),selection);
             target["mapFile"]=relative;
             if (resource.contains("assetId")) target["mapAssetId"]=resource.at("assetId");
             else target.erase("mapAssetId");
+            target["mapObjectScope"]=target.value("mapObjectScope",false);
+            if (aliases.empty()) target.erase("mapObjectAliases");
+            else target["mapObjectAliases"]=std::move(aliases);
+            target.erase(mapFileDraftField);
             normalizeMapSource(target);
             target.erase("storageAsset");
         });
@@ -204,6 +212,9 @@ void StudioWindow::storeComponentAs(std::string selection) {
         saveSceneAssets(data,writeJson,&document_->savedData());
         writeJson(file,data);
         updateSceneFile(sceneId_,relative);
+        loadMapAssetDrafts(*project_,data);
+        document_->rebaseCurrent(std::move(data));
+        document_->retainExistingSelection();
         document_->bindSavedFile(file);
         clearDraft(sceneId_);
         refreshInspector();
@@ -286,9 +297,7 @@ void StudioWindow::importComponentFile(const fs::path& source) {
         if (type=="Map2D") {
             normalizeMapSource(node);
             node.erase("storageAsset");
-            node.erase("mapAssetId");
-            node.erase("mapObjectScope");
-            node["mapFile"]=nextMapFile(*project_,document_->data);
+            assignNewMapFile(*project_,document_->data,node);
         } else {
             auto file=importAssetFile(*project_,source,"Assets/Components",canvasSuffix);
             auto binding=file.lexically_relative(project_->root()).generic_string();
@@ -313,7 +322,7 @@ void StudioWindow::importComponentFile(const fs::path& source) {
         node={{"id",QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()},
               {"type",map?"Map2D":"Interface"},{"name",pathString(source.stem()).toStdString()},
               {"asset",file.lexically_relative(project_->root()).generic_string()}};
-        if (map) node["mapFile"]=nextMapFile(*project_,document_->data);
+        if (map) assignNewMapFile(*project_,document_->data,node);
     }
     const auto id=importSceneComponent(*project_,*document_,std::move(node),folders);
     document_->selectObject(id);

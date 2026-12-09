@@ -9,7 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://redmoonthebest.itch.io/c-novel-studio#download"><strong>Скачать превью 0.1.4 на itch.io ↓</strong></a>
+  <a href="https://redmoonthebest.itch.io/c-novel-studio#download"><strong>Скачать 0.2.0 на itch.io ↓</strong></a>
+  ·
+  <a href="https://github.com/redmoongames/C-Novel-Engine/releases/tag/v0.2.0">GitHub Releases</a>
   ·
   <a href="Documentation/Studio-Guide.md">Руководство</a>
   ·
@@ -47,13 +49,19 @@
 
 ## Скачать
 
-Все архивы превью **0.1.4** доступны на [странице загрузок itch.io](https://redmoonthebest.itch.io/c-novel-studio#download).
+Studio открывает карты, Canvas и текстовые новеллы в одном проекте. Учебные проекты показывают ветвление и сохранения в новелле, пошаговый бой на Lua, перемещение ящиков и установку баррикад на карте.
+
+Проверка проекта и экспорт используют общую диагностику. Play запускает снимок с черновиками. Установленная Studio для macOS arm64 экспортирует стандартные проекты встроенным Player и проверяет запуск игры перед публикацией пакета.
+
+Архив 0.2.0 рассчитан на Apple Silicon с macOS 27.2 или новее.
+
+[Заметки к выпуску](Documentation/Release-0.2.0.md) · [Загрузки itch.io](https://redmoonthebest.itch.io/c-novel-studio#download)
 
 | Платформа | Что запустить после распаковки |
 | --- | --- |
-| **macOS · Apple Silicon** | `C-Novel-Studio.app` |
-| **Windows · x64** | `C-Novel-Studio.exe` |
-| **Linux · x64 · Ubuntu 26.04** | `./C-Novel-Studio` из папки архива |
+| **macOS 27.2+ · Apple Silicon · 0.2.0** | `C-Novel-Studio.app` |
+| **Windows · x64 · 0.1.4** | `C-Novel-Studio.exe` |
+| **Linux · x64 · Ubuntu 26.04 · 0.1.4** | `./C-Novel-Studio` из папки архива |
 
 > [!WARNING]
 > Движок не тестировался на Windows и Linux. На этих платформах возможны ошибки и неожиданное поведение.
@@ -82,7 +90,7 @@ Tools/cnovels build "$HOME/Documents/C-Novel-Projects/Example" --platform macos
 Редактор использует C++20 и Qt Widgets, игровой рантайм — SDL3, а адаптивный интерфейс игры — RmlUi.
 
 ```sh
-brew install cmake ninja qtbase sdl3 sdl3_ttf freetype harfbuzz
+brew install cmake ninja python qtbase sdl3 sdl3_ttf libxml2 freetype harfbuzz pkgconf
 Tools/cnovels studio
 open "Output/Dist/C-Novel-Studio.app"
 ```

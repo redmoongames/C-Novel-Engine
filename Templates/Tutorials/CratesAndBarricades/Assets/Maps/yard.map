@@ -1,0 +1,31 @@
+{
+  "format": "cnovels-map",
+  "schema": 2,
+  "assetId": "8f0b77fd48cc44e98f49838515eb6104",
+  "object": {
+    "id": "yard-map",
+    "name": "Учебный двор",
+    "type": "Map2D",
+    "lighting": false,
+    "tileGrid": {
+      "tileSize": 16,
+      "width": 30,
+      "height": 17,
+      "floor": "#334553",
+      "walls": [
+        [0, 0, 30, 1], [0, 16, 30, 1], [0, 1, 1, 15], [29, 1, 1, 15],
+        [13, 3, 4, 3], [10, 11, 1, 2]
+      ]
+    },
+    "children": [
+      { "id": "crate", "name": "Ящик", "type": "Object", "x": 112, "y": 176, "collider": true,
+        "sprite": { "asset": "Assets/Art/crate.png", "width": 16, "height": 16 } },
+      { "id": "build-site", "name": "Место для баррикады", "type": "Object", "x": 224, "y": 96,
+        "sprite": { "asset": "Assets/Art/build-site.png", "width": 32, "height": 32, "placement": "floor-decor" } },
+      { "id": "patrol", "name": "Патруль", "type": "Object", "x": 72, "y": 108,
+        "sprite": { "asset": "Assets/Art/patrol.png", "width": 16, "height": 16 },
+        "health": { "max": 8 }, "navigationAgent": { "speed": 45, "patrol": 320, "footprint": 8 },
+        "script": { "asset": "Assets/Scripts/patrol.lua" } }
+    ]
+  }
+}

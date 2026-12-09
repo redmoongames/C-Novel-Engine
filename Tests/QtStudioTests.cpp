@@ -20,6 +20,7 @@
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QContextMenuEvent>
 #include <QAbstractButton>
 #include <QComboBox>
@@ -35,6 +36,8 @@
 #include <QLabel>
 #include <QStatusBar>
 #include <QPlainTextEdit>
+#include <QTextBlock>
+#include <QTextLayout>
 #include <QPainter>
 #include <QRawFont>
 #include <QCheckBox>
@@ -44,6 +47,7 @@
 #include <QDir>
 #include <QGraphicsView>
 #include <QGraphicsScene>
+#include <QGraphicsPixmapItem>
 #include <QHeaderView>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -75,6 +79,19 @@ namespace fs=std::filesystem;
 
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+fs::path activePlaySnapshot(const cn::Project& project) {
+    fs::path result;
+    for (const auto& entry:fs::directory_iterator(project.root()/".cnovels/QtPlaytest")) {
+        if (!entry.is_directory()) continue;
+        const auto candidate=entry.path()/"Project";
+        if (!fs::is_regular_file(candidate/project.manifest.filename())) continue;
+        require(result.empty(),"Play must use a single project snapshot");
+        result=candidate;
+    }
+    require(!result.empty(),"Play must stage a project snapshot");
+    return result;
 }
 
 QPointF inspectorPosition(QWidget& studio) {
@@ -672,6 +689,11 @@ void workflow(const fs::path& starter,const fs::path& font) {
         return state;
     };
     const auto first=waitForState([](const Json& state){ return state.at("frame")>0; },"Player must open the selected scene");
+    auto expectedDraft=cn::readJson(scene);
+    (*cn::findNode(expectedDraft.at("objects"),"camera"))["width"]=504.0;
+    const auto stagedScene=activePlaySnapshot(project)/scene.lexically_relative(project.root());
+    require(cn::readText(stagedScene)==expectedDraft.dump(2)+'\n',
+            "The staged scene must contain exactly the camera draft in authoring format");
     auto* game=studio.findChild<QWidget*>("studioGameView");
     require(game && game->isVisible(),"Play must switch to the embedded Game tab");
     require(QTest::qWaitFor([&]{return game->property("hasFrame").toBool();},3000),
@@ -1026,6 +1048,57 @@ MapCanvas* sceneCanvas(StudioWindow& studio,std::string_view id) {
     throw std::runtime_error("Scene canvas is missing");
 }
 
+void projectAudioWorkflow(const fs::path& starter) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Audio settings need a temporary project");
+    const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Audio Settings Test",starter);
+    StudioWindow studio;
+    studio.openProject(project.manifest,"medical-ward");
+    studio.show();
+    QCoreApplication::processEvents();
+    auto* action=studio.findChild<QAction*>("projectAudio");
+    require(action && action->isEnabled(),"An open project must offer audio settings");
+    bool edited=false;
+    QTimer::singleShot(0,&studio,[&]{
+        auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* volume=dialog->findChild<QSpinBox*>("projectAudio.music");
+        if (volume && volume->value()==100) {
+            volume->setValue(37);
+            edited=true;
+        }
+        dialog->accept();
+    });
+    action->trigger();
+    require(edited && cn::readJson(project.manifest).at("audio").at("buses").at("music")==.37,
+            "The project mixer must save the Music bus volume");
+
+    auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+    auto* root=tree?hierarchyItem(*tree,"scene"):nullptr;
+    require(root,"The hierarchy must display the scene root");
+    tree->setCurrentItem(root);
+    QCoreApplication::processEvents();
+    auto* mode=studio.findChild<QComboBox*>("inspector.music.mode");
+    require(mode && mode->currentIndex()==0,"Scene root must default to continuing music");
+    mode->setCurrentIndex(1);
+    QMetaObject::invokeMethod(mode,"activated",Qt::DirectConnection,Q_ARG(int,1));
+    QCoreApplication::processEvents();
+    auto* track=studio.findChild<QLineEdit*>("inspector.music.asset");
+    require(track,"Scene root must let the author select a replacement WAV");
+    track->setText("Assets/Audio/medical-radio.wav");
+    track->setModified(true);
+    QMetaObject::invokeMethod(track,"editingFinished",Qt::DirectConnection);
+    QCoreApplication::processEvents();
+    auto* fade=studio.findChild<QDoubleSpinBox*>("inspector.music.fadeSeconds");
+    require(fade,"Scene root must expose fade duration");
+    fade->setValue(.75);
+    QMetaObject::invokeMethod(fade,"editingFinished",Qt::DirectConnection);
+    studio.findChild<QAction*>("saveScene")->trigger();
+    const auto music=cn::readJson(project.scenePath("medical-ward")).at("music");
+    require(music.at("mode")=="replace" && music.at("asset")=="Assets/Audio/medical-radio.wav" && music.at("fadeSeconds")==.75,
+            "Saving a scene must preserve its selected music and fade");
+}
+
 void sceneOriginWorkflow(const fs::path& starter) {
     QTemporaryDir directory;
     require(directory.isValid(),"Temporary scene project directory must be available");
@@ -1345,6 +1418,10 @@ void deleteMapAfterFirstClick(const fs::path& starter) {
 
     auto* focused=QApplication::focusWidget();
     require(focused,"The workspace must retain a keyboard target");
+    QTimer::singleShot(0,&studio,[] {
+        auto* confirm=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (confirm && confirm->objectName()=="deleteSceneReferences") confirm->button(QMessageBox::Yes)->click();
+    });
     QTest::keyClick(focused,Qt::Key_Delete);
     require(!hierarchyItem(*tree,"room") && hierarchyItem(*tree,"hud"),
             "Delete after the first click must remove Map 2D and keep Canvas");
@@ -1383,6 +1460,107 @@ void hierarchyAction(QTreeWidget& tree,const std::string& target,const char* com
     QTest::qWait(10);
 }
 
+void mechanicCameraOwnership() {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Camera ownership needs a temporary project");
+    const auto root=fs::path(directory.path().toStdU16String());
+    const auto manifest=root/"project.cnproj";
+    const auto sceneFile=root/"camera.scene";
+    cn::writeJson(manifest,{{"schema",1},{"name","Mechanic Cameras"},{"runtime","cnovels"},
+        {"startup",{{"scene","camera"}}},{"scenes",{{"camera","camera.scene"}}}});
+    const auto camera=[](const char* id,const char* name) {
+        return Json{{"id",id},{"name",name},{"type","Object"},{"camera",{{"width",640},{"height",360}}}};
+    };
+    const auto mechanic=[](const char* id,const char* map) {
+        return cn::studio::makeTopDownMechanic(id,cn::studio::newEditableMapAsset(map).at("object"),16);
+    };
+    cn::writeJson(sceneFile,{{"schema",1},{"id","camera"},{"name","Mechanic Cameras"},{"objects",Json::array({
+        mechanic("borrower","borrower-map"),mechanic("owner","owner-map"),camera("scene-camera","Root Camera"),
+        {{"id","rig"},{"name","Rig"},{"type","Group"},{"children",Json::array({camera("rig-camera","Shared Camera")})}}
+    })}});
+
+    StudioWindow studio;
+    studio.openProject(manifest);
+    studio.show();
+    auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+    auto* inspector=studio.findChild<QScrollArea*>("studioInspector");
+    const auto item=[&](const std::string& id){ return hierarchyItem(*tree,id); };
+    const auto mainCamera=[&] {
+        return inspector->widget()->findChild<QLineEdit*>("inspector..mainCamera");
+    };
+    tree->setCurrentItem(item("borrower"));
+    auto* picker=inspector->widget()->findChild<QToolButton*>("inspector..mainCamera.pick");
+    require(picker && mainCamera() && mainCamera()->text()=="Camera","The mechanic initially uses its owned child");
+    bool picked=false;
+    QTimer::singleShot(0,&studio,[&]{
+        auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* search=dialog->findChild<QLineEdit*>("objectReferenceSearch");
+        auto* results=dialog->findChild<QListWidget*>("objectReferenceResults");
+        auto* confirm=dialog->findChild<QPushButton*>("objectReferenceAdd");
+        if (search && results && confirm) {
+            search->setText("Root Camera");
+            const auto rootCameraOffered=results->count()==1;
+            search->setText("Rig / Shared Camera");
+            if (rootCameraOffered && results->count()==1 && confirm->isEnabled()) {
+                picked=true;
+                confirm->click();
+                return;
+            }
+        }
+        dialog->reject();
+    });
+    picker->click();
+    require(picked && mainCamera() && mainCamera()->text()=="Rig / Shared Camera" &&
+            item("rig-camera") && item("rig-camera")->parent()==item("rig"),
+            "The picker offers root and grouped cameras and borrowing preserves the camera's parent");
+    studio.findChild<QAction*>("saveScene")->trigger();
+    const auto saved=cn::readJson(sceneFile);
+    const auto* borrower=cn::findNode(saved.at("objects"),"borrower");
+    require(borrower && borrower->at("mainCamera")=="rig-camera" && borrower->at("children").size()==4 &&
+            !cn::findNode(borrower->at("children"),"rig-camera"),
+            "The scene persists only a reference to the borrowed camera");
+
+    auto* undo=studio.findChild<QAction*>("undoScene");
+    auto* redo=studio.findChild<QAction*>("redoScene");
+    const auto verifyDeletion=[&](const std::string& id,const QString& previousCamera) {
+        QTimer::singleShot(0,&studio,[] {
+            auto* dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (dialog && dialog->objectName()=="deleteSceneReferences") dialog->button(QMessageBox::Yes)->click();
+        });
+        hierarchyAction(*tree,id,"deleteSceneObjects");
+        const auto verifyRemoved=[&]{
+            require(!item(id) && !item(id+"/camera") && item("scene-camera") && item("rig-camera"),
+                    "Deleting a mechanic removes its owned camera and keeps scene cameras");
+        };
+        verifyRemoved();
+        undo->trigger();
+        require(item(id) && item(id+"/camera") && item("rig-camera") && item("rig-camera")->parent()==item("rig"),
+                "Undo restores the mechanic and its own children");
+        tree->setCurrentItem(item(id));
+        require(mainCamera() && mainCamera()->text()==previousCamera,"Undo restores the original Main Camera role");
+        redo->trigger();
+        verifyRemoved();
+        undo->trigger();
+    };
+    verifyDeletion("borrower","Rig / Shared Camera");
+    verifyDeletion("owner","Camera");
+    hierarchyAction(*tree,"rig-camera","deleteSceneObjects");
+    tree->setCurrentItem(item("borrower"));
+    require(!item("rig-camera") && mainCamera() && mainCamera()->text().isEmpty(),
+            "Deleting the borrowed camera clears the surviving mechanic's reference");
+    undo->trigger();
+    tree->setCurrentItem(item("borrower"));
+    require(item("rig-camera") && mainCamera() && mainCamera()->text()=="Rig / Shared Camera",
+            "Undo restores both the borrowed camera and the link to it");
+    redo->trigger();
+    tree->setCurrentItem(item("borrower"));
+    require(!item("rig-camera") && mainCamera() && mainCamera()->text().isEmpty(),
+            "Redo removes the camera and its reference together");
+    undo->trigger();
+    require(studio.close(),"Undoing the removal checks leaves the saved project clean");
+}
+
 void deleteMapWithReferences(const fs::path& starter) {
     QTemporaryDir directory;
     require(directory.isValid(),"Temporary project directory must be available");
@@ -1417,6 +1595,16 @@ void deleteMapWithReferences(const fs::path& starter) {
                 unrelated,{{"type","load_scene"},{"target","interactions"},{"map","room"},{"spawn","dock"}}
             })}}
         })}};
+    constexpr auto linkUi="Assets/UI/map-links.ui";
+    constexpr auto linkNovel="Assets/Novels/map-links.novel";
+    const auto novelFile=project.asset(linkNovel);
+    const std::string novelSource="label start:\n    \"Go to the map.\"\n    load_scene \"interactions\"\n";
+    cn::writeText(project.asset(linkUi),
+        "<rml version=\"2\" role=\"rpg\"><head></head><body>"
+        "<button id=\"go\" data-action=\"load_scene interactions\">Go</button></body></rml>");
+    cn::writeText(novelFile,novelSource);
+    dependent["objects"].push_back({{"id","links-ui"},{"type","Interface"},{"asset",linkUi}});
+    dependent["objects"].push_back({{"id","links-story"},{"type","VisualNovel"},{"asset",linkNovel},{"mode","fullscreen"}});
     cn::writeJson(sourcePath,source);
     cn::writeJson(dependentPath,dependent);
 
@@ -1445,10 +1633,17 @@ void deleteMapWithReferences(const fs::path& starter) {
     };
     const auto document=[&](const char* id){ return agent({{"action","document"},{"scene",id}}).at("document"); };
     const auto plan=preview();
+    const auto& references=plan.at("references");
+    const auto tracksDefault=[&](const char* file) {
+        return std::ranges::any_of(references,[&](const Json& edge) {
+            return edge.value("file","")==file && edge.value("effect","")=="use_default_map" && edge.at("target")=="room";
+        });
+    };
     require(plan.at("ok")==true && plan.at("applied")==false &&
             plan.at("affectedScenes")==Json::array({"interactions","mansion"}) &&
-            plan.at("references").size()==5 && hierarchyItem(*tree,"room"),
-            "Agent preview must report the default map, the background fields and the transition in the closed scene");
+            std::ranges::count_if(references,[](const Json& edge){ return !edge.contains("file"); })==5 &&
+            tracksDefault(linkUi) && tracksDefault(linkNovel) && hierarchyItem(*tree,"room"),
+            "Agent preview must report the default map, background and links from the closed scene, Canvas and novel");
     dependent["name"]="Changed on disk";
     cn::writeJson(dependentPath,dependent);
     const auto stale=apply(plan);
@@ -1503,10 +1698,40 @@ void deleteMapWithReferences(const fs::path& starter) {
     const auto accepted=apply(preview());
     require(accepted.at("ok")==true && accepted.at("applied")==true && !hierarchyItem(*tree,"room"),
             "Confirmed Agent deletion must run the same operation");
-    require(agent({{"action","save"},{"scene","interactions"}}).at("ok")==true &&
+    auto* browser=studio.findChild<QTreeView*>("projectAssets");
+    require(browser,"Studio must expose the project assets");
+    const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
+    const auto novels=QString::fromStdU16String(novelFile.parent_path().u16string());
+    require(model && QTest::qWaitFor([&]{ return model->index(novels).isValid(); },3000),
+            "The Assets view must list the Novels folder");
+    browser->expand(model->index(novels));
+    auto* menu=assetMenu(*browser,novelFile);
+    auto* open=menu?menu->findChild<QAction*>("openProjectAsset"):nullptr;
+    require(open,"The dependent novel must be editable");
+    menu->close();
+    open->trigger();
+    cn::studio::qt::AssetEditor* novelEditor=nullptr;
+    for (auto* editor:studio.findChildren<QWidget*>("assetEditor")) {
+        auto* asset=dynamic_cast<cn::studio::qt::AssetEditor*>(editor);
+        if (asset && asset->path==novelFile) novelEditor=asset;
+    }
+    auto* novelText=novelEditor?novelEditor->findChild<QPlainTextEdit*>("assetSource"):nullptr;
+    auto* saveAll=studio.findChild<QAction*>("saveAll");
+    require(novelText && saveAll,"Save All must include the open novel");
+    novelText->moveCursor(QTextCursor::End);
+    novelText->insertPlainText("\nlabel bad:\n    unknown-statement\n");
+    saveAll->trigger();
+    require(cn::readJson(dependentPath)==dependent && cn::readJson(sourcePath)==source && cn::readText(novelFile)==novelSource,
+            "Save All must leave both scenes and the novel untouched when one draft is invalid");
+    novelText->undo();
+    novelText->moveCursor(QTextCursor::End);
+    novelText->insertPlainText("\n# Saved together with the linked scene edits.\n");
+    const auto savedNovel=novelText->toPlainText().toStdString();
+    saveAll->trigger();
+    require(!novelEditor->dirty() && cn::readText(novelFile)==savedNovel &&
             cn::readJson(dependentPath)==cleared && cn::readJson(sourcePath)==withoutMap &&
             cn::readJson(project.asset(mapFile))==mapAsset && project.validate().empty(),
-            "A mapless mechanic must save as a valid scene and leave the map asset intact");
+            "Save All must commit the linked scenes and novel while preserving the map asset");
     require(agent({{"action","undo"},{"scene","interactions"}}).at("ok")==true &&
             document("mansion")==dependent && document("interactions")==restored,
             "One Agent Undo after saving must restore the map and all links in the drafts");
@@ -1537,8 +1762,9 @@ void deleteMapWithReferences(const fs::path& starter) {
             "The deletion must still be undoable after undoing the attachment");
 
     const auto replacementReview=review("replaceMapReferences",QMessageBox::Yes,[&]{ setBinding("room"); });
-    require(replacementReview.contains("backgroundSpawn") && replacementReview.contains("on_enter[1].spawn"),
-            "Replacement must report points that are missing in the new map");
+    require(replacementReview.contains("backgroundSpawn") && replacementReview.contains("on_enter[1].spawn") &&
+            replacementReview.contains(linkUi) && replacementReview.contains(linkNovel),
+            "Replacement must report missing spawns and both assets that use the default map");
     auto rebound=document("interactions");
     auto* replaced=cn::findNode(rebound.at("objects"),"room");
     require(replaced && replaced->at("mapFile")==alternative && rebound.at("defaultMap")=="room",
@@ -1933,6 +2159,14 @@ void novelDraftWorkflow(const fs::path& starter,const fs::path& font) {
     auto* source=editor?editor->findChild<QPlainTextEdit*>("assetSource"):nullptr;
     require(source && play,"The novel editor must expose Play from label");
     source->moveCursor(QTextCursor::End);
+    const auto invalidLine=source->textCursor().blockNumber()+3;
+    source->insertPlainText("\nlabel bad_draft:\n    invalid-directive\n");
+    studio.findChild<QAction*>("playScene")->trigger();
+    const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+    require(console && console->toPlainText().contains(QString("[novel.invalid] Assets/Novels/medical.novel:%1:").arg(invalidLine)) &&
+            cn::readText(script)==original,"Play must report a novel draft error at its project path and leave the saved source intact");
+    source->undo();
+    source->moveCursor(QTextCursor::End);
     source->insertPlainText("\nlabel only_in_draft:\n    \"This line has not been saved.\"\n    return\n");
     bool choseLabel=false;
     QTimer chooser;
@@ -1962,6 +2196,8 @@ void novelDraftWorkflow(const fs::path& starter,const fs::path& font) {
         const auto state=cn::readJson(stateFile);
         return state.value("novelText","")=="This line has not been saved." && state.value("novelBlock","")=="only_in_draft";
     },3500),"Studio must launch the actual Player at the selected unsaved label");
+    require(cn::readText(activePlaySnapshot(project)/script.lexically_relative(project.root()))==source->toPlainText().toStdString(),
+            "The staged novel must preserve the editor draft byte for byte");
     require(source->document()->isModified() && cn::readText(script)==original,
             "Play must keep both the draft and the file on disk intact");
     auto* stop=studio.findChild<QAction*>("stopPlayer");
@@ -2315,6 +2551,7 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         undoSize->trigger();
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,firstMapId));
         auto legacy=firstMap;
+        legacy.erase("assetId");
         auto& legacyLayer=legacy["object"]["children"].front();
         legacyLayer["type"]="TileMap2D";
         legacyLayer["tileLayer"].erase("orderInLayers");
@@ -2540,9 +2777,12 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         studio.findChild<QAction*>("saveScene")->trigger();
         const auto saved=cn::readJson(sceneFile);
         const auto* map=cn::findMap2D(saved.at("objects"),mapId);
-        require(map&&map->at("mapFile")==second&&!map->contains("children")&&
-                cn::sceneMap(saved)->at("id")==cn::sceneMap(original)->at("id"),
-                "Scene save should store the map reference without duplicating its hierarchy");
+        if (!map || map->at("mapFile")!=second || map->contains("children") ||
+            cn::sceneMap(saved)->at("id")!=cn::sceneMap(original)->at("id")) {
+            const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+            throw std::runtime_error("Scene save should store the map reference without duplicating its hierarchy\n"+
+                                     (console?console->toPlainText().right(2000).toStdString():std::string{}));
+        }
         const auto stored=cn::readMapFile(project,second).at("object");
         const auto resized=cn::loadMap2D(project,stored);
         require(resized.columns==36 && resized.rows==28,"Saving stores the final map dimensions in its asset");
@@ -2669,7 +2909,11 @@ void componentFilesWorkflow(const fs::path& starter) {
             QMetaObject::invokeMethod(dialog,"accept");
         });
         invoke();
-        require(fs::is_regular_file(file),"Save As must write the chosen project asset");
+        if (!fs::is_regular_file(file)) {
+            const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+            throw std::runtime_error("Save As did not write "+file.filename().string()+
+                                     (console?"\n"+console->toPlainText().right(2000).toStdString():std::string{}));
+        }
     };
     const auto savedMap=project.asset("Assets/Map/Test.map");
     tree->setCurrentItem(tree->topLevelItem(0));
@@ -2679,6 +2923,7 @@ void componentFilesWorkflow(const fs::path& starter) {
             "Map Save As must write a single map with its complete grid and hierarchy");
 
     auto alternative=cn::readMapFile(project,"Assets/Map/Test.map");
+    alternative["assetId"]=cn::studio::newMapAssetId();
     alternative["object"]["children"].push_back({{"id","from-map-file"},{"type","Object"},{"name","Object from the map file"}});
     cn::writeJson(project.asset("Assets/Map/Alternative.map"),alternative);
     tree->setCurrentItem(hierarchyItem(*tree,owner));
@@ -2777,8 +3022,8 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     const auto catalog=assetCatalog(packages,{});
     const std::set<std::string> fontTitles{"Not Jam Novel 16","Not Jam Laika 14","Vyaz Pixel","Tiny5",
                                            "Departure Mono","Press Start 2P","Bone Pixel"};
-    require(catalog.errors.empty() && catalog.packages.size()==4+fontTitles.size(),
-            "Studio should ship the four Locked packs and seven readable font packs");
+    require(catalog.errors.empty() && catalog.packages.size()==6+fontTitles.size(),
+            "Studio should ship the five Locked packs and seven readable font packs");
     const auto before=cn::readText(project.manifest);
 
     {
@@ -2862,6 +3107,29 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
             require(fonts==1,"Each font package must import exactly one project font");
             require(cn::readText(destination/"LICENSE.txt")==cn::readText(package.directory/"LICENSE.txt"),
                     "The author license must accompany the imported font");
+        }
+        if (package.publisher=="Redmoon-Games" && package.id=="Locked-Expressions") {
+            require(package.itemCount==40,"The dialogue expressions package must advertise 40 sprites");
+            for (const auto* character : {"hoshi","alpina","mari","redmoon"}) {
+                unsigned poses=0;
+                for (const auto& entry : fs::directory_iterator(destination/"Dialogues"/character/"poses")) {
+                    if (entry.path().extension()!=".png") continue;
+                    const QImage sprite(QString::fromStdU16String(entry.path().u16string()));
+                    require(sprite.size()==QSize(256,256) && sprite.hasAlphaChannel() && qAlpha(sprite.pixel(0,0))==0,
+                            "Each imported dialogue pose must have a transparent 256x256 canvas");
+                    ++poses;
+                }
+                require(poses==10,"The package must import ten poses for each character");
+            }
+        }
+        if (package.publisher=="Redmoon-Games" && package.id=="Locked-Novel-Portraits") {
+            require(package.itemCount==5,"The visual novel portrait package must advertise five images");
+            for (const auto* file:{"hoshi/neutral.png","hoshi/startled.png","alpina/neutral.png",
+                                  "mari/neutral.png","redmoon/neutral.png"}) {
+                const QImage portrait(QString::fromStdU16String((destination/"Portraits"/file).u16string()));
+                require(portrait.size()==QSize(768,768) && portrait.hasAlphaChannel() && qAlpha(portrait.pixel(0,0))==0,
+                        "Each visual novel portrait must import as a square transparent PNG");
+            }
         }
         const auto userFile=destination/"My-Notes.txt";
         cn::writeText(userFile,"author edits");
@@ -3025,6 +3293,631 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
             "An import that fails after copying content must not expose a partial package");
 }
 
+void frameProfilerWorkflow(const fs::path& starter,const fs::path& font) {
+    using namespace cn::studio::qt;
+    QTemporaryDir directory;
+    require(directory.isValid(),"A temporary directory is required for profiling");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,directory.filePath("Settings"));
+    const auto root=fs::path(directory.path().toStdU16String());
+    const auto project=cn::Project::create(root,"Frame Profiler Test",starter);
+    const auto fontTarget=project.asset("Assets/Fonts/Montserrat-Regular.ttf");
+    fs::create_directories(fontTarget.parent_path());
+    if (!fs::exists(fontTarget)) fs::copy_file(font,fontTarget);
+
+    const auto scenePath=project.scenePath("medical-ward");
+    auto scene=cn::readJson(scenePath);
+    auto* hud=cn::findNode(scene.at("objects"),"hud");
+    require(hud,"The medical ward must have a HUD");
+    (*hud)["asset"]="Assets/UI/hud.ui";
+    cn::writeJson(scenePath,scene);
+
+    StudioWindow studio(root);
+    studio.openProject(project.manifest,"medical-ward");
+    studio.show();
+    auto* play=studio.findChild<QAction*>("playScene");
+    auto* stop=studio.findChild<QAction*>("stopPlayer");
+    auto* open=studio.findChild<QAction*>("openFrameProfiler");
+    auto* game=studio.findChild<QWidget*>("studioGameView");
+    require(play && stop && open && game,"Studio must expose Play and the frame profiler");
+    const auto wait=[](auto ready,int timeout) {
+        QEventLoop loop;
+        QTimer poll;
+        QObject::connect(&poll,&QTimer::timeout,&loop,[&]{
+            if (ready()) loop.quit();
+        });
+        poll.start(15);
+        QTimer::singleShot(timeout,&loop,&QEventLoop::quit);
+        if (!ready()) loop.exec();
+        return ready();
+    };
+    play->trigger();
+    require(wait([&]{ return game->property("hasFrame").toBool(); },4000),
+            "The lit medical ward must render in Game View");
+    open->trigger();
+    auto* panel=studio.findChild<QDialog*>("frameProfiler");
+    require(panel && panel->isVisible(),"The frame profiler dialog must open");
+    auto* record=panel->findChild<QPushButton*>("recordFrameProfile");
+    auto* save=panel->findChild<QPushButton*>("saveFrameProfile");
+    auto* load=panel->findChild<QPushButton*>("openFrameProfile");
+    auto* graph=panel->findChild<QWidget*>("profilerFrameGraph");
+    auto* peak=panel->findChild<QPushButton*>("selectProfilePeak");
+    auto* timings=panel->findChild<QTableWidget*>("frameProfileTimings");
+    require(record && save && load && graph && peak && timings && record->isEnabled(),
+            "Game View must enable frame recording");
+    record->click();
+    require(!record->isEnabled() && wait([&]{ return save->isEnabled(); },10000),
+            "Studio must receive the completed Game View recording");
+
+    const auto fileDialog=[&](const fs::path& file,QPushButton* button) {
+        QTimer::singleShot(0,panel,[&]{
+            auto* dialog=qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            dialog->setDirectory(QString::fromStdU16String(file.parent_path().u16string()));
+            dialog->selectFile(QString::fromStdU16String(file.filename().u16string()));
+            QMetaObject::invokeMethod(dialog,"accept");
+        });
+        button->click();
+    };
+    const auto embeddedPath=root/"game-view.json";
+    fileDialog(embeddedPath,save);
+    const auto embedded=cn::readJson(embeddedPath);
+    const auto& frames=embedded.at("frames");
+    require(embedded.at("source")=="game-view" && embedded.at("scene")=="medical-ward" && frames.size()>1,
+            "Studio must save a multi-frame Game View recording for the selected scene");
+    const auto measured=[](const Json& frame) {
+        return frame.at("lightingMs").get<double>()>0. && frame.at("lights").get<int>()>0 &&
+               frame.at("lightDrawMs").get<double>()>0. && frame.at("lightCompositeMs").get<double>()>0. &&
+               frame.at("rmlLayoutMs").get<double>()>0. && frame.at("rmlRenderMs").get<double>()>0.;
+    };
+    require(std::ranges::any_of(frames,[&](const Json& frame) {
+        return measured(frame) && frame.at("previewBytes").get<int>()>0 &&
+               frame.at("readbackMs").get<double>()>0. && frame.at("encodeMs").get<double>()>0. &&
+               frame.at("writeMs").get<double>()>0. && frame.value("decodeMs",0.)>0. &&
+               frame.value("paintMs",0.)>0.;
+    }),"The same Game View frame must contain light, UI, transfer, decode and paint timings");
+    const auto checkGraph=[&](const Json& rows) {
+        const auto peakFrame=std::ranges::max_element(rows,{},[](const Json& row){ return row.at("totalMs").get<double>(); });
+        QTest::mouseClick(graph,Qt::LeftButton,Qt::NoModifier,QPoint(49,graph->height()/2));
+        require(graph->property("selectedFrame").toULongLong()==rows.front().at("frame").get<qulonglong>(),
+                "Clicking the graph must select the corresponding frame");
+        peak->click();
+        require(graph->property("selectedFrame").toULongLong()==peakFrame->at("frame").get<qulonglong>() &&
+                timings->rowCount()>10 && timings->item(2,1),
+                "Peak selection must display that frame's timing breakdown");
+        return *peakFrame;
+    };
+    const auto embeddedPeak=checkGraph(frames);
+    stop->trigger();
+    require(wait([&]{ return !stop->isEnabled() && !game->property("hasFrame").toBool(); },4000),
+            "Stopping Play must clear the Game View while retaining its recording");
+
+    const auto playerPath=root/"standalone.json";
+    QProcess player;
+    auto program=QCoreApplication::applicationDirPath()+"/cnovels_player";
+#ifdef Q_OS_WIN
+    program+=".exe";
+#endif
+    player.start(program,{"--project",QString::fromStdU16String(project.manifest.u16string()),
+        "--scene","medical-ward","--expect-scene","medical-ward",
+        "--profile-output",QString::fromStdU16String(playerPath.u16string())});
+    require(player.waitForFinished(9000) && player.exitStatus()==QProcess::NormalExit && player.exitCode()==0,
+            "The standalone Player must complete a frame recording");
+    const auto standalone=cn::readJson(playerPath);
+    require(standalone.at("source")=="player" && standalone.at("scene")==embedded.at("scene") &&
+            standalone.at("width")==embedded.at("width") && standalone.at("height")==embedded.at("height"),
+            "Both captures must be of the same scene and output size");
+    const auto& standaloneFrames=standalone.at("frames");
+    require(std::ranges::any_of(standaloneFrames,measured) &&
+            std::ranges::all_of(standaloneFrames,[](const Json& frame) {
+                return frame.at("previewBytes")==0 && !frame.contains("decodeMs");
+            }),"Standalone frames must contain light and UI timings with no preview transfer");
+    fileDialog(playerPath,load);
+    const auto summary=panel->findChild<QLabel*>("frameProfileSummary");
+    require(summary && summary->text().startsWith(QStringLiteral("Отдельный Player")),
+            "Studio must identify the imported Player capture");
+    const auto standalonePeak=checkGraph(standaloneFrames);
+    std::cout << "medical-ward, 960x540: Game View " << frames.size() << " frames, peak " << embeddedPeak.dump()
+              << "; standalone " << standaloneFrames.size() << " frames, peak " << standalonePeak.dump() << '\n';
+}
+
+void gameplayTutorialWorkflow(const fs::path& font) {
+    using namespace cn::studio::qt;
+    QTemporaryDir directory;
+    require(directory.isValid(),"A temporary directory is required for the tutorial");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,directory.filePath("Settings"));
+    const auto projects=fs::path(directory.path().toStdU16String())/"Projects";
+    StudioWindow studio(projects);
+    studio.show();
+    auto* tutorial=studio.findChild<QAction*>("openTurnBasedBattleTutorial");
+    require(tutorial,"Studio must expose the turn-based tutorial");
+    tutorial->trigger();
+    const auto project=cn::Project::open(projects/"Tutorials"/"Turn-Based Battle");
+    require(project.validate().empty(),"The tutorial project must validate");
+    const auto target=project.asset("Assets/Fonts/Montserrat-Regular.ttf");
+    fs::create_directories(target.parent_path());
+    fs::copy_file(font,target);
+
+    const auto script=project.asset("Assets/Scripts/duel.lua");
+    const auto original=cn::readText(script);
+    auto* browser=studio.findChild<QTreeView*>("projectAssets");
+    const auto* model=browser?qobject_cast<QFileSystemModel*>(browser->model()):nullptr;
+    require(model,"The Assets view must expose the Lua file");
+    const auto folder=QString::fromStdU16String(script.parent_path().u16string());
+    require(QTest::qWaitFor([&]{ return model->index(folder).isValid(); },3000),"Studio must list the Scripts folder");
+    browser->expand(model->index(folder));
+    auto* menu=assetMenu(*browser,script);
+    auto* open=menu->findChild<QAction*>("openProjectAsset");
+    require(open,"Opening a Lua asset must show its editor");
+    menu->close();
+    open->trigger();
+    auto* editor=studio.findChild<QWidget*>("assetEditor");
+    auto* source=editor?editor->findChild<QPlainTextEdit*>("assetSource"):nullptr;
+    auto* check=editor?editor->findChild<QPushButton*>("validateLuaGameplay"):nullptr;
+    require(source && check,"The Lua editor must expose gameplay validation");
+    require(source->find(QStringLiteral("Страж готовит тяжёлый выпад.")),"The Lua fixture must contain the initial intent");
+    auto draft=source->textCursor();
+    draft.insertText(QStringLiteral("Draft intent"));
+    check->click();
+    require(editor->findChild<QLabel*>("luaBehaviorStatus")->text().startsWith("Player"),
+            "The Lua gameplay draft must pass Studio validation");
+
+    auto* play=studio.findChild<QAction*>("playScene");
+    auto* stop=studio.findChild<QAction*>("stopPlayer");
+    auto* game=studio.findChild<QWidget*>("studioGameView");
+    require(play && play->isEnabled() && stop && game,"Studio must expose the embedded Player");
+    source->moveCursor(QTextCursor::End);
+    const auto invalidLine=source->textCursor().blockNumber()+2;
+    source->insertPlainText("\nlocal @\n");
+    play->trigger();
+    const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+    require(console && console->toPlainText().contains(QString("[script.invalid] Assets/Scripts/duel.lua:%1:").arg(invalidLine)) &&
+            !game->isVisible() && cn::readText(script)==original,
+            "Play must report the Lua draft error before starting Player");
+    source->undo();
+    play->trigger();
+    const auto stateFile=project.root()/".cnovels/QtPlaytest/player.json";
+    const auto wait=[&](auto condition,const char* message) {
+        Json state;
+        const auto check=[&]{
+            if (!fs::is_regular_file(stateFile)) return false;
+            state=cn::readJson(stateFile);
+            return condition(state);
+        };
+        bool ready=check();
+        if (!ready) {
+            QEventLoop loop;
+            QTimer poll;
+            QObject::connect(&poll,&QTimer::timeout,&loop,[&]{
+                if ((ready=check())) loop.quit();
+            });
+            poll.start(20);
+            QTimer::singleShot(3500,&loop,&QEventLoop::quit);
+            loop.exec();
+        }
+        if (!ready) {
+            const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+            throw std::runtime_error(std::string(message)+"\n"+state.dump()+"\n"+
+                                     (console?console->toPlainText().right(1500).toStdString():std::string{}));
+        }
+    };
+    const auto key=[&](Qt::Key value){ QTest::keyClick(game,value); };
+    const auto enterBattle=[&]{
+        wait([&](const Json& s){ return game->property("hasFrame").toBool() && s.at("frame")>0 &&
+            s.at("novelText").get<std::string>().starts_with("Страж опустил"); },
+             "The embedded Player must show the opening line");
+        game->setFocus();
+        key(Qt::Key_Return);
+        wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Один поединок"); },
+             "The dialogue must advance to the guard's challenge");
+        key(Qt::Key_Return);
+        wait([](const Json& s){ return s.at("scene")=="battle" && s.at("map")=="" &&
+            s.at("sceneVariables").at("intent")=="Draft intent"; },
+             "The dialogue must enter the mapless battle and load the unsaved Lua draft");
+    };
+    enterBattle();
+    require(game->isVisible() && game->property("hasFrame").toBool(),"The battle must render in the Game tab");
+    key(Qt::Key_2);
+    wait([](const Json& s){ return s.at("sceneVariables").at("hero_hp")==5; },
+         "Guard must absorb most of the opening attack");
+    key(Qt::Key_1);
+    wait([](const Json& s){ return s.at("sceneVariables").at("guard_hp")==4; },
+         "The next attack must use the charged damage");
+    key(Qt::Key_2);
+    key(Qt::Key_1);
+    wait([](const Json& s){ return s.at("sceneVariables").at("finished")==true &&
+        s.at("gameVariables").at("battle_won")==true; },"Careful moves must win the duel");
+    key(Qt::Key_Return);
+    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Переправа твоя"); },
+         "Victory must choose the winning line in the novel");
+    key(Qt::Key_Return);
+    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Страж отступил"); },
+         "The winning story branch must continue");
+    key(Qt::Key_Return);
+    wait([](const Json& s){ return s.at("scene")=="aftermath" && s.at("novel")==""; },
+         "The restart button must become available after the novel ends");
+    key(Qt::Key_Return);
+    enterBattle();
+    for (int strike=0;strike<3;++strike) key(Qt::Key_1);
+    wait([](const Json& s){ return s.at("sceneVariables").at("finished")==true &&
+        s.at("gameVariables").at("battle_won")==false; },"Ignoring the heavy attack must lose the duel");
+    key(Qt::Key_Return);
+    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Сегодня мост закрыт"); },
+         "Defeat must choose a different line in the novel");
+    require(cn::readText(script)==original,"Play must leave the saved Lua file intact");
+    stop->trigger();
+    require(QTest::qWaitFor([&]{ return !stop->isEnabled(); },3000),"The gameplay preview must stop");
+}
+
+void mapPropsTutorialWorkflow(const fs::path& font) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"A temporary directory is required for the tutorial");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,directory.filePath("Settings"));
+    const auto projects=fs::path(directory.path().toStdU16String())/"Projects";
+    StudioWindow studio(projects);
+    studio.show();
+    auto* tutorial=studio.findChild<QAction*>("openCratesAndBarricadesTutorial");
+    require(tutorial,"Studio must expose the map props tutorial");
+    tutorial->trigger();
+    const auto project=cn::Project::open(projects/"Tutorials"/"Crates and Barricades");
+    require(project.validate().empty(),"The map props tutorial must validate");
+    const auto target=project.asset("Assets/Fonts/Montserrat-Regular.ttf");
+    fs::create_directories(target.parent_path());
+    fs::copy_file(font,target);
+    const auto mapFile=project.asset("Assets/Maps/yard.map");
+    const auto authoredMap=cn::readText(mapFile);
+    const auto stateFile=project.root()/".cnovels/QtPlaytest/player.json";
+
+    auto* play=studio.findChild<QAction*>("playScene");
+    auto* stop=studio.findChild<QAction*>("stopPlayer");
+    auto* game=studio.findChild<QWidget*>("studioGameView");
+    require(play && play->isEnabled() && stop && game,"Studio must expose the embedded Player");
+    const auto wait=[&](auto condition,const char* message) {
+        Json state;
+        const auto check=[&]{
+            if (!fs::is_regular_file(stateFile)) return false;
+            state=cn::readJson(stateFile);
+            return condition(state);
+        };
+        bool ready=check();
+        if (!ready) {
+            QEventLoop loop;
+            QTimer poll;
+            QObject::connect(&poll,&QTimer::timeout,&loop,[&]{
+                if ((ready=check())) loop.quit();
+            });
+            poll.start(20);
+            QTimer::singleShot(3500,&loop,&QEventLoop::quit);
+            loop.exec();
+        }
+        if (!ready) throw std::runtime_error(std::string(message)+"\n"+state.dump());
+        return state;
+    };
+    const auto key=[&](Qt::Key value){ QTest::keyClick(game,value); };
+    const auto crate=[](const Json& s,int x){ return s.at("mapObjects").at("crate")==Json::array({x,176}); };
+    const auto route=[](const Json& s)->const Json& { return s.at("combat").at("actors").at("patrol").at("route"); };
+    const auto detour=[&](const Json& s){
+        return std::ranges::any_of(route(s),[](const Json& point){
+            return point.at(0)>=224 && point.at(0)<=256 && point.at(1)>128;
+        });
+    };
+    const auto start=[&]{
+        play->trigger();
+        wait([&](const Json& s){ return game->property("hasFrame").toBool() && s.at("frame")>0 &&
+            crate(s,112) && !s.at("mapObjects").contains("barricade") && route(s)==Json::array({{400,120}}); },
+            "A new playtest must render the original map and straight patrol route");
+        game->setFocus();
+    };
+    const auto stopPlayer=[&]{
+        stop->trigger();
+        require(QTest::qWaitFor([&]{ return play->isEnabled(); },3000),"The preview must stop");
+    };
+    const auto walkIntoCrate=[&](double edge) {
+        QTest::keyPress(game,Qt::Key_D);
+        const auto atEdge=wait([&](const Json& s){
+            const auto x=s.at("player").at(0).get<double>();
+            return x>edge-4 && x<=edge+.01;
+        },"The player must reach the crate");
+        const auto frame=atEdge.at("frame").get<int>();
+        const auto blocked=wait([&](const Json& s){ return s.at("frame")>=frame+10; },
+                                "The Player must keep simulating with movement held");
+        QTest::keyRelease(game,Qt::Key_D);
+        require(blocked.at("player").at(0).get<double>()<=edge+.01,"The player's collider must stop at the crate");
+        return blocked;
+    };
+
+    start();
+    key(Qt::Key_2);
+    wait([&](const Json& s){
+        const auto& objects=s.at("mapObjects");
+        return objects.value("barricade",Json{})==Json::array({224,96}) && detour(s);
+    },"The placed prefab must immediately reroute the patrol around its collider");
+    walkIntoCrate(108);
+    key(Qt::Key_1);
+    wait([&](const Json& s){ return crate(s,128); },"Lua must move the crate one cell");
+    walkIntoCrate(124);
+    key(Qt::Key_2);
+    wait([](const Json& s){ return s.at("sceneVariables").at("notice")=="Баррикада уже установлена."; },
+         "Repeating the action must leave exactly one barricade");
+    key(Qt::Key_Escape);
+    wait([](const Json& s){ return s.at("pauseMenuOpen")==true; },"The pause menu must open");
+    key(Qt::Key_S);
+    wait([](const Json& s){ return s.at("menu")=="save"; },"A map must support saving to a slot");
+    key(Qt::Key_1);
+    const auto saved=wait([](const Json& s){ return s.at("menuNotice")=="Двор сохранён."; },
+                          "The first slot must save the map");
+    stopPlayer();
+
+    start();
+    key(Qt::Key_Escape);
+    wait([](const Json& s){ return s.at("pauseMenuOpen")==true; },"A new Play session must open the pause menu");
+    key(Qt::Key_L);
+    wait([](const Json& s){ return s.at("menu")=="load"; },"The load menu must open");
+    key(Qt::Key_1);
+    const auto restored=wait([&](const Json& s){
+        return s.at("menu")=="" && crate(s,128) && s.at("mapObjects").contains("barricade") && detour(s);
+    },"Loading in a new Player must restore object positions, collision and patrol navigation");
+    require(restored.at("mapObjects")==saved.at("mapObjects") && restored.at("player")==saved.at("player"),
+            "The save must preserve prefab IDs and the player's position");
+    walkIntoCrate(124);
+    require(cn::readText(mapFile)==authoredMap,"Runtime edits must leave the authoring map intact");
+    stopPlayer();
+}
+
+void tutorialProjectWorkflow(const fs::path& font) {
+    using namespace cn::studio::qt;
+    QTemporaryDir directory;
+    require(directory.isValid(),"A temporary directory is required for the tutorial");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,directory.filePath("Settings"));
+    const auto projects=fs::path(directory.path().toStdU16String())/"Projects";
+    const auto root=projects/"Tutorials"/"Visual Novel Test";
+    const auto openTutorial=[](StudioWindow& studio) {
+        studio.show();
+        auto* launcher=studio.findChild<QWidget*>("projectLauncher");
+        auto* tutorial=launcher?launcher->findChild<QPushButton*>("launcherVisualNovelTutorial"):nullptr;
+        require(tutorial && tutorial->isVisible() && tutorial->accessibleName()=="Visual Novel Test",
+                "The launcher must show an accessible Visual Novel Test card");
+        const auto headings=launcher->findChildren<QLabel*>("launcherSection");
+        require(std::ranges::any_of(headings,[](const auto* heading){ return heading->text()==QStringLiteral("Учебные проекты"); }),
+                "The tutorial card must be in the Tutorial Projects section");
+        QTest::mouseClick(tutorial,Qt::LeftButton);
+        require(!launcher->isVisible(),"Opening a tutorial must switch to the project editor");
+    };
+
+    fs::path script;
+    std::string edited;
+    {
+        StudioWindow studio(projects);
+        openTutorial(studio);
+        const auto project=cn::Project::open(root);
+        require(project.startupScene()=="menu","The tutorial must start in its Canvas main menu");
+        const auto scene=project.readScene("startup");
+        const auto& objects=scene.at("objects");
+        const auto* storyCanvas=cn::novelViewCanvas(objects,objects.front());
+        require(project.name()=="Visual Novel Test" && project.validate().empty() && objects.size()==2 &&
+                objects.front().at("type")=="VisualNovel" && objects.front().at("mode")=="fullscreen" &&
+                storyCanvas && storyCanvas->at("id")=="story-canvas",
+                "The launcher must copy a valid fullscreen novel with its own Canvas");
+        script=project.asset(objects.front().at("asset"));
+        edited=cn::readText(script)+"\n# Keep changes between launches.\n";
+
+        const auto target=project.asset("Assets/Fonts/Montserrat-Regular.ttf");
+        fs::create_directories(target.parent_path());
+        fs::copy_file(font,target);
+        const auto savedManifest=cn::readText(project.manifest)+" \n";
+        cn::writeText(project.manifest,savedManifest);
+        cn::writeText(project.root()/"Output/local-build","Temporary build output");
+        auto* play=studio.findChild<QAction*>("playScene");
+        require(play && play->isEnabled(),"The tutorial must be ready to play in Studio");
+        play->trigger();
+        const auto stateFile=root/".cnovels/QtPlaytest/player.json";
+        const auto wait=[&](auto condition,const char* message) {
+            Json state;
+            const auto check=[&]{
+                if (!fs::is_regular_file(stateFile)) return false;
+                state=cn::readJson(stateFile);
+                return condition(state);
+            };
+            bool ready=check();
+            if (!ready) {
+                QEventLoop loop;
+                QTimer poll;
+                QObject::connect(&poll,&QTimer::timeout,&loop,[&]{
+                    if ((ready=check())) loop.quit();
+                });
+                poll.start(20);
+                QTimer::singleShot(3000,&loop,&QEventLoop::quit);
+                loop.exec();
+            }
+            if (!ready) {
+                const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+                throw std::runtime_error(std::string(message)+": "+state.dump()+"\n"+
+                                         (console?console->toPlainText().right(1500).toStdString():std::string{}));
+            }
+            return state;
+        };
+        auto* game=studio.findChild<QWidget*>("studioGameView");
+        require(game && game->isVisible(),"Play must open the tutorial in the Game tab");
+        require(QTest::qWaitFor([&]{ return game->property("hasFrame").toBool(); },3000),
+                "The tutorial must render in the Game tab");
+        const auto snapshot=activePlaySnapshot(project);
+        const auto assetFiles=[](const fs::path& projectRoot) {
+            std::set<fs::path> files;
+            for (const auto& asset:fs::recursive_directory_iterator(projectRoot/"Assets"))
+                if (asset.is_regular_file()) files.insert(asset.path().lexically_relative(projectRoot));
+            return files;
+        };
+        const auto savedAssets=assetFiles(project.root());
+        require(!fs::exists(snapshot/"Output") && cn::readText(snapshot/"project.cnproj")==savedManifest &&
+                assetFiles(snapshot)==savedAssets &&
+                std::ranges::all_of(savedAssets,[&](const auto& asset) {
+                    return cn::readText(snapshot/asset)==cn::readText(project.root()/asset);
+                }),"A saved tutorial must stage the original manifest and complete asset tree byte for byte");
+        game->setFocus();
+        wait([](const Json& s){ return s.at("scene")=="menu" && s.at("frame")>0; },
+             "The main menu must render before starting the story");
+        QTest::keyClick(game,Qt::Key_Return);
+        const auto first=wait([](const Json& s){ return s.at("novel")=="story" && s.at("frame")>0; },
+                              "The tutorial must start and render successive frames");
+        require(first.at("map")=="" && !first.at("novelBackground").get<std::string>().empty(),
+                "The tutorial must stage the story without loading a map");
+        const auto pauseAndResume=[&](const Json& current,Qt::Key resume) {
+            const auto samePosition=[&](const Json& state) {
+                return state.at("novelLine")==current.at("novelLine") &&
+                       state.at("novelChoices")==current.at("novelChoices") &&
+                       state.at("novelSprites")==current.at("novelSprites") &&
+                       state.at("gameVariables")==current.at("gameVariables");
+            };
+            QTest::keyClick(game,Qt::Key_Escape);
+            require(samePosition(wait([](const Json& s){ return s.at("pauseMenuOpen")==true; },
+                                      "Escape must open the tutorial Canvas")),
+                    "Opening the Canvas must preserve the story position");
+            QTest::keyClick(game,resume);
+            require(samePosition(wait([](const Json& s){ return s.at("pauseMenuOpen")==false; },
+                                      "The tutorial Canvas must close")),
+                    "Closing the Canvas must preserve the same line and choices");
+        };
+        pauseAndResume(first,Qt::Key_Return);
+        const auto advance=[&](const Json& last) {
+            QTest::keyClick(game,Qt::Key_Return);
+            return wait([&](const Json& s){ return s.at("novelLine")!=last.at("novelLine"); },
+                        "Continue must advance the tutorial");
+        };
+        const auto choice=advance(advance(first));
+        require(choice.at("novelChoices").size()==2,"The tutorial must offer both story choices");
+        pauseAndResume(choice,Qt::Key_Escape);
+        QTest::keyClick(game,Qt::Key_2);
+        const auto branch=wait([](const Json& s){ return s.at("gameVariables").at("light_on")==false; },
+                               "Choosing the second branch must change the story flag");
+        require(branch.at("novelSprites").at(2)=="Assets/Art/nika-surprised.png",
+                "The second branch must change Nika's pose in her original slot");
+        const auto ending=project.scenePath("ending");
+        const auto savedEnding=cn::readText(ending);
+        cn::writeText(ending,"{");
+        advance(branch);
+        QTest::keyClick(game,Qt::Key_Return);
+        wait([](const Json& s){ return s.at("scene")=="ending"; },
+             "Play must reach the captured ending even if its authoring file changes during the session");
+        require(cn::readText(ending)=="{","Play must leave the authoring file untouched");
+        cn::writeText(ending,savedEnding);
+        QTest::keyClick(game,Qt::Key_Return);
+        wait([](const Json& s){ return s.at("scene")=="startup" && s.at("gameVariables").at("light_on")==true; },
+             "Restart must return to the beginning and reset the choice");
+
+        auto* stop=studio.findChild<QAction*>("stopPlayer");
+        auto* playProject=studio.findChild<QAction*>("playProject");
+        require(stop && playProject,"Studio must expose the Stop and Play Project actions");
+        stop->trigger();
+        require(QTest::qWaitFor([&]{ return playProject->isEnabled(); },3000),"Studio must stop the previous run");
+        auto* hierarchy=studio.findChild<QTreeWidget*>("sceneHierarchy");
+        auto* scenes=studio.findChild<QMenu*>("scenePicker");
+        require(hierarchy && scenes,"Studio must expose the scene hierarchy and scene menu");
+        const auto openScene=[&](const std::string& id) {
+            for (auto* action:scenes->actions()) if (action->data().toString().toStdString()==id) {
+                action->trigger();
+                return;
+            }
+            throw std::runtime_error("Missing tutorial scene: "+id);
+        };
+        const auto phoneLayout=project.asset("Assets/UI/phone.ui");
+        const auto savedPhoneLayout=cn::readText(phoneLayout);
+        std::string phoneDraft;
+        for (const auto& [id,canvasId] : std::array<std::pair<std::string,std::string>,3>{
+                 {{"startup","story-canvas"},{"portraits","portraits-canvas"},{"phone","phone-canvas"}}}) {
+            openScene(id);
+            QTreeWidgetItem* canvas=nullptr;
+            require(QTest::qWaitFor([&]{
+                canvas=hierarchyItem(*hierarchy,canvasId);
+                return canvas && canvas->childCount()>0;
+            },3000),"Each view must expose editable Canvas elements in the hierarchy");
+            hierarchy->setCurrentItem(canvas);
+            QTabWidget* documents=nullptr;
+            const auto openEditors=studio.findChildren<QTabWidget*>("sceneUiDocuments");
+            for (auto* editor:openEditors) if (editor->isVisible()) documents=editor;
+            auto* preview=documents && documents->isVisible() && documents->currentWidget()?
+                documents->currentWidget()->findChild<QGraphicsView*>("uiPreview"):nullptr;
+            if (!preview || !preview->isVisible() ||
+                !QTest::qWaitFor([&]{ return !preview->scene()->items().empty(); },1500)) {
+                const auto* editor=documents?documents->currentWidget():nullptr;
+                const auto* status=editor?editor->findChild<QLabel*>("uiEditorStatus"):nullptr;
+                auto message="Selecting the Canvas must open the visual editor in scene "+id;
+                if (status && !status->text().isEmpty()) message+=": "+status->text().toStdString();
+                throw std::runtime_error(message);
+            }
+            if (id=="phone") {
+                QTreeWidgetItem* title=nullptr;
+                for (QTreeWidgetItemIterator it(canvas);*it;++it)
+                    if ((*it)->text(0).endsWith("#chat-title")) { title=*it; break; }
+                auto* source=documents->currentWidget()->findChild<QPlainTextEdit*>("assetSource");
+                require(title && source,"The phone header must be exposed as an editable Canvas element");
+                const auto before=source->toPlainText();
+                hierarchy->setCurrentItem(title);
+                auto* inspector=studio.findChild<QStackedWidget*>("sceneInspectorDock");
+                require(inspector,"Studio must expose the Canvas inspector dock");
+                QCheckBox* active=nullptr;
+                require(QTest::qWaitFor([&]{
+                    active=inspector->currentWidget()->findChild<QCheckBox*>("ui.property.enabled");
+                    return active && active->isChecked();
+                },1500),"Selecting a Canvas element must show its visual inspector");
+                active->click();
+                require(QTest::qWaitFor([&]{ return source->toPlainText().contains("data-cn-enabled=\"false\""); },1500),
+                        "Changing the Canvas inspector must edit the original View asset");
+                studio.findChild<QAction*>("undoScene")->trigger();
+                require(source->toPlainText()==before,"Canvas layout edits must support Undo");
+                source->redo();
+                phoneDraft=source->toPlainText().toStdString();
+                require(phoneDraft!=savedPhoneLayout,"The visual editor must retain the unsaved Canvas draft");
+            }
+        }
+        openScene("startup");
+        auto* browser=studio.findChild<QTreeView*>("projectAssets");
+        require(browser,"Studio must expose the project assets");
+        const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
+        require(model,"The Assets view must use the project file model");
+        browser->expand(model->index(QString::fromStdU16String(script.parent_path().u16string())));
+        auto* menu=assetMenu(*browser,script);
+        auto* open=menu->findChild<QAction*>("openProjectAsset");
+        require(open,"The script must open from the Assets view");
+        menu->close();
+        open->trigger();
+        auto* cursorPlay=studio.findChild<QPushButton*>("playNovelFromCursor");
+        auto* editor=cursorPlay?dynamic_cast<AssetEditor*>(cursorPlay->parentWidget()):nullptr;
+        auto* source=editor?editor->findChild<QPlainTextEdit*>("assetSource"):nullptr;
+        auto* frameButton=editor?editor->findChild<QPushButton*>("previewNovelFromCursor"):nullptr;
+        auto* view=editor?editor->findChild<QGraphicsView*>():nullptr;
+        require(source && frameButton && view && cursorPlay->isVisible(),"The script editor must expose both cursor actions");
+        require(QTest::qWaitFor([&]{ return !source->document()->findBlockByNumber(1).layout()->formats().empty(); },1000),
+                "The script editor must highlight the character declaration");
+        require(source->find(QStringLiteral("Пойдём. Расскажешь мне по дороге.")),"The branch must be editable");
+        auto cursor=source->textCursor();
+        cursor.insertText(QStringLiteral("Пойдём. Это черновик."));
+        const auto line=cursor.blockNumber()+1;
+        QTest::mouseClick(frameButton,Qt::LeftButton);
+        require(QTest::qWaitFor([&]{
+            return std::ranges::any_of(view->scene()->items(),[](const auto* item){
+                return item->type()==QGraphicsPixmapItem::Type;
+            });
+        },5000),"Studio must render a Canvas frame at the draft cursor");
+        QTest::mouseClick(cursorPlay,Qt::LeftButton);
+        const auto draft=wait([&](const Json& s){ return s.at("novelLine")==line; },
+                              "Play from cursor must enter the selected draft line");
+        const auto stagedPhoneLayout=activePlaySnapshot(project)/phoneLayout.lexically_relative(project.root());
+        require(cn::readText(stagedPhoneLayout)==phoneDraft && cn::readText(phoneLayout)==savedPhoneLayout,
+                "Play must stage the open Canvas draft alongside the novel draft without saving either one");
+        require(draft.at("novelText")=="Пойдём. Это черновик." && draft.at("gameVariables").at("light_on")==false &&
+                draft.at("novelSprites").at(2)=="Assets/Art/nika-surprised.png" && cn::readText(script).find("Это черновик")==std::string::npos,
+                "Playing from the cursor must reconstruct the branch and keep the draft unsaved");
+    }
+
+    cn::writeText(script,edited);
+    StudioWindow reopened(projects);
+    openTutorial(reopened);
+    require(cn::readText(script)==edited,"Opening the tutorial again must keep existing author edits");
+}
+
 void firstLaunchWorkflow(QApplication& app) {
     QTemporaryDir directory;
     require(directory.isValid(),"A temporary directory is required for Studio settings");
@@ -3136,9 +4029,17 @@ void firstLaunchWorkflow(QApplication& app) {
 
 int main(int argc,char** argv) {
     const bool novelOnly=argc==5 && std::string_view(argv[4])=="--novel-draft-only";
+    const bool assetStoreOnly=argc==4 && std::string_view(argv[1])=="--asset-store-only";
     const bool firstLaunchOnly=argc==2 && std::string_view(argv[1])=="--first-launch-only";
     const bool canvasCreationOnly=argc==2 && std::string_view(argv[1])=="--canvas-creation-only";
-    if (argc!=4 && !novelOnly && !firstLaunchOnly && !canvasCreationOnly) return 1;
+    const bool tutorialOnly=argc==3 && std::string_view(argv[1])=="--tutorial-only";
+    const bool gameplayOnly=argc==3 && std::string_view(argv[1])=="--gameplay-only";
+    const bool mapPropsOnly=argc==3 && std::string_view(argv[1])=="--map-props-only";
+    const bool projectAudioOnly=argc==3 && std::string_view(argv[1])=="--project-audio-only";
+    const bool frameProfilerOnly=argc==4 && std::string_view(argv[1])=="--frame-profiler-only";
+    if (argc!=4 && !novelOnly && !firstLaunchOnly && !canvasCreationOnly && !tutorialOnly &&
+        !gameplayOnly && !mapPropsOnly && !projectAudioOnly) return 1;
+    if (frameProfilerOnly) QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc,argv);
     cn::studio::qt::applyStudioTheme(app);
     if (!SDL_Init(0)) return 1;
@@ -3146,8 +4047,15 @@ int main(int argc,char** argv) {
     try {
         if (firstLaunchOnly) firstLaunchWorkflow(app);
         else if (novelOnly) novelDraftWorkflow(argv[1],argv[2]);
+        else if (assetStoreOnly) assetStoreWorkflow(argv[2],argv[3]);
         else if (canvasCreationOnly) canvasCreationWorkflow();
+        else if (tutorialOnly) tutorialProjectWorkflow(argv[2]);
+        else if (gameplayOnly) gameplayTutorialWorkflow(argv[2]);
+        else if (mapPropsOnly) mapPropsTutorialWorkflow(argv[2]);
+        else if (projectAudioOnly) projectAudioWorkflow(argv[2]);
+        else if (frameProfilerOnly) frameProfilerWorkflow(argv[2],argv[3]);
         else {
+            mechanicCameraOwnership();
             deleteMapAfterFirstClick(argv[1]); deleteMapWithReferences(argv[1]); assetFilesWorkflow(argv[1]); sceneOriginWorkflow(argv[1]); sceneUiWorkflow(argv[1],argv[2]); responsiveComponentsWorkflow(argv[1],argv[2]); workflow(argv[1],argv[2]); workspaceWorkflow(argv[1]); hierarchyWorkflow(argv[1]); assetsAndDrafts(argv[1],argv[2]); componentFilesWorkflow(argv[1]); assetStoreWorkflow(argv[1],argv[3]);
         }
     }

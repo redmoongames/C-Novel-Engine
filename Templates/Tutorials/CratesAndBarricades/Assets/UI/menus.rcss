@@ -1,0 +1,15 @@
+body {
+  width: 100%; height: 100%; margin: 0;
+  display: flex; align-items: center; justify-content: center;
+  background-color: #12222cdb; color: #eef4ed;
+}
+.panel { width: 78%; max-width: 290dp; padding: 14dp 18dp; background-color: #16252f; border: 1dp #6ba59d; }
+h1 { display: block; margin: 0 0 8dp; font-size: 22dp; }
+button {
+  display: block; margin-top: 5dp; padding: 5dp 9dp;
+  font-size: 15dp; color: #eef4ed; background-color: #254754; border: 1dp #6ba59d; tab-index: auto;
+}
+button:hover, button:focus, button.selected { background-color: #39686f; border-color: #b6e2d3; }
+button:disabled { background-color: #222f3b; color: #a6afb8; }
+.notice, .summary { display: block; color: #f0d7ae; }
+.back { margin-top: 9dp; background-color: #16252f; }

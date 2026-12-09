@@ -1,0 +1,41 @@
+{
+  "combat": {
+    "medical-ward": {
+      "actors": {},
+      "spawners": {},
+      "version": 1
+    }
+  },
+  "doors": {},
+  "game": {
+    "lives": 3,
+    "medical_door_open": true,
+    "orbs": 0
+  },
+  "health": 5,
+  "inventory": {
+    "lightsOn": true,
+    "picked": {},
+    "slots": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "map": "map",
+  "player": [
+    196.0,
+    139.0
+  ],
+  "scene": "medical-ward",
+  "scenes": {
+    "medical-prologue": {},
+    "medical-ward": {
+      "radio_used": false
+    }
+  },
+  "speedBoost": 0.0
+}

@@ -1,4 +1,5 @@
 #include "UI/ResponsiveUi.hpp"
+#include "Core/FrameProfile.hpp"
 #include "UI/ImageDecorator.hpp"
 #include "UI/SdlUiLayers.hpp"
 
@@ -415,6 +416,34 @@ bool disabledAction(const Rml::Element* element) {
     return false;
 }
 
+namespace {
+class VariableScope final : public Rml::VariableDefinition {
+public:
+    VariableScope():VariableDefinition(Rml::DataVariableType::Struct) {}
+
+    Rml::DataVariable Child(void* pointer,const Rml::DataAddressEntry& address) override {
+        auto& variables=*static_cast<Json*>(pointer);
+        const auto value=variables.find(address.name);
+        if (value==variables.end()) return {};
+        return {&valueDefinition_,&*value};
+    }
+
+private:
+    class Value final : public Rml::VariableDefinition {
+    public:
+        Value():VariableDefinition(Rml::DataVariableType::Scalar) {}
+        bool Get(void* pointer,Rml::Variant& result) override {
+            const auto& value=*static_cast<const Json*>(pointer);
+            if (value.is_boolean()) result=value.get<bool>();
+            else if (value.is_number_integer()) result=value.get<std::int64_t>();
+            else if (value.is_string()) result=value.get_ref<const std::string&>();
+            else return false;
+            return true;
+        }
+    } valueDefinition_;
+};
+}
+
 struct ResponsiveUi::Impl final : Rml::EventListener {
     fs::path root;
     UiSources sources;
@@ -423,6 +452,8 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
     std::string contextId;
     Rml::Context* context=nullptr;
     UiState state;
+    VariableScope variableScope;
+    Json gameVariables=Json::object(),sceneVariables=Json::object();
     Rml::DataModelHandle model;
     std::map<std::string,Rml::ElementDocument*> documents;
     std::vector<std::string> actions,diagnostics;
@@ -438,6 +469,8 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         if (!context) throw std::runtime_error("Could not create an RmlUi context");
         context->GetRootElement()->SetProperty("font-family","cnovel");
         auto data=context->CreateDataModel("ui");
+        data.BindCustomDataVariable("game_vars",{&variableScope,&gameVariables});
+        data.BindCustomDataVariable("scene_vars",{&variableScope,&sceneVariables});
         auto choice=data.RegisterStruct<UiChoice>();
         choice.RegisterMember("index",&UiChoice::index);
         choice.RegisterMember("text",&UiChoice::text);
@@ -452,6 +485,24 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         row.RegisterMember("disabled",&UiListRow::disabled);
         data.RegisterArray<std::vector<UiListRow>>();
         data.Bind("rows",&state.rows);
+        data.Bind("save_slots",&state.saveSlots);
+        auto history=data.RegisterStruct<UiNovelHistoryEntry>();
+        history.RegisterMember("speaker",&UiNovelHistoryEntry::speaker);
+        history.RegisterMember("text",&UiNovelHistoryEntry::text);
+        history.RegisterMember("choice",&UiNovelHistoryEntry::choice);
+        data.RegisterArray<std::vector<UiNovelHistoryEntry>>();
+        data.Bind("novel_history",&state.novelHistory);
+        data.Bind("novel_messages",&state.novelMessages);
+        data.Bind("novel_playback_available",&state.novelPlaybackAvailable);
+        data.Bind("novel_auto",&state.novelAuto);
+        data.Bind("novel_skip",&state.novelSkip);
+        data.Bind("novel_can_skip",&state.novelCanSkip);
+        data.Bind("novel_can_rollback",&state.novelCanRollback);
+        data.Bind("menu_notice",&state.menuNotice);
+        data.Bind("saving_slots",&state.savingSlots);
+        data.Bind("can_save_novel",&state.canSaveNovel);
+        data.Bind("text_size",&state.textSize);
+        data.Bind("master_volume",&state.masterVolume);
         auto slot=data.RegisterStruct<UiItemSlot>();
         slot.RegisterMember("index",&UiItemSlot::index);
         slot.RegisterMember("count",&UiItemSlot::count);
@@ -490,6 +541,9 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("novel_left",&state.novelLeft);
         data.Bind("novel_center",&state.novelCenter);
         data.Bind("novel_right",&state.novelRight);
+        data.Bind("novel_left_lift",&state.novelLeftLift);
+        data.Bind("novel_center_lift",&state.novelCenterLift);
+        data.Bind("novel_right_lift",&state.novelRightLift);
         data.Bind("novel_fullscreen",&state.novelFullscreen);
         data.Bind("novel_radio",&state.novelRadio);
         data.Bind("choices",&state.choices);
@@ -703,10 +757,26 @@ void ResponsiveUi::setState(const UiState& state) {
     set("novel_left",ui.state.novelLeft,state.novelLeft);
     set("novel_center",ui.state.novelCenter,state.novelCenter);
     set("novel_right",ui.state.novelRight,state.novelRight);
+    set("novel_left_lift",ui.state.novelLeftLift,state.novelLeftLift);
+    set("novel_center_lift",ui.state.novelCenterLift,state.novelCenterLift);
+    set("novel_right_lift",ui.state.novelRightLift,state.novelRightLift);
     set("novel_fullscreen",ui.state.novelFullscreen,state.novelFullscreen);
     set("novel_radio",ui.state.novelRadio,state.novelRadio);
     set("choices",ui.state.choices,state.choices);
     set("rows",ui.state.rows,state.rows);
+    set("save_slots",ui.state.saveSlots,state.saveSlots);
+    set("novel_history",ui.state.novelHistory,state.novelHistory);
+    set("novel_messages",ui.state.novelMessages,state.novelMessages);
+    set("novel_playback_available",ui.state.novelPlaybackAvailable,state.novelPlaybackAvailable);
+    set("novel_auto",ui.state.novelAuto,state.novelAuto);
+    set("novel_skip",ui.state.novelSkip,state.novelSkip);
+    set("novel_can_skip",ui.state.novelCanSkip,state.novelCanSkip);
+    set("novel_can_rollback",ui.state.novelCanRollback,state.novelCanRollback);
+    set("menu_notice",ui.state.menuNotice,state.menuNotice);
+    set("saving_slots",ui.state.savingSlots,state.savingSlots);
+    set("can_save_novel",ui.state.canSaveNovel,state.canSaveNovel);
+    set("text_size",ui.state.textSize,state.textSize);
+    set("master_volume",ui.state.masterVolume,state.masterVolume);
     set("can_continue",ui.state.canContinue,state.canContinue);
     set("can_resume",ui.state.canResume,state.canResume);
     set("carried_items",ui.state.carriedItems,state.carriedItems);
@@ -716,6 +786,39 @@ void ResponsiveUi::setState(const UiState& state) {
     set("inventory_can_use",ui.state.inventoryCanUse,state.inventoryCanUse);
     set("inventory_description",ui.state.inventoryDescription,state.inventoryDescription);
     set("inventory_notice",ui.state.inventoryNotice,state.inventoryNotice);
+}
+
+void ResponsiveUi::setVariables(const Json& game,const Json& scene) {
+    auto& ui=*impl_;
+    if (ui.gameVariables!=game) {
+        ui.gameVariables=game;
+        ui.model.DirtyVariable("game_vars");
+    }
+    if (ui.sceneVariables!=scene) {
+        ui.sceneVariables=scene;
+        ui.model.DirtyVariable("scene_vars");
+    }
+}
+
+void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& frame,NovelMode mode,
+                     const std::function<std::string(const std::string&)>& translate) {
+    const auto asset=[&project](const std::string& path) {
+        return path.empty()?std::string{}:"/"+project.asset(path).lexically_relative(project.root()).generic_string();
+    };
+    state.inNovel=true;
+    state.speaker=translate(frame.speaker);
+    state.text=translate(frame.text);
+    state.portrait=asset(frame.portrait);
+    state.novelBackground=asset(frame.background);
+    state.novelLeft=asset(frame.sprites[0]);
+    state.novelCenter=asset(frame.sprites[1]);
+    state.novelRight=asset(frame.sprites[2]);
+    state.novelFullscreen=mode==NovelMode::Fullscreen;
+    state.novelRadio=mode==NovelMode::Overlay;
+    state.canContinue=!state.novelRadio && frame.wait==NovelFrame::Wait::Line;
+    state.choices.clear();
+    for (std::size_t i=0;i<frame.choices.size();++i)
+        state.choices.push_back({int(i),translate(frame.choices[i])});
 }
 
 void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
@@ -743,7 +846,7 @@ void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory&
     }
 }
 
-void ResponsiveUi::render(int width,int height,float density) {
+void ResponsiveUi::render(int width,int height,float density,FrameProfile* profile) {
     auto& ui=*impl_;
     const FileScope files(ui.root,ui.sources,ui.diagnostics);
     if (ui.context->GetDimensions()!=Rml::Vector2i(width,height)) ui.context->SetDimensions({width,height});
@@ -755,6 +858,7 @@ void ResponsiveUi::render(int width,int height,float density) {
     SDL_BlendMode previousBlend=SDL_BLENDMODE_NONE;
     SDL_GetRenderDrawBlendMode(ui.renderer,&previousBlend);
     SDL_SetRenderDrawBlendMode(ui.renderer,SDL_BLENDMODE_BLEND);
+    ProfileTimer layoutTimer(profile?&profile->rmlLayoutMs:nullptr);
     ui.context->Update();
     // A nested grid may acquire a new width after its parent lays out.
     for (int pass=0;pass<8;++pass) {
@@ -764,8 +868,12 @@ void ResponsiveUi::render(int width,int height,float density) {
         if (!changed) break;
         ui.context->Update();
     }
-    ui.backend.begin();
-    ui.context->Render();
+    layoutTimer.stop();
+    {
+        ProfileTimer renderTimer(profile?&profile->rmlRenderMs:nullptr);
+        ui.backend.begin();
+        ui.context->Render();
+    }
     SDL_SetRenderClipRect(ui.renderer,wasClipped?&previousClip:nullptr);
     SDL_SetRenderDrawBlendMode(ui.renderer,previousBlend);
 }

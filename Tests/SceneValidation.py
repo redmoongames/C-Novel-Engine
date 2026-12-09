@@ -64,6 +64,13 @@ def moved_map_resource(cli, project, executable, font, root, scene_file, origina
     preview = player(project, executable, font, "--frames", "2")
     expected = f"Ambiguous Map 2D asset ID: {asset_id}"
     assert check.returncode == preview.returncode == 1 and expected in check.stdout and expected in preview.stderr
+    objects[index]["mapFile"] = moved_path
+    write_json(scene_file, scene)
+    check = run_cli("validate")
+    inspection = run_cli("inspect")
+    preview = player(project, executable, font, "--frames", "2")
+    assert check.returncode == inspection.returncode == preview.returncode == 1
+    assert expected in check.stdout and expected in inspection.stdout and expected in preview.stderr
 
 
 def map_instances_in_one_scene(cli, executable, font, root):
@@ -151,6 +158,125 @@ def map_instances_in_one_scene(cli, executable, font, root):
     assert retry.returncode == 1 and "Object unavailable or out of reach: supplies" in retry.stderr, retry.stderr
 
 
+def map_progress_identity(executable, font, root):
+    project = root / "Map progress project"
+    assets = project / "Assets"
+    assets.mkdir(parents=True)
+    scene_id = "перекрёсток"
+    write_json(project / "project.cnproj", {
+        "schema": 1, "name": "Map progress project", "startup": {"scene": "menu"},
+        "scenes": {scene_id: "Assets/room.scene", "menu": "Assets/menu.scene"},
+        "inventory": {"layout": "Assets/inventory.ui", "items": {
+            "supply": {"name": "Supply", "effect": "heal", "hearts": 1, "stackLimit": 2},
+        }},
+    })
+    (assets / "inventory.ui").write_text('<rml version="2" role="rpg" input="modal"><body><div/></body></rml>',
+                                         encoding="utf-8")
+    (assets / "menu.rml").write_text(
+        '<rml><body><button id="resume" onclick="continue">Continue</button>'
+        f'<button id="enter" onclick="load_scene {scene_id}">Enter</button></body></rml>', encoding="utf-8")
+    write_json(assets / "menu.scene", {"schema": 1, "id": "menu", "name": "Menu", "objects": [
+        {"id": "menu-ui", "type": "Interface", "asset": "Assets/menu.rml"},
+    ]})
+
+    def portal(destination):
+        return {"id": f"to-{destination}", "type": "Trigger", "x": 72, "y": 72, "reach": 128,
+                "on_interaction": [{"type": "load_scene", "target": scene_id, "map": destination, "spawn": "entry"}]}
+
+    path = assets / "shared.map"
+    write_json(path, {"schema": 2, "format": "cnovels-map", "assetId": "map-progress-room", "object": {
+        "id": "resource-root", "type": "Map2D", "tileGrid": {"width": 20, "height": 20, "tilewidth": 16, "tileheight": 16},
+        "children": [
+            {"id": "hatch", "type": "Door2D", "x": 48, "y": 80, "widthCells": 2},
+            {"id": "patrol", "type": "Object", "x": 52, "y": 66, "sprite": {"width": 8, "height": 8},
+             "health": {"max": 1}},
+            {"id": "supply", "type": "Object", "x": 72, "y": 80, "itemPickup": {"item": "supply", "reach": 128}},
+            portal("east"), portal("west"),
+        ],
+    }})
+
+    def instance(identifier, point):
+        return {"id": identifier, "type": "Map2D", "mapFile": "Assets/shared.map", "mapAssetId": "map-progress-room",
+                "mapObjectScope": True, "mapInstance": {"spawnPoints": {"start": point, "entry": point}}}
+
+    room = assets / "room.scene"
+    scene = {"schema": 1, "id": scene_id, "name": "Two maps", "defaultMap": "west",
+             "objects": [instance("west", [48, 64]), instance("east", [112, 96])]}
+    write_json(room, scene)
+    state_file = root / "map-progress-state.json"
+    save_file = root / "map-progress-save.json"
+    west = "@map:4:west:"
+    east = "@map:4:east:"
+
+    def run(save, *options, inputs=(), frames=1):
+        events = [argument for event in inputs for argument in ("--input", event)]
+        result = subprocess.run([executable, "--project", project, "--font", font, "--state", state_file,
+                                 "--save", save, "--frames", str(frames), *options, *events],
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return json.loads(state_file.read_text(encoding="utf-8"))
+
+    def resume(save, *inputs):
+        state = run(save, "--scene", "menu", "--activate", "resume", inputs=inputs)
+        assert state["scene"] == scene_id, state
+        return state
+
+    opened = run(save_file, "--activate", "enter",
+                 inputs=(f"interact:{west}hatch", f"interact:{west}supply", "strike"), frames=6)
+    assert opened["doors"][west + "hatch"] and opened["combat"]["actors"][west + "patrol"]["health"] == 0, opened
+    original_save = json.loads(save_file.read_text(encoding="utf-8"))
+
+    scene["legacyMapStateOwner"] = "west"
+    scene["objects"].reverse()
+    scene["defaultMap"] = "east"
+    write_json(room, scene)
+    path.rename(assets / "renamed.map")
+
+    restored = resume(save_file)
+    assert restored["map"] == "west" and restored["player"] == [48, 64], restored
+    assert restored["doors"][west + "hatch"] and restored["combat"]["actors"][west + "patrol"]["health"] == 0, restored
+    arrival = resume(save_file, f"interact:{west}to-east")
+    assert arrival["map"] == "east" and arrival["player"] == [112, 96], arrival
+    assert not arrival["doors"][east + "hatch"] and arrival["combat"]["actors"][east + "patrol"]["health"] == 1, arrival
+    assert arrival["inventory"]["picked"][scene_id] == [west + "supply"], arrival
+    travelled = resume(save_file, f"interact:{east}supply", f"interact:{east}to-west")
+    assert travelled["doors"][west + "hatch"] and travelled["inventory"]["slots"][0]["count"] == 2, travelled
+    progress = original_save.pop("mapState")
+    saved_west = progress["scenes"][scene_id]["west"]
+    assert progress["version"] == 1 and set(progress["scenes"][scene_id]) == {"west"}, progress
+
+    # Emulate both spellings of a pre-migration save and a slot without an active map field.
+    legacy_file = root / "legacy-map-progress.json"
+    legacy_east = f"map:{len(scene_id.encode('utf-8'))}:{scene_id}east"
+    original_save.pop("map")
+    original_save["doors"] = {scene_id: saved_west["doors"], legacy_east: {east + "hatch": True}}
+    original_save["combat"] = {scene_id: saved_west["combat"]}
+    write_json(legacy_file, original_save)
+    legacy = resume(legacy_file)
+    assert legacy["map"] == "west" and legacy["doors"][west + "hatch"], legacy
+    assert legacy["combat"]["actors"][west + "patrol"]["health"] == 0, legacy
+    upgraded = json.loads(legacy_file.read_text(encoding="utf-8"))
+    assert "doors" not in upgraded and "combat" not in upgraded and upgraded["map"] == "west", upgraded
+    legacy_arrival = resume(legacy_file, f"interact:{west}to-east")
+    assert legacy_arrival["map"] == "east" and legacy_arrival["doors"][east + "hatch"], legacy_arrival
+
+    del scene["legacyMapStateOwner"]
+    write_json(room, scene)
+    write_json(legacy_file, {**original_save, "map": "west"})
+    inferred = resume(legacy_file)
+    assert inferred["map"] == "west" and inferred["doors"][west + "hatch"], inferred
+
+    scene["objects"].reverse()
+    write_json(room, scene)
+    write_json(legacy_file, original_save)
+    fallback = resume(legacy_file)
+    assert fallback["map"] == "west" and fallback["doors"][west + "hatch"], fallback
+    original_save["combat"][legacy_east] = {"version": 1, "actors": {}, "spawners": {}}
+    write_json(legacy_file, {**original_save, "map": "east", "player": [112, 96]})
+    previous_secondary = resume(legacy_file, f"interact:{east}to-west")
+    assert previous_secondary["map"] == "west" and previous_secondary["doors"][west + "hatch"], previous_secondary
+
+
 def map_migration(cli, root):
     source = root / "Legacy maps"
     assets = source / "Assets"
@@ -159,14 +285,17 @@ def map_migration(cli, root):
                 "scenes": {"interactions": "Assets/inline.scene", "bound": "Assets/bound.scene"}}
     write_json(source / "project.cnproj", manifest)
     geometry = {"id": "room", "type": "Map2D", "name": "Room", "gridWidth": 4,
-                "tileGrid": {"width": 20, "height": 20, "tilewidth": 16, "tileheight": 16}}
+                "tileGrid": {"width": 20, "height": 20, "tilewidth": 16, "tileheight": 16},
+                "children": [{"id": "clue", "type": "Object", "name": "Clue"}]}
     inline = assets / "inline.scene"
     write_json(inline, {"schema": 1, "id": "interactions", "name": "Inline", "objects": [geometry],
                         "defaultMap": "room"})
     legacy_asset = assets / "existing.map"
     write_json(legacy_asset, {"schema": 2, "format": "cnovels-map", "object": geometry})
-    write_json(assets / "bound.scene", {"schema": 1, "id": "bound", "name": "Bound", "objects": [
+    write_json(assets / "bound.scene", {"schema": 1, "id": "bound", "name": "Bound", "defaultMap": "east", "objects": [
         {"id": "room", "type": "Map2D", "mapFile": "Assets/existing.map"},
+        {"id": "east", "type": "Map2D", "mapFile": "Assets/existing.map",
+         "mapObjectAliases": {"clue": "retained-alias"}},
     ]})
 
     def run(command, project, *args):
@@ -183,7 +312,22 @@ def map_migration(cli, root):
     for scene in inspection.values():
         room = scene["objects"][0]
         data = json.loads((target / room.pop("mapFile")).read_text(encoding="utf-8"))
+        assert room.pop("mapObjectScope") is False
         assert data["assetId"] == room.pop("mapAssetId") and room == geometry, room
+    east = inspection["bound"]["objects"][1]
+    assert east["mapObjectScope"] is True and find_object(east["children"], "retained-alias")
+    assert inspection["bound"]["legacyMapStateOwner"] == "room"
+    assert run("migrate-maps", target)["files"] == []
+
+    bound_path = target / "Assets/bound.scene"
+    bound = json.loads(bound_path.read_text(encoding="utf-8"))
+    assert bound["objects"][1]["mapObjectAliases"] == {"clue": "retained-alias"}
+    bound["objects"].reverse()
+    write_json(bound_path, bound)
+    reordered = run("inspect", target)["scenes"]["bound"]
+    assert reordered["legacyMapStateOwner"] == "room" and reordered["defaultMap"] == "east"
+    assert find_object(reordered["objects"][0]["children"], "retained-alias")
+    assert find_object(reordered["objects"][1]["children"], "clue")
     assert run("migrate-maps", target)["files"] == []
 
 
@@ -279,6 +423,7 @@ def main(cli, executable, starter, font):
         assert state["map"] == "" and state["camera"] == [640, 360], state
         moved_map_resource(cli, project, executable, font, root, path, original)
         map_instances_in_one_scene(cli, executable, font, root)
+        map_progress_identity(executable, font, root)
         map_migration(cli, root)
 
 

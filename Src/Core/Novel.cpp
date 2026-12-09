@@ -1,17 +1,23 @@
 #include "Core/Novel.hpp"
+#include "Core/GameplayModules.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <deque>
 #include <stdexcept>
 #include <utility>
 
 namespace cn {
+
+NovelSourceError::NovelSourceError(const fs::path& file,int line,const std::string& message)
+    :std::runtime_error(file.string()+":"+std::to_string(line)+": "+message),file(file),line(line),detail(message) {}
+
 namespace {
 using Kind=NovelInstruction::Kind;
 
 [[noreturn]] void error(const fs::path& file,int line,const std::string& message) {
-    throw std::runtime_error(file.string()+":"+std::to_string(line)+": "+message);
+    throw NovelSourceError(file,line,message);
 }
 
 struct Token {
@@ -159,6 +165,11 @@ private:
         return std::size_t(it-names.begin());
     }
 
+    std::string actor(const Line& line,const Token& token) const {
+        if (token.quoted || !speakers_.contains(token.text)) fail(line,"Unknown character: "+token.text);
+        return token.text;
+    }
+
     void statement(const Line& line) {
         const auto& t=line.tokens;
         const auto keyword=[&](std::string_view word){ return is(t[0],word); };
@@ -175,12 +186,27 @@ private:
             auto& command=result_.instructions[emit(Kind::Show,line)];
             command.text=image(line,t[1]);
             command.target=t.size()==2?1:slot(line,t[3]);
+        } else if (keyword("show") && (t.size()==3 || (t.size()==5 && is(t[3],"at")))) {
+            auto& command=result_.instructions[emit(Kind::Show,line)];
+            command.name=actor(line,t[1]);
+            command.text=image(line,t[2]);
+            command.target=t.size()==3?1:slot(line,t[4]);
+        } else if (keyword("pose") && t.size()==3) {
+            auto& command=result_.instructions[emit(Kind::Pose,line)];
+            command.name=actor(line,t[1]);
+            command.text=image(line,t[2]);
+        } else if (keyword("animate") && t.size()==3 && is(t[2],"hop")) {
+            result_.instructions[emit(Kind::Hop,line)].name=actor(line,t[1]);
         } else if (keyword("hide") && t.size()==2) {
             result_.instructions[emit(Kind::Hide,line)].target=slot(line,t[1]);
         } else if ((keyword("call") || keyword("jump")) && t.size()==2 && identifier(t[1])) {
             result_.instructions[emit(keyword("call")?Kind::Call:Kind::Jump,line)].name=t[1].text;
         } else if ((keyword("voice") || keyword("load_scene")) && t.size()==2 && t[1].quoted && !t[1].text.empty()) {
             result_.instructions[emit(keyword("voice")?Kind::Voice:Kind::LoadScene,line)].text=t[1].text;
+        } else if (keyword("action") && t.size()==3 && !t[1].quoted && t[2].quoted && !t[2].text.empty()) {
+            auto& command=result_.instructions[emit(Kind::ModuleAction,line)];
+            command.name=t[1].text;
+            command.text=t[2].text;
         } else if (keyword("return") && t.size()==1) {
             emit(Kind::Return,line);
         } else {
@@ -291,7 +317,30 @@ std::size_t NovelProgram::entry(std::string_view label) const {
 }
 
 NovelProgram compileNovel(std::string_view source,const fs::path& file) {
-    return Compiler(source,file).compile();
+    auto program=Compiler(source,file).compile();
+    // Keep saved instruction addresses tied to the same script across Player processes.
+    program.revision=14695981039346656037ull;
+    for (unsigned char byte:source) program.revision=(program.revision^byte)*1099511628211ull;
+    return program;
+}
+
+NovelProgram compileProjectNovel(std::string_view source,const fs::path& file,const Json& manifest) {
+    auto program=compileNovel(source,file);
+    for (auto& command:program.instructions) {
+        if (command.kind!=Kind::ModuleAction) continue;
+        try {
+            const auto action=resolveModuleAction(manifest,command.name,command.text);
+            if (!action) throw std::runtime_error("Unknown module action: "+command.name);
+            if (action->kind!=InteractionAction::Kind::SetVariable)
+                throw std::runtime_error("Module action is not available in a novel: "+command.name);
+            command.kind=Kind::Set;
+            command.variable=action->variable;
+            command.value=action->value;
+        } catch (const std::exception& failure) {
+            error(file,command.line,failure.what());
+        }
+    }
+    return program;
 }
 
 void validateNovel(const NovelProgram& program,const Project& project,NovelMode mode,
@@ -306,7 +355,7 @@ void validateNovel(const NovelProgram& program,const Project& project,NovelMode 
             const auto& command=program.instructions[cursor++];
             try {
                 switch (command.kind) {
-                    case Kind::Scene: case Kind::Show: case Kind::Portrait: case Kind::Voice:
+                    case Kind::Scene: case Kind::Show: case Kind::Pose: case Kind::Portrait: case Kind::Voice:
                         if (!command.text.empty() && !fs::is_regular_file(project.asset(command.text)))
                             throw std::runtime_error("Missing asset: "+command.text);
                         break;
@@ -338,16 +387,122 @@ void validateNovel(const NovelProgram& program,const Project& project,NovelMode 
 
 NovelSession::NovelSession(const NovelProgram& program,std::string_view entry):cursor_(program.entry(entry)) {}
 
+Json NovelSession::snapshot(const NovelProgram& program) const {
+    if (frame_.wait!=NovelFrame::Wait::Line && frame_.wait!=NovelFrame::Wait::Choice)
+        throw std::runtime_error("The novel is not waiting at a line or choice");
+    return {{"version",1},{"revision",program.revision},{"cursor",cursor_},{"returns",returns_},
+            {"background",frame_.background},{"portrait",frame_.portrait},{"voice",frame_.voice},
+            {"sprites",frame_.sprites},{"actors",frame_.actors}};
+}
+
+NovelSession NovelSession::restore(const NovelProgram& program,const Json& snapshot) {
+    if (snapshot.at("version")!=1 || snapshot.at("revision")!=program.revision)
+        throw std::runtime_error("The save uses a different revision of the novel");
+    const auto address=[&](const Json& value) {
+        if (!value.is_number_integer() || value<1 || value>program.instructions.size())
+            throw std::runtime_error("Invalid novel instruction address");
+        return value.get<std::size_t>();
+    };
+    NovelSession session(program,{});
+    session.cursor_=address(snapshot.at("cursor"));
+    const auto& stack=snapshot.at("returns");
+    if (!stack.is_array() || stack.size()>128) throw std::runtime_error("Invalid novel call stack");
+    for (const auto& saved:stack) {
+        const auto next=address(saved);
+        if (program.instructions[next-1].kind!=Kind::Call) throw std::runtime_error("Invalid novel return address");
+        session.returns_.push_back(next);
+    }
+
+    auto& frame=session.frame_;
+    const auto& command=program.instructions[session.cursor_-1];
+    frame.line=command.line;
+    if (command.kind==Kind::Say) {
+        frame.wait=NovelFrame::Wait::Line;
+        frame.speaker=command.name;
+        frame.text=command.text;
+        frame.seconds=command.seconds;
+    } else if (command.kind==Kind::Menu) {
+        frame.wait=NovelFrame::Wait::Choice;
+        session.choices_=command.options;
+        for (const auto& option:command.options) frame.choices.push_back(option.text);
+    } else throw std::runtime_error("The saved novel position is not a line or choice");
+    frame.background=snapshot.at("background");
+    frame.portrait=snapshot.at("portrait");
+    frame.voice=snapshot.at("voice");
+    if (snapshot.at("sprites").size()!=frame.sprites.size() || snapshot.at("actors").size()!=frame.actors.size())
+        throw std::runtime_error("Invalid saved novel stage");
+    frame.sprites=snapshot.at("sprites");
+    frame.actors=snapshot.at("actors");
+    return session;
+}
+
 void NovelSession::advance(const NovelProgram& program,Json& game,Json& scene) {
+    bool reached=false;
+    run(program,game,scene,program.instructions.size(),reached);
+}
+
+void NovelSession::seek(const NovelProgram& program,Json& game,Json& scene,int sourceLine) {
+    auto target=program.instructions.size();
+    int nearest=0;
+    for (std::size_t i=0;i<program.instructions.size();++i) {
+        const auto& command=program.instructions[i];
+        if (command.line<sourceLine || (nearest && command.line>=nearest) ||
+            (command.kind==Kind::Jump && command.name.empty())) continue;
+        target=i;
+        nearest=command.line;
+    }
+    if (!nearest) error(program.file,sourceLine,"No story statement at or after the cursor");
+
+    struct Route { NovelSession session; Json game,scene; bool reached=false; };
+    std::deque<Route> pending{{*this,game,scene}};
+    constexpr int limit=4096;
+    for (int steps=0;!pending.empty() && steps<limit;++steps) {
+        auto route=std::move(pending.front());
+        pending.pop_front();
+        route.session.run(program,route.game,route.scene,target,route.reached);
+        const auto& frame=route.session.frame();
+        if (frame.wait!=NovelFrame::Wait::Line && frame.wait!=NovelFrame::Wait::Choice) continue;
+        if (route.reached) {
+            *this=std::move(route.session);
+            changedVariables_=false;
+            game=std::move(route.game);
+            scene=std::move(route.scene);
+            return;
+        }
+        if (frame.wait==NovelFrame::Wait::Line) pending.push_back(std::move(route));
+        else {
+            for (std::size_t i=0;i<frame.choices.size() && pending.size()<limit;++i) {
+                auto branch=route;
+                branch.session.choose(i);
+                pending.push_back(std::move(branch));
+            }
+        }
+    }
+    error(program.file,sourceLine,"Could not reach an interactive frame from the entry label");
+}
+
+void NovelSession::run(const NovelProgram& program,Json& game,Json& scene,std::size_t target,bool& reached) {
     if (!choices_.empty()) return;
     frame_.wait=NovelFrame::Wait::End;
     frame_.speaker.clear();
     frame_.text.clear();
     frame_.voice.clear();
     frame_.choices.clear();
+    frame_.hops={};
     frame_.seconds=0.f;
     changedVariables_=false;
+    const auto actorSlot=[&](const NovelInstruction& command) {
+        const auto at=std::ranges::find(frame_.actors,command.name);
+        if (at==frame_.actors.end()) error(program.file,command.line,"Character is not on stage: "+command.name);
+        return std::size_t(at-frame_.actors.begin());
+    };
+    const auto clearSlot=[this](std::size_t slot) {
+        frame_.actors[slot].clear();
+        frame_.sprites[slot].clear();
+        frame_.hops[slot]=false;
+    };
     for (int steps=0; cursor_<program.instructions.size(); ++steps) {
+        reached|=cursor_==target;
         const auto& command=program.instructions[cursor_++];
         if (steps==10000 || returns_.size()>128) error(program.file,command.line,"Execution reached a loop without dialogue");
         frame_.line=command.line;
@@ -358,15 +513,34 @@ void NovelSession::advance(const NovelProgram& program,Json& game,Json& scene) {
                 frame_.text=command.text;
                 frame_.seconds=command.seconds;
                 return;
-            case Kind::Scene: frame_.background=command.text; frame_.sprites={}; break;
-            case Kind::Show: frame_.sprites.at(command.target)=command.text; break;
-            case Kind::Hide: frame_.sprites.at(command.target).clear(); break;
+            case Kind::Scene:
+                frame_.background=command.text;
+                frame_.sprites={};
+                frame_.actors={};
+                frame_.hops={};
+                break;
+            case Kind::Show: {
+                if (!command.name.empty()) {
+                    const auto from=std::ranges::find(frame_.actors,command.name);
+                    if (from!=frame_.actors.end() && std::size_t(from-frame_.actors.begin())!=command.target)
+                        clearSlot(std::size_t(from-frame_.actors.begin()));
+                }
+                if (frame_.actors[command.target]!=command.name) clearSlot(command.target);
+                frame_.actors[command.target]=command.name;
+                frame_.sprites[command.target]=command.text;
+                break;
+            }
+            case Kind::Pose: frame_.sprites[actorSlot(command)]=command.text; break;
+            case Kind::Hop: frame_.hops[actorSlot(command)]=true; break;
+            case Kind::Hide: clearSlot(command.target); break;
             case Kind::Portrait: frame_.portrait=command.text; break;
             case Kind::Voice: frame_.voice=command.text; break;
             case Kind::Set:
                 setVariable(command.variable,game,scene,command.value);
                 changedVariables_=true;
                 break;
+            case Kind::ModuleAction:
+                error(program.file,command.line,"Compile this novel with the project module settings");
             case Kind::If: {
                 const bool equal=variable(command.variable,game,scene)==command.value;
                 if (equal==(command.name=="!=")) cursor_=command.target;

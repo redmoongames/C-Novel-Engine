@@ -40,6 +40,7 @@ namespace cn::studio::qt {
 class MapCanvas;
 class UiEditor;
 class GameView;
+class FrameProfiler;
 class ProjectLauncher;
 class ProjectCreationPage;
 class InspectorPanel;
@@ -55,7 +56,7 @@ class RoomPanel;
 
 class StudioWindow final : public QMainWindow {
 public:
-    StudioWindow();
+    explicit StudioWindow(fs::path projectsRoot={});
     ~StudioWindow() override;
     void openProject(const fs::path& path, std::string scene = {});
 
@@ -67,6 +68,7 @@ private:
     enum class MapTool { Select, Brush, Erase, Rectangle, Sample, Fill, Hand };
     MapTool visualTool() const;
     void chooseProject();
+    void editProjectAudio();
     void loadProjectList();
     void loadProject(Project project,std::string scene);
     bool leaveProject();
@@ -74,6 +76,8 @@ private:
     void closeProject();
     void showProjectCreation();
     void createProject(const fs::path& directory,const std::string& name,const fs::path& folder);
+    void openTutorial(const std::string& name,const std::string& resource);
+    fs::path projectsDirectory() const;
     void recentProjects();
     void editSettings();
     void buildProject();
@@ -180,7 +184,7 @@ private:
     void editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent);
     Json deleteObjects(const std::vector<std::string>& ids,const std::string* agentConfirmation=nullptr);
     bool editMapFile(const std::string& target,const std::string& path);
-    Json applySceneObjectEdit(const std::function<SceneObjectEdit(const ReadScene&)>& planEdit,
+    Json applySceneObjectEdit(const std::function<SceneObjectEdit(const ReadScene&,const ReadReferenceIndex&)>& planEdit,
                               bool mapFileEdit,const std::string* agentConfirmation=nullptr);
     bool hasObjectClipboard() const;
     void selectNovelLayout(const std::string& novelMode={});
@@ -197,18 +201,20 @@ private:
     void editHistory(bool redo);
     void editSceneHistory(bool redo);
     void trackLinkedHistory(const Document::HistoryGroup& group);
-    std::set<std::string,std::less<>> scenesToSave(const std::string& id) const;
+    std::set<std::string,std::less<>> scenesToSave(std::set<std::string,std::less<>> scenes) const;
     void saveLinkedScenes(const std::string& id);
-    void finishPendingSceneSave();
+    void saveProjectDocuments(std::set<std::string,std::less<>> scenes,const std::vector<std::string>& assetTabs);
+    void finishPendingProjectSave();
     void saveCurrent();
     bool sceneNeedsSave(const Document& document) const;
     void saveScene();
     void saveAll();
     void closeFocusedTab();
     void launchPreview(const std::string& scene,const std::string& novel={},bool editing=false,
-                       const std::string& novelEntry={},const std::string& detachedNovel={});
+                       const std::string& novelEntry={},const std::string& detachedNovel={},
+                       int novelLine=0,AssetEditor* frameEditor=nullptr);
     void playScene(const std::string& novel={});
-    void playNovel(bool chooseEntry=false,AssetEditor* editor=nullptr);
+    void playNovel(bool chooseEntry=false,AssetEditor* editor=nullptr,int novelLine=0,bool still=false);
     void setupPreviewControls();
     void refreshPreviewControls();
     void setPreviewPaused(bool paused);
@@ -234,15 +240,16 @@ private:
         std::map<std::string,std::string,std::less<>> canvasAssets;
     };
     std::map<std::string,SceneTab> documents_;
-    struct PendingSceneSave {
+    struct PendingProjectSave {
         struct Revision {
             std::string disk;
             Json snapshot;
         };
         std::map<std::string,Revision,std::less<>> scenes;
+        std::map<std::string,std::string,std::less<>> assetRevisions;
         std::vector<std::pair<Document::HistoryGroup,bool>> groups;
     };
-    std::optional<PendingSceneSave> pendingSceneSave_;
+    std::optional<PendingProjectSave> pendingProjectSave_;
     std::set<Document::HistoryGroup> unsavedSceneGroups_;
     std::map<std::string,AssetEditor*> assetEditors_;
     AssetEditor* activeAsset_=nullptr;
@@ -252,8 +259,10 @@ private:
     QPointer<MapCanvas> colorPreviewCanvas_;
     Workspace* workspace_;
     GameView* gameView_;
+    FrameProfiler* frameProfiler_=nullptr;
     QStackedWidget* screens_;
     ProjectLauncher* launcher_=nullptr;
+    fs::path projectsDirectory_;
     ProjectCreationPage* projectCreation_;
     QFutureWatcher<ProjectCatalog>* projectList_=nullptr;
     QToolBar* sceneToolbar_=nullptr;
@@ -309,6 +318,7 @@ private:
     std::unique_ptr<QTemporaryDir> preview_;
     QTimer previewStopTimer_, combatPreviewTimer_;
     QAction* combatGuides_=nullptr;
+    QAction* projectAudio_=nullptr;
     fs::path previewStatePath_;
     fs::file_time_type previewStateStamp_{};
     std::string previewCombatScene_;

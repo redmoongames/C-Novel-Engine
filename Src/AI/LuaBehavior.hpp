@@ -35,12 +35,12 @@ class LuaBehavior {
 public:
     explicit LuaBehavior(const std::filesystem::path& path,const std::string* overrideSource=nullptr);
     ~LuaBehavior();
+    bool start();
     BehaviorIntent update(float dt,const BehaviorContext& context);
     bool notify(BehaviorEvent event,const BehaviorEventData& data);
     const std::string& error() const { return error_; }
 
 private:
-    bool start();
     struct State;
     std::unique_ptr<State> vm_;
     std::string error_;

@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "intro",
+  "name": "Переправа",
+  "objects": [
+    { "id": "intro-story", "type": "VisualNovel", "name": "Вызов стража",
+      "asset": "Assets/Novels/crossing.novel", "entry": "start", "mode": "fullscreen", "autoplay": true }
+  ]
+}

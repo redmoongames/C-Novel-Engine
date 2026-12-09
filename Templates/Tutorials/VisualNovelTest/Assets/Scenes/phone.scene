@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "phone",
+  "name": "Огонёк в окне · Переписка",
+  "saveNovel": true,
+  "objects": [
+    {
+      "id": "story",
+      "type": "VisualNovel",
+      "name": "Visual Novel",
+      "asset": "Assets/Novels/story.novel",
+      "entry": "start",
+      "viewCanvas": "phone-canvas",
+      "mode": "fullscreen",
+      "autoplay": true
+    },
+    {
+      "id": "phone-canvas",
+      "type": "Interface",
+      "name": "Canvas",
+      "editorName": "Переписка в телефоне",
+      "asset": "Assets/UI/phone.ui"
+    }
+  ]
+}

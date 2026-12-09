@@ -1,0 +1,31 @@
+<rml version="2" role="rpg" input="modal" focus="restart">
+  <head>
+    <title>Огонёк в окне</title>
+    <style>
+      body {
+        width: 100%; height: 100%; margin: 0;
+        display: flex; align-items: center; justify-content: center;
+        background-color: #111a23; color: #fff4e8;
+      }
+      .ending { width: 80%; max-width: 368dp; text-align: center; }
+      h1 { display: block; font-size: 32dp; margin: 0 0 8dp; }
+      p { display: block; color: #c6d0dc; font-size: 17dp; margin: 0 0 24dp; }
+      button {
+        display: block; margin: 8dp 0 0; padding: 10dp 14dp;
+        border: 1dp #526879; background-color: #223b55; color: #fff4e8;
+        font-size: 17dp; tab-index: auto;
+      }
+      button:hover, button:focus { background-color: #315476; border-color: #a9ddd8; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <div class="ending">
+      <h1>Огонёк в окне</h1>
+      <p>Конец</p>
+      <button id="restart" data-action="new_game startup" data-key="Return">Начать сначала</button>
+      <button id="novel-history" data-action="novel.history">История реплик</button>
+      <button id="return-to-menu" data-action="main_menu">Главное меню</button>
+      <button id="quit" data-action="quit">Выйти</button>
+    </div>
+  </body>
+</rml>

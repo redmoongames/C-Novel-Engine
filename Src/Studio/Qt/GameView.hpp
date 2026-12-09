@@ -3,6 +3,7 @@
 #include "Core/Project.hpp"
 
 #include <QImage>
+#include <QHash>
 #include <QTimer>
 #include <QWidget>
 
@@ -15,6 +16,8 @@ public:
     void finish();
     void releaseInput();
     void receiveFrames(QByteArray bytes);
+    void beginProfile();
+    void finishProfile(Json* capture=nullptr);
 
 protected:
     bool focusNextPrevChild(bool next) override;
@@ -35,8 +38,15 @@ private:
     void sendButton(QMouseEvent*,bool down);
 
     fs::path session_;
-    QByteArray frames_;
+    QByteArray partialFrame_;
     QImage image_;
+    struct Presentation {
+        double decodeMs=0;
+        std::optional<double> paintMs;
+    };
+    QHash<quint64,Presentation> presentation_;
+    quint64 imageFrame_=0;
+    bool profiling_=false;
     QTimer timer_;
     Json input_=Json::array();
     std::optional<Json> motion_;

@@ -1,0 +1,14 @@
+{
+  "Continue": "Дальше",
+  "Slot": "Слот",
+  "Empty": "Пусто",
+  "Unreadable save": "Сохранение не читается",
+  "Profile storage is unavailable": "Хранилище недоступно",
+  "Could not load this save": "Не удалось загрузить сохранение. Возможно, сценарий изменился.",
+  "Select the same slot again to overwrite it": "Нажмите на этот слот ещё раз, чтобы перезаписать его.",
+  "Open choice": "Открытый выбор",
+  "Choice": "Выбор",
+  "Game saved": "Игра сохранена",
+  "Could not write this save": "Не удалось записать сохранение",
+  "Could not save settings": "Не удалось сохранить настройки"
+}

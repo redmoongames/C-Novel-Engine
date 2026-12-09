@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "startup",
+  "name": "Огонёк в окне",
+  "saveNovel": true,
+  "objects": [
+    {
+      "id": "story",
+      "type": "VisualNovel",
+      "name": "Visual Novel",
+      "asset": "Assets/Novels/story.novel",
+      "entry": "start",
+      "viewCanvas": "story-canvas",
+      "mode": "fullscreen",
+      "autoplay": true
+    },
+    {
+      "id": "story-canvas",
+      "type": "Interface",
+      "name": "Canvas",
+      "editorName": "Спрайты в полный рост",
+      "asset": "Assets/UI/story.ui"
+    }
+  ]
+}

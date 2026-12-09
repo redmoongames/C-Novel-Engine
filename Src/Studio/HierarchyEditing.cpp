@@ -1,5 +1,6 @@
 #include "Core/Gameplay.hpp"
 #include "Studio/HierarchyEditing.hpp"
+#include "Core/MapInstance.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "World/Map2D.hpp"
 
@@ -53,16 +54,18 @@ void keepTiledLightAliasesOnCopiedMaps(Json& nodes,bool insideMap=false) {
 
 using ObjectIdMap=std::map<std::string,std::string,std::less<>>;
 
-std::vector<std::string> regenerateIds(Json& copies,const Json& destination,ObjectIdMap* imported=nullptr) {
+std::vector<std::string> regenerateIds(Json& copies,const Json& destination,std::string_view sourceScene,
+                                       std::string_view destinationScene,ObjectIdMap* imported=nullptr) {
     ObjectIds used{"scene"};
     collectIds(destination,used);
-    ObjectIdMap replacements;
+    ObjectIdMap replacements,maps;
     visitObjects(copies,[&](Json& node){
         const auto original=node.at("id").get<std::string>();
         if (original.empty()) throw std::runtime_error("У объекта отсутствует ID");
         const auto id=imported && used.insert(original).second?original:nextId(used,original);
         if (!replacements.emplace(original,id).second)
             throw std::runtime_error("В копии обнаружен повторяющийся ID объекта");
+        if (sceneObjectType(node)=="Map2D") maps.emplace(original,id);
         node["id"]=id;
         node.erase(mapAssetDraftField);
         if (!imported) node.erase("storageAsset");
@@ -71,6 +74,10 @@ std::vector<std::string> regenerateIds(Json& copies,const Json& destination,Obje
         rewriteObjectLinks(node,[&](const std::string& target,const char*) {
             const auto mapped=replacements.find(target);
             return mapped==replacements.end()?target:mapped->second;
+        });
+        if (!maps.empty()) rewriteMapSceneLinks(node,sourceScene,destinationScene,[&](const std::string& target) {
+            const auto map=maps.find(target);
+            return map==maps.end()?nullptr:&map->second;
         });
     });
     keepTiledLightAliasesOnCopiedMaps(copies);
@@ -241,11 +248,7 @@ void validateFolderProjection(const Json& scene) {
 
 void bindCopiedMaps(const Project& project,Json& scene,const std::vector<std::string>& inserted) {
     const auto bind=[&](auto& self,Json& node)->void {
-        if (node.contains("mapFile")) {
-            node["mapFile"]=nextMapFile(project,scene);
-            node.erase("mapAssetId");
-            node.erase("mapObjectScope");
-        }
+        if (node.contains("mapFile")) assignNewMapFile(project,scene,node);
         if (node.contains("children")) for (auto& child:node.at("children")) self(self,child);
     };
     for (const auto& id:inserted)
@@ -287,7 +290,8 @@ std::vector<std::string> duplicateSceneObjects(const Project& project,Document& 
         throw std::runtime_error("Tile Map 2D копируется вместе с картой");
     std::vector<std::string> sources;
     for (const auto& node : copies) sources.push_back(node.at("id").get<std::string>());
-    auto inserted=regenerateIds(copies,document.data.at("objects"));
+    const auto sceneId=document.data.value("id",std::string{});
+    auto inserted=regenerateIds(copies,document.data.at("objects"),sceneId,sceneId);
     std::map<std::string,Json,std::less<>> duplicates;
     for (std::size_t i=0;i<sources.size();++i)
         duplicates.emplace(sources[i],std::move(copies.at(i)));
@@ -298,7 +302,8 @@ std::vector<std::string> duplicateSceneObjects(const Project& project,Document& 
     return inserted;
 }
 
-std::vector<std::string> pasteSceneObjects(const Project& project, Document& document,const std::string& parent,Json objects) {
+std::vector<std::string> pasteSceneObjects(const Project& project, Document& document,const std::string& parent,Json objects,
+                                          std::string_view sourceScene) {
     if (!objects.is_array()) throw std::runtime_error("Некорректная копия объектов");
     if (objects.empty()) return {};
     normalizeTileObjects(objects);
@@ -312,7 +317,7 @@ std::vector<std::string> pasteSceneObjects(const Project& project, Document& doc
         }
     }
     validateInsertion(nodes,parentId,objects);
-    auto inserted=regenerateIds(objects,document.data.at("objects"));
+    auto inserted=regenerateIds(objects,document.data.at("objects"),sourceScene,document.data.value("id",std::string{}));
     document.change([&](Json& scene){
         auto& roots=scene.at("objects");
         auto* destination=&roots;
@@ -336,7 +341,7 @@ std::string importSceneComponent(const Project& project,Document& document,Json 
     normalizeMechanicObjects(objects);
     validateInsertion(document.data.at("objects"),"scene",objects);
     ObjectIdMap ids;
-    const auto id=regenerateIds(objects,document.data.at("objects"),&ids).front();
+    const auto id=regenerateIds(objects,document.data.at("objects"),{}, {},&ids).front();
     auto& imported=objects.front();
     if (sceneObjectType(imported)=="Map2D") loadMapAssetDraft(project,imported);
     document.change([&](Json& data){
@@ -579,10 +584,29 @@ void updateMapReferences(Json& scene,const std::string& sceneId,const std::strin
     });
 }
 
+void reportAssetMapLinks(Json& references,const ReadReferenceIndex& readReferences,const std::string& targetScene,
+                         const std::string& defaultMap,const char* effect,const std::string& replacement) {
+    if (!readReferences || defaultMap.empty()) return;
+    const auto index=readReferences();
+    const auto& scenes=index.at("scenes");
+    const auto links=scenes.find(targetScene);
+    if (links==scenes.end()) return;
+    for (const auto& link:*links) {
+        const auto& file=link.at("file").get_ref<const std::string&>();
+        const auto extension=fs::path(file).extension();
+        if ((extension!=".ui" && extension!=".rml" && extension!=".novel") ||
+            !link.value("map",std::string{}).empty()) continue;
+        auto reference=Json{{"scene",targetScene},{"object",""},{"field",link.at("field")},{"file",file},
+                            {"target",defaultMap},{"effect",effect},{"replacement",replacement}};
+        if (link.contains("line")) reference["line"]=link.at("line");
+        references.push_back(std::move(reference));
+    }
+}
+
 }
 
 SceneObjectEdit planSceneDeletion(const Project& project,const std::string& sceneId,const std::vector<std::string>& ids,
-                                  const ReadScene& readScene) {
+                                  const ReadScene& readScene,const ReadReferenceIndex& readReferences) {
     SceneObjectEdit plan;
     const ObjectIds requested(ids.begin(),ids.end());
     if (requested.empty()) return plan;
@@ -631,13 +655,15 @@ SceneObjectEdit planSceneDeletion(const Project& project,const std::string& scen
         updateReferencesAcrossScenes(project,sceneId,scene,readScene,plan,[&](Json& source,const std::string& id){
             updateMapReferences(source,id,sceneId,maps,oldDefault,newDefault,plan.references);
         });
+        if (maps.contains(oldDefault))
+            reportAssetMapLinks(plan.references,readReferences,sceneId,oldDefault,"use_default_map",newDefault);
     }
     plan.scenes.emplace(sceneId,std::move(scene));
     return plan;
 }
 
 SceneObjectEdit planMapFileEdit(const Project& project,const std::string& sceneId,const std::string& target,
-                                const std::string& path,const ReadScene& readScene) {
+                                const std::string& path,const ReadScene& readScene,const ReadReferenceIndex& readReferences) {
     SceneObjectEdit plan;
     const auto& original=readScene(sceneId);
     auto scene=original;
@@ -655,7 +681,7 @@ SceneObjectEdit planMapFileEdit(const Project& project,const std::string& sceneI
             visitObjects(map.at("children"),[&](const Json& object){ removed.erase(object.at("id").get<std::string>()); });
         removeObjectReferences(scene,sceneId,removed,&plan.references);
         if (const auto* mechanic=topDownMechanic(roots,mapId);
-            mechanic && mechanic->contains("mainCamera") && mechanic->at("mainCamera")!="" && !mechanicMainCamera(*mechanic)) {
+            mechanic && mechanic->contains("mainCamera") && mechanic->at("mainCamera")!="" && !mechanicMainCamera(roots,*mechanic)) {
             const auto& id=mechanic->at("id").get_ref<const std::string&>();
             plan.references.push_back({{"scene",sceneId},{"object",id},{"field","mainCamera"},
                 {"target",mechanic->at("mainCamera")},{"effect","remove_link"},{"replacement",""}});
@@ -664,16 +690,20 @@ SceneObjectEdit planMapFileEdit(const Project& project,const std::string& sceneI
 
         const auto defaultMap=defaultMapId(scene);
         updateReferencesAcrossScenes(project,sceneId,scene,readScene,plan,[&](Json& source,const std::string& id){
-            const auto clearSpawn=[&](Json& link,const std::string& object,const std::string& path,const char* field){
+            const auto retarget=[&](Json& link,const std::string& object,const std::string& fieldPath,const char* field){
                 const auto spawn=link.value(field,std::string{});
-                if (spawn.empty() || world.spawns.contains(spawn)) return;
-                plan.references.push_back({{"scene",id},{"object",object},{"field",path},{"target",spawn},
-                                           {"effect","use_map_spawn"},{"replacement",""}});
-                link.erase(field);
+                if (!spawn.empty() && !world.spawns.contains(spawn)) {
+                    plan.references.push_back({{"scene",id},{"object",object},{"field",fieldPath},{"target",spawn},
+                                               {"effect","use_map_spawn"},{"replacement",""}});
+                    link.erase(field);
+                } else {
+                    plan.references.push_back({{"scene",id},{"object",object},{"field",fieldPath},{"target",mapId},
+                                               {"effect","use_replacement_map"},{"replacement",path}});
+                }
             };
             const auto usesMap=[&](const std::string& value){ return (value.empty()?defaultMap:value)==mapId; };
             if (source.value("backgroundScene",std::string{})==sceneId && usesMap(source.value("backgroundMap",std::string{})))
-                clearSpawn(source,"scene","backgroundSpawn","backgroundSpawn");
+                retarget(source,"scene","backgroundSpawn","backgroundSpawn");
             visitObjects(source.at("objects"),[&](Json& object){
                 for (const auto* field:{"on_interaction","on_enter"}) {
                     const auto list=object.find(field);
@@ -682,14 +712,30 @@ SceneObjectEdit planMapFileEdit(const Project& project,const std::string& sceneI
                         auto& action=list->at(i);
                         if (action.is_object() && action.value("type","")=="load_scene" && action.value("target","")==sceneId &&
                             usesMap(action.value("map",std::string{})))
-                            clearSpawn(action,object.at("id"),std::string(field)+"["+std::to_string(i)+"].spawn","spawn");
+                            retarget(action,object.at("id"),std::string(field)+"["+std::to_string(i)+"].spawn","spawn");
                     }
                 }
             });
         });
+        if (mapId==defaultMap)
+            reportAssetMapLinks(plan.references,readReferences,sceneId,mapId,"use_replacement_map",path);
     }
     plan.scenes.emplace(sceneId,std::move(scene));
     return plan;
+}
+
+std::vector<PreparedSceneEdit> prepareSceneEdits(SceneObjectEdit& plan,
+                                                const std::function<Document&(const std::string&)>& document) {
+    std::vector<PreparedSceneEdit> edits;
+    edits.reserve(plan.scenes.size());
+    for (auto& [id,data]:plan.scenes) {
+        auto& current=document(id);
+        if (readText(current.path)!=current.baseRevision())
+            throw std::runtime_error("Scene changed before applying the edit: "+id);
+        if (auto edit=current.prepareReplace(std::move(data))) edits.push_back({id,std::move(*edit)});
+    }
+    for (const auto& edit:edits) document(edit.id).reserveHistoryStep(false);
+    return edits;
 }
 
 }

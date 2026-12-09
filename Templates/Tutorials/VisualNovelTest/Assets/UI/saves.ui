@@ -1,0 +1,22 @@
+<rml version="2" role="rpg" input="modal">
+  <head>
+    <title>Слоты сохранения</title>
+    <link type="text/rcss" href="menus.rcss" />
+    <style>
+      .summary { display: block; margin-top: 2dp; font-size: 13dp; color: #c6d0dc; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <div class="panel">
+      <h1 data-if="saving_slots">Сохранить игру</h1>
+      <h1 data-if="!saving_slots">Загрузить игру</h1>
+      <button data-for="slot : save_slots" data-attr-id="slot.id" data-attr-data-action="slot.action"
+              data-class-selected="slot.selected" data-attrif-disabled="slot.disabled">
+        {{ slot.title }}
+        <span class="summary">{{ slot.text }}</span>
+      </button>
+      <p class="notice" data-if="menu_notice != ''">{{ menu_notice }}</p>
+      <button id="menu-back" class="back" data-action="menu.back">Назад</button>
+    </div>
+  </body>
+</rml>

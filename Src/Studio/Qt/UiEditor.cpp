@@ -621,9 +621,12 @@ void UiEditor::setElementEnabled(const QString& path,bool active) {
     });
 }
 
-void UiEditor::setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background) {
+void UiEditor::setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background,Json variables,
+                               std::optional<UiState> novel) {
     sceneResolution_=resolution;
     sceneBackground_=std::move(background);
+    sceneVariables_=std::move(variables);
+    novelPreview_=std::move(novel);
     if (!legacy_ && resolution.isValid()) {
         const QSignalBlocker blocker(size_);
         size_->insertItem(0,tr("Размер сцены (%1 × %2)").arg(resolution.width()).arg(resolution.height()),resolution);
@@ -760,7 +763,7 @@ void UiEditor::render() {
         }
     }
     if (sourceOverrides) next->ui.setSourceOverrides(sourceOverrides());
-    UiState sample;
+    UiState sample=novelPreview_.value_or(UiState{});
     sample.lives=3;
     sample.orbs=12;
     sample.hasLives=true;
@@ -774,9 +777,11 @@ void UiEditor::render() {
     next->ui.setLanguage(language_);
     next->ui.setTranslations(translate);
     sample.title=projectName_;
-    sample.speaker=tr("Имя персонажа").toStdString();
-    sample.text=tr("Пример реплики. Текст переносится, когда ширина окна меняется.").toStdString();
-    sample.canContinue=true;
+    if (!novelPreview_) {
+        sample.speaker=tr("Имя персонажа").toStdString();
+        sample.text=tr("Пример реплики. Текст переносится, когда ширина окна меняется.").toStdString();
+        sample.canContinue=true;
+    }
     sample.canResume=true;
     if (sample.rows.empty())
         for (int i=1;i<=6;++i) {
@@ -795,6 +800,7 @@ void UiEditor::render() {
         applyInventoryUi(sample,inventoryCatalog_,previewInventory,0,-1,translate);
     }
     next->ui.setState(sample);
+    next->ui.setVariables(gameVariables_,sceneVariables_);
     next->ui.open("document",doc);
     if (!interactive_->isChecked())
         next->ui.setPreviewState(selected().attribute("id").toStdString(),state_->currentData().toString().toStdString(),true);

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "id": "menu",
+  "name": "Главное меню",
+  "objects": [
+    {
+      "id": "main-menu",
+      "type": "Interface",
+      "name": "Главное меню",
+      "asset": "Assets/UI/menu.ui",
+      "canvas": { "input": "modal", "focus": "new-game" }
+    }
+  ]
+}

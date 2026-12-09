@@ -21,7 +21,7 @@ public:
     void setCatalog(ProjectCatalog catalog);
     void focusSearch();
     std::function<void(const fs::path&)> onOpen;
-    std::function<void()> onBrowse, onCreate, onRevealDirectory;
+    std::function<void()> onBrowse, onCreate, onRevealDirectory, onOpenVisualNovelTutorial;
     std::function<void(const QString&)> onLanguageSelected;
     std::function<void()> onFirstLaunchFinished;
 
