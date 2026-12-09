@@ -1,0 +1,106 @@
+name: Build Studio desktop previews
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/studio-preview.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --triplet x64-windows "--x-install-root=$PWD/vcpkg_installed" sdl3 sdl3-ttf libxml2 freetype harfbuzz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Studio
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_INSTALLED_DIR=$PWD/vcpkg_installed"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target cnovels_studio --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package Windows preview
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $package = "C-Novel-Studio"
+          New-Item -ItemType Directory $package | Out-Null
+          Copy-Item build/Bin/Release/C-Novel-Studio.exe, build/Bin/Release/cnovels_player.exe $package
+          Copy-Item vcpkg_installed/x64-windows/bin/*.dll $package
+          Copy-Item -Recurse build/Bin/Release/Resources, Documentation $package
+          Copy-Item Documentation.html, build/RmlUi-LICENSE.txt $package
+          Copy-Item Third-Party/Lua/LICENSE.txt "$package/Lua-LICENSE.txt"
+          windeployqt --release --dir $package "$package/C-Novel-Studio.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "$package/platforms/qwindows.dll")) { throw "Qt Windows platform plugin is missing" }
+          Compress-Archive $package "C-Novel-Studio-$version-Windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-windows-x64
+          path: 'C-Novel-Studio-*-Windows-x64.zip'
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-wayland libsdl3-dev libsdl3-ttf-dev libxml2-dev libfreetype-dev libharfbuzz-dev ninja-build
+      - name: Build Studio
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --target cnovels_studio --parallel 4
+      - name: Package Linux preview
+        shell: bash
+        run: |
+          version=$(cat VERSION)
+          package=C-Novel-Studio
+          mkdir -p "$package/bin/qt-plugins" "$package/lib"
+          cp build/Bin/C-Novel-Studio build/Bin/cnovels_player "$package/bin/"
+          cp -a build/Bin/Resources "$package/bin/"
+          cp -a Documentation Documentation.html build/RmlUi-LICENSE.txt "$package/"
+          cp Third-Party/Lua/LICENSE.txt "$package/Lua-LICENSE.txt"
+          qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
+          for group in platforms imageformats platforminputcontexts wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do
+            if [ -d "$qt_plugins/$group" ]; then
+              cp -a "$qt_plugins/$group" "$package/bin/qt-plugins/"
+            fi
+          done
+          test -f "$package/bin/qt-plugins/platforms/libqxcb.so"
+          printf '[Paths]\nPlugins=qt-plugins\n' > "$package/bin/qt.conf"
+          find "$package/bin/qt-plugins" -name '*.so' -print0 | xargs -0 ldd > dependencies.txt
+          ldd "$package/bin/C-Novel-Studio" "$package/bin/cnovels_player" >> dependencies.txt
+          if grep 'not found' dependencies.txt; then exit 1; fi
+          awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' dependencies.txt | sort -u |
+            while read -r name path; do
+              case "$name" in
+                libc.so.*|libm.so.*|libdl.so.*|librt.so.*|libpthread.so.*|libresolv.so.*|libgcc_s.so.*|libstdc++.so.*|ld-linux*.so.*|libGL.so.*|libGLX.so.*|libEGL.so.*|libGLdispatch.so.*) continue ;;
+              esac
+              cp -L "$path" "$package/lib/$name"
+            done
+          cat > "$package/C-Novel-Studio" <<'EOF'
+          #!/bin/sh
+          dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+          export LD_LIBRARY_PATH="$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$dir/bin/C-Novel-Studio" "$@"
+          EOF
+          chmod +x "$package/C-Novel-Studio"
+          tar -czf "C-Novel-Studio-$version-Linux-x64.tar.gz" "$package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-linux-x64
+          path: 'C-Novel-Studio-*-Linux-x64.tar.gz'
+          if-no-files-found: error
