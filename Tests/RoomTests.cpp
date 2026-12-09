@@ -8,7 +8,7 @@
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
-#include <QDockWidget>
+#include <QMenu>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
@@ -225,35 +225,46 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     require(!canvas->world()->room->plan.walkable({2,5}),"One undo should restore the plan");
 
     auto* visualButton=window.findChild<QPushButton*>("openVisualMapEditor");
-    auto* dock=window.findChild<QDockWidget*>("visualMapEditor");
+    auto* editor=window.findChild<QWidget*>("visualMapEditor");
     auto* visual=static_cast<cn::studio::qt::MapCanvas*>(window.findChild<QWidget*>("visualMapCanvas"));
-    require(visualButton&&dock&&visual,"The map inspector must offer the visual editor");
+    require(visualButton&&editor&&visual,"The map inspector must offer the visual editor");
     visualButton->click();
     QTest::qWait(50);
-    require(dock->isVisible()&&dock->isFloating()&&dock->isAncestorOf(panel)&&visual->world()->room,
-        "Open the room editor with its canvas and controls in a floating dock");
+    require(editor->isVisible()&&editor->window()==&window&&!editor->isAncestorOf(panel)&&visual->world()->room,
+        "The visual editor can show the generated room while procedural tools stay in Rooms");
+    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,
+        visual->mapToCanvas({size*11.5,(cn::roomTopPadding+5.5)*size}).toPoint());
+    require(!visual->world()->room->plan.walkable({10,5}),
+        "The visual tile editor must not paint the room plan when Map 2D is selected");
+    workspace->activate("scene:"+project.startupScene());
+    workspace->activate("rooms");
+    canvas->frameMap();
     auto* tool=window.findChild<QComboBox*>("roomTool");
     tool->setCurrentIndex(1);
-    const auto first=visual->mapToCanvas({size*11.5,(cn::roomTopPadding+5.5)*size}).toPoint();
-    const auto last=visual->mapToCanvas({size*12.5,(cn::roomTopPadding+5.5)*size}).toPoint();
-    require(visual->rect().contains(first)&&visual->rect().contains(last),"Frame the room plan in the editor");
-    const auto decor=visual->world()->room->decor;
-    QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,first);
-    QTest::mouseMove(visual,last);
-    QTest::mouseRelease(visual,Qt::LeftButton,Qt::NoModifier,last);
+    const auto first=canvas->mapToCanvas({size*11.5,(cn::roomTopPadding+5.5)*size}).toPoint();
+    const auto last=canvas->mapToCanvas({size*12.5,(cn::roomTopPadding+5.5)*size}).toPoint();
+    require(canvas->rect().contains(first)&&canvas->rect().contains(last),"Frame the room plan on the scene canvas");
+    const auto decor=canvas->world()->room->decor;
+    QTest::mousePress(canvas,Qt::LeftButton,Qt::NoModifier,first);
+    QTest::mouseMove(canvas,last);
+    QTest::mouseRelease(canvas,Qt::LeftButton,Qt::NoModifier,last);
+    workspace->activate("visual-map");
     require(visual->world()->room->plan.walkable({10,5})&&canvas->world()->room->plan.walkable({11,5})&&
             visual->world()->room->wallAt(11,cn::roomTopPadding+4,visual->world()->columns)&&
             visual->world()->room->decor!=decor,"The new floor must regenerate both walls and decoration on both canvases");
-    window.findChild<QToolButton*>("toggleVisualMapDock")->click();
+    const auto assets=workspace->layout().groupWith("assets");
+    workspace->move("visual-map",assets,cn::studio::DropZone::Tabs,0);
     QTest::qWait(30);
-    require(!dock->isFloating()&&visual->world()->room->plan.walkable({10,5}),"Docking must keep the active room and edits");
+    require(workspace->layout().groupWith("visual-map")==assets && visual->world()->room->plan.walkable({10,5}),
+        "Moving the visual tab must keep the active room and edits");
     undo->trigger();
     require(!visual->world()->room->plan.walkable({10,5})&&!canvas->world()->room->plan.walkable({11,5}),
-        "One undo should erase the entire visual-editor rectangle on both canvases");
-    dock->close();
+        "One undo should erase the entire plan rectangle on both canvases");
+    workspace->close({"visual-map"});
     QTest::qWait(30);
-    require(dock->isHidden()&&!dock->isAncestorOf(panel),"Closing the dock must return the original room tools");
+    require(editor->isHidden()&&!editor->isAncestorOf(panel),"Closing the tab must return the original room tools");
 
+    workspace->activate("rooms");
     mode->setCurrentIndex(1);
     const auto region=canvas->mapToCanvas({size*3.5,(cn::roomTopPadding+1.5)*size}).toPoint();
     QTest::mouseClick(canvas,Qt::LeftButton,Qt::NoModifier,region);
@@ -280,7 +291,21 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
             placed.at("x")==5*size&&placed.at("y")==drop.y*size&&placed.at("collider")==true,
         "Changing a furniture variant must preserve its position and collider");
 
-    auto* create=window.findChild<QAction*>("createRoomMap");
+    hierarchy->setCurrentItem(hierarchy->topLevelItem(0)->child(0));
+    auto* addMenu=window.findChild<QPushButton*>("hierarchyAdd")->menu();
+    QMetaObject::invokeMethod(addMenu,"aboutToShow");
+    addMenu->findChild<QAction*>("createTileMap2D")->trigger();
+    require(canvas->world()->room->plan.wallHeight==3&&canvas->world()->furniture.size()==2,
+        "Nesting the room plan must preserve its geometry and furniture");
+    mode->setCurrentIndex(0);
+    window.findChild<QSpinBox*>("roomWallHeight")->setValue(2);
+    save->trigger();
+    const auto nestedRoom=project.readScene(project.startupScene()).at("objects")[0];
+    require(cn::mapTileSource(nestedRoom).at("roomLayout").at("wallHeight")==2&&
+            cn::loadMap2D(project,nestedRoom).room->plan.floor==canvas->world()->room->plan.floor,
+        "The nested room plan must remain editable and readable by the world loader");
+
+    auto* create=window.findChild<QPushButton*>("roomCreate");
     require(create,"Studio must expose the room creation command");
     bool configured=false;
     QTimer::singleShot(0,&window,[&] {
@@ -294,7 +319,7 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
         configured=true;
         dialog->accept();
     });
-    create->trigger();
+    create->click();
     require(configured&&canvas->world()->room->plan.columns==48&&canvas->world()->room->plan.rows==50&&
         canvas->world()->tileWidth==size&&canvas->world()->room->plan.wallHeight==24,
         "Room creation must honor grid, plan size and wall height");

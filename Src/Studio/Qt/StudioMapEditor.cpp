@@ -1,190 +1,405 @@
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/Qt/MapCanvas.hpp"
-#include "Studio/Qt/RoomPanel.hpp"
+#include "Studio/Qt/Workspace.hpp"
+#include "Studio/HierarchyEditing.hpp"
+#include "Studio/SceneEditing.hpp"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QComboBox>
-#include <QDockWidget>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QListView>
-#include <QPushButton>
-#include <QScrollArea>
-#include <QSpinBox>
-#include <QSplitter>
-#include <QToolButton>
+#include <QPainter>
+#include <QPainterPath>
+#include <QStyle>
+#include <QToolBar>
 #include <QVBoxLayout>
 
 namespace cn::studio::qt {
+namespace {
+constexpr std::uint32_t tileIndexMask=0x0fffffffu;
+constexpr int toolbarIconSize=18, toolbarButtonSize=24;
+
+enum class Icon { Hand, Select, Brush, Erase, Fill, Rectangle, Sample, Palette, Frame, Undo, Redo, Save };
+
+void drawIcon(QPainter& painter,Icon icon) {
+    switch (icon) {
+    case Icon::Hand: {
+        QPainterPath hand;
+        hand.moveTo(6,15.5);
+        hand.lineTo(3,10.5);
+        hand.quadTo(2.4,9.1,3.6,8.7);
+        hand.quadTo(4.4,8.6,5.3,10.2);
+        hand.lineTo(5.3,4.5);
+        hand.quadTo(5.3,2.5,7.4,3);
+        hand.lineTo(7.4,7.2);
+        hand.lineTo(7.4,2.8);
+        hand.quadTo(8.6,1,9.6,2.8);
+        hand.lineTo(9.6,7.2);
+        hand.lineTo(9.6,3.8);
+        hand.quadTo(10.7,2.1,11.8,3.8);
+        hand.lineTo(11.8,7.5);
+        hand.lineTo(11.8,5.7);
+        hand.quadTo(13.1,4.1,14.1,5.7);
+        hand.lineTo(14.1,11);
+        hand.quadTo(14.1,13.3,12.4,15.5);
+        hand.closeSubpath();
+        painter.drawPath(hand);
+        break;
+    }
+    case Icon::Select: {
+        auto pen=painter.pen();
+        pen.setStyle(Qt::DashLine);
+        painter.setPen(pen);
+        painter.drawRect(QRectF(3,3,12,12));
+        break;
+    }
+    case Icon::Brush: {
+        painter.drawPolygon(QPolygonF{{7.5,9},{12.7,2.7},{14.5,2.5},{15.5,3.5},{15.3,5.3},{9,10.5}});
+        QPainterPath bristles;
+        bristles.moveTo(9,10.5);
+        bristles.cubicTo(5.8,7.8,4,10.4,4,12.2);
+        bristles.quadTo(3.9,14,2,14.7);
+        bristles.cubicTo(5,16.9,11.8,14.2,9,10.5);
+        painter.drawPath(bristles);
+        break;
+    }
+    case Icon::Erase:
+        painter.translate(9,9);
+        painter.rotate(-45);
+        painter.drawRoundedRect(QRectF(-6.5,-3.6,13,7.2),1.2,1.2);
+        painter.drawLine(QPointF(-.5,-3.6),QPointF(-.5,3.6));
+        break;
+    case Icon::Fill: {
+        painter.drawPolygon(QPolygonF{{7,3},{13,9},{8,14},{2,8}});
+        painter.drawLine(QPointF(3.1,9.1),QPointF(12.9,9.1));
+        painter.drawLine(QPointF(5.7,2),QPointF(8.7,5));
+        QPainterPath drop;
+        drop.moveTo(14.5,10.5);
+        drop.cubicTo(16.2,12.8,17.4,14.8,14.5,15.5);
+        drop.cubicTo(11.6,14.8,12.8,12.8,14.5,10.5);
+        painter.drawPath(drop);
+        break;
+    }
+    case Icon::Rectangle:
+        painter.drawRect(QRectF(3,4,12,10));
+        break;
+    case Icon::Sample:
+        painter.drawPolygon(QPolygonF{{3,12},{10.5,4.5},{13.5,7.5},{6,15},{3,15}});
+        painter.drawRoundedRect(QRectF(11,2,4.5,4.5),1.2,1.2);
+        painter.drawLine(QPointF(8.7,4.2),QPointF(13.8,9.3));
+        break;
+    case Icon::Palette:
+        for (const int x : {3,10}) for (const int y : {3,10})
+            painter.drawRoundedRect(QRectF(x,y,5,5),.6,.6);
+        break;
+    case Icon::Frame:
+        painter.drawPolyline(QPolygonF{{3,7},{3,3},{7,3}});
+        painter.drawPolyline(QPolygonF{{11,3},{15,3},{15,7}});
+        painter.drawPolyline(QPolygonF{{15,11},{15,15},{11,15}});
+        painter.drawPolyline(QPolygonF{{7,15},{3,15},{3,11}});
+        break;
+    case Icon::Undo:
+    case Icon::Redo: {
+        if (icon==Icon::Redo) {
+            painter.translate(toolbarIconSize,0);
+            painter.scale(-1,1);
+        }
+        painter.drawPolyline(QPolygonF{{6,3.5},{2.5,7.5},{6,11.5}});
+        QPainterPath arrow(QPointF(2.5,7.5));
+        arrow.lineTo(10.5,7.5);
+        arrow.cubicTo(15,7.5,16.5,11.2,13.5,14.5);
+        painter.drawPath(arrow);
+        break;
+    }
+    case Icon::Save:
+        painter.drawPolygon(QPolygonF{{3,3},{12.5,3},{15,5.5},{15,15},{3,15}});
+        painter.drawPolyline(QPolygonF{{5.5,3},{5.5,7.5},{11,7.5},{11,3}});
+        painter.drawPolyline(QPolygonF{{5.5,15},{5.5,11},{12.5,11},{12.5,15}});
+        break;
+    }
+}
+
+QIcon toolbarIcon(Icon icon,const QPalette& palette) {
+    QIcon result;
+    for (const auto& [mode,group] : {std::pair{QIcon::Normal,QPalette::Active},
+                                    std::pair{QIcon::Disabled,QPalette::Disabled}}) {
+        QPixmap pixmap(toolbarIconSize*2,toolbarIconSize*2);
+        pixmap.setDevicePixelRatio(2);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(palette.color(group,QPalette::ButtonText),1.35,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        drawIcon(painter,icon);
+        painter.end();
+        result.addPixmap(pixmap,mode);
+    }
+    return result;
+}
+
+std::vector<RoomCell> cellsIn(QRect bounds) {
+    std::vector<RoomCell> cells;
+    if (bounds.isEmpty()) return cells;
+    cells.reserve(std::size_t(bounds.width())*bounds.height());
+    for (int y=bounds.top();y<=bounds.bottom();++y)
+        for (int x=bounds.left();x<=bounds.right();++x) cells.push_back({x,y});
+    return cells;
+}
+}
 
 void StudioWindow::setupVisualMapEditor() {
-    visualDock_=new QDockWidget(tr("Визуальный редактор карты"),this);
-    visualDock_->setObjectName("visualMapEditor");
-    visualDock_->setFeatures(QDockWidget::DockWidgetMovable|QDockWidget::DockWidgetFloatable|QDockWidget::DockWidgetClosable);
-    auto* body=new QWidget(visualDock_);
+    auto* body=new QWidget(workspace_);
+    visualEditor_=body;
+    body->setObjectName("visualMapEditor");
     auto* layout=new QVBoxLayout(body);
     layout->setContentsMargins(8,8,8,8);
-    auto* toolbar=new QHBoxLayout;
-    visualMapInfo_=new QLabel(body);
-    toolbar->addWidget(visualMapInfo_,1);
-    for (auto* action:{undo_,redo_,save_}) {
-        body->addAction(action);
-        auto* button=new QToolButton(body);
-        button->setDefaultAction(action);
-        toolbar->addWidget(button);
-    }
-    auto* fit=new QToolButton(body);
+    auto* toolbar=new QToolBar(body);
+    toolbar->setObjectName("visualMapToolbar");
+    toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    toolbar->setIconSize(QSize(toolbarIconSize,toolbarIconSize));
+    visualTools_=new QActionGroup(body);
+    const auto addButton=[toolbar](QAction* action){
+        toolbar->addAction(action);
+        if (auto* button=toolbar->widgetForAction(action)) {
+            button->setFixedSize(toolbarButtonSize,toolbarButtonSize);
+            button->setAccessibleName(action->text());
+        }
+    };
+    const auto tool=[&](MapTool mode,Icon icon,const QString& label,const char* name){
+        auto* action=new QAction(toolbarIcon(icon,body->palette()),label,visualTools_);
+        action->setObjectName(name);
+        action->setToolTip(label);
+        action->setCheckable(true);
+        action->setData(int(mode));
+        addButton(action);
+        return action;
+    };
+    tool(MapTool::Hand,Icon::Hand,tr("Рука"),"visualToolHand");
+    tool(MapTool::Select,Icon::Select,tr("Выделение"),"visualToolSelect");
+    tool(MapTool::Brush,Icon::Brush,tr("Кисть"),"visualToolBrush")->setChecked(true);
+    tool(MapTool::Erase,Icon::Erase,tr("Ластик"),"visualToolErase");
+    tool(MapTool::Fill,Icon::Fill,tr("Заливка"),"visualToolFill");
+    tool(MapTool::Rectangle,Icon::Rectangle,tr("Прямоугольник"),"visualToolRectangle");
+    tool(MapTool::Sample,Icon::Sample,tr("Пипетка"),"visualToolSample");
+    toolbar->addSeparator();
+    const auto command=[&](Icon icon,const QString& label){
+        auto* action=new QAction(toolbarIcon(icon,body->palette()),label,toolbar);
+        action->setToolTip(label);
+        addButton(action);
+        return action;
+    };
+    auto* palette=command(Icon::Palette,tr("Палитра тайлов"));
+    palette->setObjectName("visualOpenTilePalette");
+    auto* fit=command(Icon::Frame,tr("Вся карта"));
     fit->setObjectName("visualMapFit");
-    fit->setText(tr("Вся карта"));
-    toolbar->addWidget(fit);
-    auto* dock=new QToolButton(body);
-    dock->setObjectName("toggleVisualMapDock");
-    toolbar->addWidget(dock);
-    layout->addLayout(toolbar);
-
-    auto* split=new QSplitter(Qt::Horizontal,body);
-    split->setChildrenCollapsible(false);
-    auto* layers=new QWidget(split);
-    auto* layerLayout=new QVBoxLayout(layers);
-    layerLayout->setContentsMargins(0,0,4,0);
-    layerLayout->addWidget(new QLabel(tr("Слои"),layers));
-    visualLayers_=new QListView(layers);
-    visualLayers_->setObjectName("visualMapLayers");
-    visualLayers_->setModel(tileLayer_->model());
-    visualLayers_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    layerLayout->addWidget(visualLayers_,1);
-    layers->setMinimumWidth(128);
-    split->addWidget(layers);
-
-    auto* center=new QWidget(split);
-    auto* centerLayout=new QVBoxLayout(center);
-    centerLayout->setContentsMargins(0,0,0,0);
-    visualTool_=new QComboBox(center);
-    visualTool_->setObjectName("visualMapTool");
-    visualTool_->addItems({tr("Выделение объектов"),tr("Кисть"),tr("Ластик"),tr("Прямоугольник"),tr("Пипетка")});
-    visualTool_->setCurrentIndex(int(MapTool::Brush));
-    centerLayout->addWidget(visualTool_,0,Qt::AlignLeft);
-    visualCanvas_=new MapCanvas(center);
+    toolbar->addSeparator();
+    for (const auto& [action,icon]:{std::pair{undo_,Icon::Undo},std::pair{redo_,Icon::Redo},std::pair{save_,Icon::Save}}) {
+        body->addAction(action);
+        auto* buttonAction=command(icon,action->text());
+        buttonAction->setEnabled(action->isEnabled());
+        connect(action,&QAction::changed,buttonAction,[action,buttonAction]{ buttonAction->setEnabled(action->isEnabled()); });
+        connect(buttonAction,&QAction::triggered,action,&QAction::trigger);
+    }
+    layout->addWidget(toolbar);
+    auto* status=new QHBoxLayout;
+    status->setSpacing(6);
+    visualMapWarning_=new QLabel(body);
+    visualMapWarning_->setObjectName("visualMapWarning");
+    const auto warningIcon=body->style()->standardIcon(QStyle::SP_MessageBoxWarning);
+    visualMapWarning_->setPixmap(warningIcon.pixmap(QSize(16,16),body->devicePixelRatioF()));
+    status->addWidget(visualMapWarning_,0,Qt::AlignTop);
+    visualMapInfo_=new QLabel(body);
+    visualMapInfo_->setObjectName("visualMapInfo");
+    visualMapInfo_->setTextFormat(Qt::PlainText);
+    visualMapInfo_->setWordWrap(true);
+    status->addWidget(visualMapInfo_,1);
+    layout->addLayout(status);
+    visualCanvas_=new MapCanvas(body);
     visualCanvas_->setObjectName("visualMapCanvas");
     visualCanvas_->showCombatGuides(false);
-    centerLayout->addWidget(visualCanvas_,1);
-    split->addWidget(center);
-
-    auto* scroll=new QScrollArea(split);
-    scroll->setWidgetResizable(true);
-    scroll->setMinimumWidth(255);
-    auto* controls=new QWidget(scroll);
-    visualControls_=new QVBoxLayout(controls);
-    visualControls_->setContentsMargins(2,0,2,0);
-    visualControls_->addStretch();
-    scroll->setWidget(controls);
-    split->addWidget(scroll);
-    split->setStretchFactor(1,1);
-    split->setSizes({152,600,300});
-    layout->addWidget(split,1);
-    visualDock_->setWidget(body);
-    addDockWidget(Qt::BottomDockWidgetArea,visualDock_);
-    visualDock_->hide();
-
-    visualRoomLink_=new QPushButton(tr("Открыть визуальный редактор"));
-    visualTileLink_=new QPushButton(tr("Открыть визуальный редактор"));
-    roomPanelHome_->addWidget(visualRoomLink_,0,Qt::AlignTop);
-    tilePanelHome_->addWidget(visualTileLink_,0,Qt::AlignTop);
-    for (auto* link:{visualRoomLink_,visualTileLink_}) {
-        link->hide();
-        connect(link,&QPushButton::clicked,this,[this]{ run([this]{ openVisualMapEditor(); }); });
-    }
-    connect(fit,&QToolButton::clicked,visualCanvas_,&MapCanvas::frameMap);
-    connect(dock,&QToolButton::clicked,this,[this]{ visualDock_->setFloating(!visualDock_->isFloating()); });
-    const auto updateDockLabel=[dock](bool floating){ dock->setText(floating?tr("Закрепить"):tr("Отсоединить")); };
-    connect(visualDock_,&QDockWidget::topLevelChanged,this,updateDockLabel);
-    updateDockLabel(false);
-    connect(visualLayers_->selectionModel(),&QItemSelectionModel::currentChanged,this,[this](const QModelIndex& item){
-        if (item.row()>0) tileLayer_->setCurrentIndex(item.row());
-    });
-    connect(tileLayer_,&QComboBox::currentIndexChanged,this,[this](int index){
-        if (index>0 && visualLayers_->currentIndex().row()!=index)
-            visualLayers_->setCurrentIndex(tileLayer_->model()->index(index,0));
-    });
-    connect(visualDock_,&QDockWidget::visibilityChanged,this,[this](bool visible){
-        visualRoomLink_->setVisible(visible);
-        visualTileLink_->setVisible(visible);
-        tileForm_->setRowVisible(tileLayer_,!visible);
-        if (visible) {
-            visualControls_->insertWidget(0,roomPanel_);
-            visualControls_->insertWidget(1,tilePanel_);
-            refreshVisualMap();
-        } else {
-            roomPanelHome_->insertWidget(0,roomPanel_);
-            tilePanelHome_->insertWidget(0,tilePanel_);
-            roomPanel_->show();
-            tilePanel_->show();
-            visualCanvas_->setMap(std::nullopt,Json::array(),false);
-            visualMapId_.clear();
-        }
+    layout->addWidget(visualCanvas_,1);
+    connect(fit,&QAction::triggered,visualCanvas_,&MapCanvas::frameMap);
+    connect(palette,&QAction::triggered,this,[this]{ openTilePalette(true); });
+    connect(visualTools_,&QActionGroup::triggered,this,[this]{
+        visualCanvas_->cancelInteraction();
         refreshVisualMapTools();
+        visualCanvas_->setFocus();
     });
+    workspace_->registerTab(visualMapTab,tr("Визуальный редактор карты"),body,Workspace::TabType::Panel);
+}
+
+StudioWindow::MapTool StudioWindow::visualTool() const {
+    return visualTools_->checkedAction()?MapTool(visualTools_->checkedAction()->data().toInt()):MapTool::Hand;
 }
 
 void StudioWindow::openVisualMapEditor() {
     if (!document_ || !canvas_ || !canvas_->world()) throw std::runtime_error("Откройте сцену с 2D-картой");
     if (activeAsset_) openScene(sceneId_);
-    if (!visualDock_->property("opened").toBool()) {
-        visualDock_->setProperty("opened",true);
-        visualDock_->setFloating(true);
-        visualDock_->resize(1080,660);
-    }
-    visualDock_->show();
-    visualDock_->raise();
-    if (visualDock_->isFloating()) visualDock_->activateWindow();
+    workspace_->open(visualMapTab,workspace_->layout().editorGroup());
     visualCanvas_->setFocus();
 }
 
+void StudioWindow::syncVisualMapEditor() {
+    if (!visualEditor_) return;
+    const auto& layout=workspace_->layout();
+    const auto* group=layout.group(layout.groupWith(visualMapTab));
+    const bool active=group && group->selected==visualMapTab;
+    if (visualMapActive_==active) return;
+    visualMapActive_=active;
+    tileForm_->setRowVisible(tileLayer_,!active);
+    if (active) refreshVisualMap();
+    else {
+        visualCanvas_->setMap(std::nullopt,Json::array(),false);
+        visualCanvas_->setTileSelection({});
+        visualSelectionLayer_.clear();
+        visualMapId_.clear();
+        refreshInspector();
+    }
+}
+
 void StudioWindow::refreshVisualMap() {
-    if (visualDock_->isHidden()) return;
+    if (!visualMapActive_) return;
     const auto* node=document_&&!activeAsset_?editingMap(*document_):nullptr;
     const auto mapId=node?node->at("id").get<std::string>():std::string{};
     const bool switched=visualSceneId_!=sceneId_ || visualMapId_!=mapId;
     if (visualSceneId_!=sceneId_) bindMapCanvas(sceneId_,visualCanvas_);
     visualSceneId_=sceneId_;
     visualMapId_=mapId;
+    if (switched) {
+        visualSelectionLayer_.clear();
+        smartTileBrush_=nullptr;
+    }
     if (node && canvas_->world()) {
         visualCanvas_->setMap(canvas_->world(),node->value("children",Json::array()),switched,
                             document_->editorHidden,document_->editorLocked);
-        visualCanvas_->selectObjects(document_->selection());
+        visualCanvas_->setRootGizmos(document_->data,node);
         if (switched) QTimer::singleShot(0,visualCanvas_,&MapCanvas::frameMap);
     } else visualCanvas_->setMap(std::nullopt,Json::array(),false);
     refreshVisualMapTools();
 }
 
-void StudioWindow::refreshVisualMapTools() {
-    if (visualDock_->isHidden()) return;
-    const auto& world=visualCanvas_->world();
-    const bool rooms=world && world->room.has_value();
-    const bool tiles=world && tileLayer_->count()>1;
-    const bool finish=rooms && roomPanel_->mode()==RoomPanel::Finish && roomPanel_->manual();
-    roomPanel_->setVisible(rooms);
-    tilePanel_->setVisible(tiles && (!rooms || finish));
-    visualTool_->setVisible(tiles && !rooms);
-    visualLayers_->setEnabled(tiles && !rooms);
-    visualLayers_->setRowHidden(0,true);
-    if (tiles && tileLayer_->currentIndex()<=0) tileLayer_->setCurrentIndex(1);
-    if (tiles && visualLayers_->currentIndex().row()!=tileLayer_->currentIndex())
-        visualLayers_->setCurrentIndex(tileLayer_->model()->index(tileLayer_->currentIndex(),0));
-    if (!world) { visualMapInfo_->setText(tr("Откройте 2D-карту")); return; }
-    const auto* map=document_?editingMap(*document_):nullptr;
-    if (!map) return;
-    visualMapInfo_->setText(tr("%1%2  ·  %3 × %4 px").arg(QString::fromStdString(map->value("name",visualMapId_)),document_->dirty()?" *":"")
-        .arg(world->tileWidth).arg(world->tileHeight));
-    const bool palette=tiles && (!rooms || finish);
-    tileLayer_->setEnabled(palette);
-    tileset_->setEnabled(palette);
-    tileList_->setEnabled(palette);
-    tileGid_->setEnabled(palette);
-    visualCanvas_->setRoomHighlight(rooms && roomPanel_->mode()==RoomPanel::Plan,
-        rooms && roomPanel_->mode()==RoomPanel::Finish && !roomPanel_->manual(),roomWall_,roomZone_);
-    visualCanvas_->selectObjects(document_->selection());
+const TileLayer* StudioWindow::visualPaintLayer() const {
+    if (!visualMapActive_ || !document_ || activeAsset_ || !visualCanvas_->world()) return nullptr;
+    const auto* selected=selectedTileLayer();
+    if (!selected || !selected->value("enabled",true) || document_->editorLocked.contains(document_->selected) ||
+        document_->isEditorHidden(document_->selected)) return nullptr;
+    const auto& world=*visualCanvas_->world();
+    for (const auto* layers:{&world.back,&world.front})
+        if (const auto layer=std::ranges::find(*layers,document_->selected,&TileLayer::name);
+            layer!=layers->end() && layer->authored) return &*layer;
+    return nullptr;
 }
 
+bool StudioWindow::visualBrushAvailable() const {
+    if (!visualCanvas_->world()) return false;
+    const auto gid=tileBrush_&tileIndexMask;
+    return std::ranges::any_of(visualCanvas_->world()->atlases,[&](const TileAtlas& atlas){
+        return gid>=atlas.first && gid-atlas.first<std::uint32_t(atlas.count);
+    });
 }
+
+void StudioWindow::refreshVisualMapTools() {
+    if (!visualMapActive_) return;
+    const auto* layer=visualPaintLayer();
+    const auto layerId=layer?layer->name:std::string{};
+    if (visualSelectionLayer_!=layerId || layerId.empty()) {
+        visualSelectionLayer_=layerId;
+        visualCanvas_->setTileSelection({});
+        visualCanvas_->cancelInteraction();
+    }
+    const bool brush=layer && visualBrushAvailable();
+    for (auto* action:visualTools_->actions()) {
+        const auto mode=MapTool(action->data().toInt());
+        const bool usesBrush=mode==MapTool::Brush || mode==MapTool::Fill || mode==MapTool::Rectangle;
+        action->setEnabled(mode==MapTool::Hand || (layer && (!usesBrush || brush)));
+    }
+    visualCanvas_->setHandTool(visualTool()==MapTool::Hand);
+    visualMapWarning_->setVisible(!layer);
+    if (!layer) {
+        visualMapInfo_->setText(tr("Выберите в иерархии объект с компонентом Tile Map 2D, чтобы начать на нем рисовать"));
+        visualMapInfo_->setToolTip({});
+        return;
+    }
+    const auto name=QString::fromStdString(objectEditorName(*selectedTileLayer()));
+    visualMapInfo_->setText(tr("Выбран слой: %1").arg(name));
+    if (!brush) visualMapInfo_->setToolTip(tr("Выберите тайл в палитре"));
+    else visualMapInfo_->setToolTip(smartTileBrush_.is_null()?QString{}:tr("Кисть Smart Tile 2D"));
+}
+
+void StudioWindow::paintVisualTiles(std::span<const RoomCell> cells,std::uint32_t gid) {
+    const auto* layer=visualPaintLayer();
+    if (!layer || cells.empty()) return;
+    const auto id=layer->name;
+    paintTiles(*project_,*document_,id,cells,gid,smartTileBrush_);
+    refreshMap();
+}
+
+void StudioWindow::finishVisualStroke(const std::vector<RoomCell>& cells,Qt::KeyboardModifiers modifiers) {
+    const auto* layer=visualPaintLayer();
+    if (!layer || cells.empty()) return;
+    const auto tool=visualTool();
+    const bool erase=modifiers.testFlag(Qt::AltModifier) || tool==MapTool::Erase;
+    if (tool!=MapTool::Select && !erase && !visualBrushAvailable()) return;
+    const auto gid=erase?0u:tileBrush_;
+    if (tool==MapTool::Brush || tool==MapTool::Erase) {
+        paintVisualTiles(cells,gid);
+        return;
+    }
+    const auto a=cells.front(),b=cells.back();
+    const auto area=QRect(QPoint(a.x,a.y),QPoint(b.x,b.y)).normalized().intersected(QRect(0,0,layer->width,layer->height));
+    if (tool==MapTool::Select) visualCanvas_->setTileSelection(area);
+    else if (tool==MapTool::Rectangle) paintVisualTiles(cellsIn(area),gid);
+}
+
+void StudioWindow::visualTileClick(RoomCell cell,Qt::KeyboardModifiers modifiers) {
+    const auto* layer=visualPaintLayer();
+    if (!layer || cell.x<0 || cell.y<0 || cell.x>=layer->width || cell.y>=layer->height) return;
+    if (visualTool()==MapTool::Sample || modifiers.testFlag(Qt::ShiftModifier)) {
+        const auto gid=layer->cells[std::size_t(cell.y)*layer->width+cell.x];
+        if (!gid) return;
+        const auto* selected=selectedTileLayer();
+        setTileBrush(gid);
+        if (!selected) return;
+        if (const auto children=selected->find("children");children!=selected->end()) {
+            const auto tile=std::ranges::find_if(*children,[cell](const Json& object){
+                if (!isTileObject(object)) return false;
+                const auto& position=object.at("tile");
+                return position.at("x")==cell.x && position.at("y")==cell.y;
+            });
+            if (tile!=children->end() && tile->contains("smartTile")) {
+                smartTileBrush_=tile->at("smartTile");
+                refreshVisualMapTools();
+            }
+        }
+    } else if (visualTool()==MapTool::Fill && visualBrushAvailable()) fillVisualTiles(cell);
+}
+
+void StudioWindow::fillVisualTiles(RoomCell cell) {
+    const auto* layer=visualPaintLayer();
+    if (!layer) return;
+    const auto index=[width=layer->width](RoomCell at){ return std::size_t(at.y)*width+at.x; };
+    const auto from=layer->cells[index(cell)];
+    if (from==tileBrush_ && smartTileBrush_.is_null()) return;
+    const QRect bounds(0,0,layer->width,layer->height);
+    std::vector<bool> visited(layer->cells.size());
+    std::vector<RoomCell> cells{cell};
+    visited[index(cell)]=true;
+    for (std::size_t i=0;i<cells.size();++i) {
+        const auto at=cells[i];
+        for (const auto next:{RoomCell{at.x-1,at.y},RoomCell{at.x+1,at.y},RoomCell{at.x,at.y-1},RoomCell{at.x,at.y+1}}) {
+            if (!bounds.contains(next.x,next.y)) continue;
+            const auto offset=index(next);
+            if (visited[offset] || layer->cells[offset]!=from) continue;
+            visited[offset]=true;
+            cells.push_back(next);
+        }
+    }
+    paintVisualTiles(cells,tileBrush_);
+}
+
+void StudioWindow::eraseVisualSelection() {
+    paintVisualTiles(cellsIn(visualCanvas_->tileSelection()),0);
+}
+
+} // namespace cn::studio::qt

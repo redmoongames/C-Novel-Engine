@@ -1,11 +1,14 @@
 #include "Studio/Qt/Workspace.hpp"
 
 #include <QApplication>
+#include <QCloseEvent>
 #include <QContextMenuEvent>
 #include <QMenu>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QRubberBand>
+#include <QScopedValueRollback>
+#include <QScreen>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QTabBar>
@@ -22,6 +25,7 @@ public:
 
     std::function<void(QMenu&)> populateEmptyMenu;
     std::function<void(const std::string&,bool)> requestClose;
+    std::function<void(QMenu&,const std::string&,const QPoint&)> populateTabMenu;
     std::function<void(const QPoint&)> dragPreview;
     std::function<void(const std::string&,const QPoint&)> dragFinished;
     std::function<void()> dragCancelled;
@@ -81,6 +85,7 @@ protected:
             populateEmptyMenu(*menu);
         } else {
             const auto tab=tabData(index).toString().toStdString();
+            populateTabMenu(*menu,tab,event->globalPos());
             menu->addAction(tr("Закрыть вкладку"),this,[this,tab]{ requestClose(tab,false); });
             menu->addAction(tr("Закрыть все вкладки в группе"),this,[this,tab]{ requestClose(tab,true); });
         }
@@ -190,22 +195,95 @@ private:
     QRubberBand* indicator_;
 };
 
+class FloatingWorkspaceWindow final : public QWidget {
+public:
+    explicit FloatingWorkspaceWindow(QWidget* owner):QWidget(owner,Qt::Window) {
+        setObjectName("workspaceFloatingWindow");
+    }
+
+    std::function<void()> geometryChanged;
+    std::function<void()> requestClose;
+
+protected:
+    void moveEvent(QMoveEvent* event) override { QWidget::moveEvent(event); if (geometryChanged) geometryChanged(); }
+    void resizeEvent(QResizeEvent* event) override { QWidget::resizeEvent(event); if (geometryChanged) geometryChanged(); }
+    void closeEvent(QCloseEvent* event) override { event->ignore(); if (requestClose) requestClose(); }
+};
+
+QRect onScreen(QRect bounds,QScreen* screen=nullptr) {
+    if (!screen) screen=QGuiApplication::screenAt(bounds.topLeft());
+    if (!screen) screen=QGuiApplication::primaryScreen();
+    if (!screen) return bounds;
+    const auto area=screen->availableGeometry();
+    bounds.setSize(bounds.size().expandedTo(QSize(360,250)).boundedTo(area.size()));
+    bounds.moveLeft(std::clamp(bounds.left(),area.left(),area.right()-bounds.width()+1));
+    bounds.moveTop(std::clamp(bounds.top(),area.top(),area.bottom()-bounds.height()+1));
+    return bounds;
+}
+
+QRect windowRect(const std::array<int,4>& bounds) {
+    return {bounds[0],bounds[1],bounds[2],bounds[3]};
+}
+
+TabGroup* groupAt(QWidget* surface,const QPoint& global) {
+    if (!surface) return nullptr;
+    auto* widget=surface->childAt(surface->mapFromGlobal(global));
+    for (auto* at=widget?widget:surface;at;at=at->parentWidget()) {
+        if (at->objectName()=="workspaceGroup") return static_cast<TabGroup*>(at);
+        if (at==surface) break;
+    }
+    return nullptr;
+}
+
 }
 
 Workspace::Workspace(QWidget* parent):QWidget(parent),container_(new QVBoxLayout(this)) {
     setObjectName("studioWorkspace");
     container_->setContentsMargins(0,0,0,0);
+    connect(qApp,&QApplication::focusChanged,this,[this](QWidget*,QWidget* focus){
+        if (rebuilding_ || !focus || !onActivate) return;
+        if (std::ranges::none_of(floating_,[&](const auto& entry){ return entry.second.window==focus->window(); })) return;
+        if (const auto id=focusedTab();!id.empty()) onActivate(id);
+    });
+}
+
+Workspace::~Workspace() {
+    QObject::disconnect(qApp,nullptr,this,nullptr);
+    for (const auto& [id,view]:floating_) {
+        auto* frame=static_cast<FloatingWorkspaceWindow*>(view.window);
+        frame->geometryChanged={};
+        frame->requestClose={};
+    }
 }
 
 std::string Workspace::focusedTab() const {
     const auto* focus=QApplication::focusWidget();
-    if (!focus || !isAncestorOf(focus)) return {};
-    for (const auto& [id,tab] : tabs_)
-        if (tab.content==focus || tab.content->isAncestorOf(focus)) return id;
+    if (focus)
+        for (const auto& [id,tab] : tabs_)
+            if (tab.content==focus || tab.content->isAncestorOf(focus)) return id;
     for (auto* parent=focus;parent && parent!=this;parent=parent->parentWidget())
-        if (const auto* bar=qobject_cast<const QTabBar*>(parent))
+        if (const auto* bar=qobject_cast<const QTabBar*>(parent);bar && bar->objectName()=="workspaceTabs")
             return bar->tabData(bar->currentIndex()).toString().toStdString();
+    for (const auto& [id,view]:floating_) if (view.window==QApplication::activeWindow()) {
+        const auto* pane=&layout_.floating.at(id).root;
+        while (!pane->children.empty()) pane=&pane->children.front();
+        return pane->selected;
+    }
     return {};
+}
+
+void Workspace::setWindowActions(QList<QAction*> actions) {
+    windowActions_=std::move(actions);
+}
+
+void Workspace::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+    for (const auto& [id,view]:floating_) view.window->show();
+}
+
+void Workspace::hideEvent(QHideEvent* event) {
+    for (const auto& [id,view]:floating_) view.window->hide();
+    QWidget::hideEvent(event);
 }
 
 void Workspace::registerTab(std::string id, QString title, QWidget* content, TabType type) {
@@ -242,16 +320,20 @@ void Workspace::forgetTab(const std::string& id) {
 
 void Workspace::setTitle(const std::string& id, const QString& title) {
     if (auto tab=tabs_.find(id);tab!=tabs_.end()) tab->second.title=title;
-    if (!body_) return;
-    for (auto* bar : body_->findChildren<QTabBar*>())
+    const auto windowId=layout_.windowWith(layout_.groupWith(id));
+    const auto* surface=windowId?floating_.at(windowId).body:body_;
+    if (!surface) return;
+    for (auto* bar : surface->findChildren<QTabBar*>("workspaceTabs"))
         for (int index=0;index<bar->count();++index)
             if (bar->tabData(index).toString().toStdString()==id && bar->tabText(index)!=title)
                 bar->setTabText(index,title);
+    if (windowId) updateWindowTitle(windowId);
 }
 
 void Workspace::restore(WorkspaceLayout layout) {
     layout_=std::move(layout);
     rebuild();
+    if (onChange) onChange();
 }
 
 void Workspace::open(const std::string& id, int group) {
@@ -259,18 +341,27 @@ void Workspace::open(const std::string& id, int group) {
     if (layout_.groupWith(id)) { activate(id); return; }
     layout_.open(id,group);
     rebuild();
-    if (onActivate) onActivate(id);
+    activate(id);
     if (onChange) onChange();
 }
 
 void Workspace::activate(const std::string& id) {
-    if (!body_ || !layout_.groupWith(id)) return;
-    for (auto* bar : body_->findChildren<QTabBar*>())
+    const auto group=layout_.groupWith(id);
+    if (!body_ || !group) return;
+    const auto detached=layout_.windowWith(group);
+    auto* surface=detached?floating_.at(detached).body:body_;
+    for (auto* bar : surface->findChildren<QTabBar*>("workspaceTabs"))
         for (int index=0;index<bar->count();++index)
             if (bar->tabData(index).toString().toStdString()==id) {
                 if (bar->currentIndex()==index) {
                     if (onActivate) onActivate(id);
                 } else bar->setCurrentIndex(index);
+                if (detached && isVisible()) {
+                    if (const auto view=floating_.find(detached);view!=floating_.end()) {
+                        view->second.window->raise();
+                        view->second.window->activateWindow();
+                    }
+                }
                 return;
             }
 }
@@ -286,6 +377,25 @@ void Workspace::move(const std::string& id, int target, DropZone zone, std::size
 void Workspace::close(const std::vector<std::string>& ids) {
     layout_.close(ids);
     rebuild();
+    if (onChange) onChange();
+}
+
+void Workspace::dock(const std::string& id) {
+    const auto target=layout_.editorGroup();
+    move(id,target,DropZone::Tabs,layout_.group(target)->tabs.size());
+}
+
+void Workspace::detach(const std::string& id,const QPoint& global) {
+    const auto group=layout_.groupWith(id);
+    if (!group || !tabs_.contains(id)) return;
+    const auto windowId=layout_.windowWith(group);
+    auto size=tabs_.at(id).content->size().expandedTo(QSize(500,360)).boundedTo(QSize(1080,700));
+    if (windowId) size=floating_.at(windowId).window->size();
+    const auto bounds=onScreen(QRect(global-QPoint(35,12),size),QGuiApplication::screenAt(global));
+    const auto detached=layout_.detach(id,{bounds.x(),bounds.y(),bounds.width(),bounds.height()});
+    if (!detached) return;
+    rebuild();
+    activate(id);
     if (onChange) onChange();
 }
 
@@ -321,6 +431,7 @@ QWidget* Workspace::build(WorkspacePane& pane) {
         const auto id=group->bar->tabData(current).toString().toStdString();
         group->pages->setCurrentIndex(current);
         layout_.activate(id);
+        if (const auto window=layout_.windowWith(group->property("groupId").toInt())) updateWindowTitle(window);
         if (onActivate) onActivate(id);
         if (onChange) onChange();
     });
@@ -334,6 +445,12 @@ QWidget* Workspace::build(WorkspacePane& pane) {
     group->bar->dragPreview=[this](const QPoint& global){ previewDrop(global); };
     group->bar->dragFinished=[this](const std::string& id,const QPoint& global){ dropTab(id,global); };
     group->bar->dragCancelled=[this]{ clearDropPreview(); };
+    group->bar->populateTabMenu=[this](QMenu& menu,const std::string& tab,const QPoint& global){
+        if (layout_.windowWith(layout_.groupWith(tab)))
+            menu.addAction(tr("Вернуть в редактор"),this,[this,tab]{ dock(tab); });
+        else menu.addAction(tr("Вынести в отдельное окно"),this,[this,tab,global]{ detach(tab,global); });
+        menu.addSeparator();
+    };
     group->bar->populateEmptyMenu=[this,id=pane.group](QMenu& menu){
         auto* panels=menu.addMenu(tr("Открыть окно"));
         populatePanelMenu(*panels,[this,id](const std::string& tab){
@@ -354,59 +471,122 @@ QWidget* Workspace::build(WorkspacePane& pane) {
 }
 
 void Workspace::clearDropPreview() {
-    if (!body_) return;
-    for (auto* candidate : body_->findChildren<QWidget*>("workspaceGroup"))
-        static_cast<TabGroup*>(candidate)->endTarget();
-    if (body_->objectName()=="workspaceGroup") static_cast<TabGroup*>(body_)->endTarget();
+    const auto clear=[](QWidget* body){
+        if (!body) return;
+        for (auto* candidate : body->findChildren<QWidget*>("workspaceGroup"))
+            static_cast<TabGroup*>(candidate)->endTarget();
+        if (body->objectName()=="workspaceGroup") static_cast<TabGroup*>(body)->endTarget();
+    };
+    clear(body_);
+    for (const auto& [id,view]:floating_) clear(view.body);
+}
+
+QWidget* Workspace::dropSurface(const QPoint& global) const {
+    const auto* top=QApplication::topLevelAt(global);
+    const auto contains=[&](QWidget* pane){
+        return pane && pane->isVisible() && pane->rect().contains(pane->mapFromGlobal(global));
+    };
+    for (const auto& [id,view]:floating_)
+        if (view.window==top && contains(view.body)) return view.body;
+    if ((!top || top==window()) && contains(body_)) return body_;
+    return nullptr;
 }
 
 void Workspace::previewDrop(const QPoint& global) {
     clearDropPreview();
-    if (!rect().contains(mapFromGlobal(global))) return;
-    auto* widget=childAt(mapFromGlobal(global));
-    while (widget && widget!=this) {
-        if (widget->objectName()=="workspaceGroup") {
-            auto* group=static_cast<TabGroup*>(widget);
-            group->showTarget(group->dropTarget(group->mapFromGlobal(global)));
-            return;
-        }
-        widget=widget->parentWidget();
-    }
+    if (auto* group=groupAt(dropSurface(global),global))
+        group->showTarget(group->dropTarget(group->mapFromGlobal(global)));
 }
 
 void Workspace::dropTab(const std::string& id,const QPoint& global) {
     clearDropPreview();
-    if (!rect().contains(mapFromGlobal(global))) return;
-    auto* widget=childAt(mapFromGlobal(global));
-    while (widget && widget!=this) {
-        if (widget->objectName()=="workspaceGroup") {
-            auto* group=static_cast<TabGroup*>(widget);
-            const auto groupId=group->property("groupId").toInt();
-            const auto drop=group->dropTarget(group->mapFromGlobal(global));
-            QMetaObject::invokeMethod(this,[this,id,groupId,drop]{ move(id,groupId,drop.zone,drop.index); },Qt::QueuedConnection);
-            return;
-        }
-        widget=widget->parentWidget();
+    auto* surface=dropSurface(global);
+    if (auto* group=groupAt(surface,global)) {
+        const auto groupId=group->property("groupId").toInt();
+        const auto drop=group->dropTarget(group->mapFromGlobal(global));
+        QMetaObject::invokeMethod(this,[this,id,groupId,drop]{ move(id,groupId,drop.zone,drop.index); },Qt::QueuedConnection);
+    } else if (!surface) {
+        QMetaObject::invokeMethod(this,[this,id,global]{ detach(id,global); },Qt::QueuedConnection);
     }
 }
 
+void Workspace::updateWindowTitle(int id) {
+    const auto& pane=layout_.floating.at(id).root;
+    const auto tab=tabs_.find(pane.selected);
+    floating_.at(id).window->setWindowTitle(tab==tabs_.end()?tr("C-Novel Studio"):tab->second.title);
+}
+
 void Workspace::rebuild() {
-    if (body_) {
-        for (auto* splitter : body_->findChildren<QSplitter*>()) splitter->blockSignals(true);
-        body_->blockSignals(true);
-        for (auto* bar : body_->findChildren<QTabBar*>()) bar->blockSignals(true);
-        for (const auto& [id,tab] : tabs_) {
-            tab.content->setParent(this);
-            tab.content->hide();
-        }
-        container_->removeWidget(body_);
-        body_->hide();
-        body_->setParent(nullptr);
-        body_->deleteLater();
+    const QScopedValueRollback rebuilding(rebuilding_,true);
+    const auto block=[](QWidget* widget){
+        if (!widget) return;
+        widget->blockSignals(true);
+        for (auto* splitter:widget->findChildren<QSplitter*>()) splitter->blockSignals(true);
+        for (auto* bar:widget->findChildren<QTabBar*>("workspaceTabs")) bar->blockSignals(true);
+    };
+    block(body_);
+    for (const auto& [id,view]:floating_) block(view.body);
+    for (const auto& [id,tab]:tabs_) {
+        if (tab.content->parentWidget()!=this) tab.content->setParent(this);
+        tab.content->hide();
     }
+    const auto discard=[](QWidget* widget,QVBoxLayout* layout){
+        if (!widget) return;
+        layout->removeWidget(widget);
+        widget->hide();
+        widget->setParent(nullptr);
+        widget->deleteLater();
+    };
+    discard(body_,container_);
     body_=build(layout_.root);
     container_->addWidget(body_);
     body_->show();
+    for (auto it=floating_.begin();it!=floating_.end();) {
+        if (!layout_.floating.contains(it->first)) {
+            it->second.window->hide();
+            it->second.window->deleteLater();
+            it=floating_.erase(it);
+        } else ++it;
+    }
+    for (auto& [id,window]:layout_.floating) {
+        if (!floating_.contains(id)) {
+            auto* frame=new FloatingWorkspaceWindow(this);
+            frame->addActions(windowActions_);
+            auto* box=new QVBoxLayout(frame);
+            box->setContentsMargins(0,0,0,0);
+            floating_.emplace(id,FloatingView{frame,box});
+            frame->geometryChanged=[this,id,frame]{
+                const auto entry=layout_.floating.find(id);
+                if (rebuilding_ || entry==layout_.floating.end() || floating_.at(id).window!=frame ||
+                    !frame->isVisible() || frame->isMaximized()) return;
+                const auto bounds=frame->geometry();
+                entry->second.bounds={bounds.x(),bounds.y(),bounds.width(),bounds.height()};
+                if (onChange) onChange();
+            };
+            frame->requestClose=[this,id,frame]{
+                QMetaObject::invokeMethod(this,[this,id,frame]{
+                    const auto entry=layout_.floating.find(id);
+                    if (entry==layout_.floating.end() || floating_.at(id).window!=frame || !onClose) return;
+                    std::vector<std::string> tabs;
+                    const auto collect=[&](auto& self,const WorkspacePane& pane)->void {
+                        tabs.insert(tabs.end(),pane.tabs.begin(),pane.tabs.end());
+                        for (const auto& child:pane.children) self(self,child);
+                    };
+                    collect(collect,entry->second.root);
+                    onClose(tabs);
+                },Qt::QueuedConnection);
+            };
+        }
+        auto& view=floating_.at(id);
+        discard(view.body,view.layout);
+        view.body=build(window.root);
+        view.layout->addWidget(view.body);
+        view.body->show();
+        const auto bounds=onScreen(windowRect(window.bounds));
+        if (!view.window->isMaximized() && view.window->geometry()!=bounds) view.window->setGeometry(bounds);
+        updateWindowTitle(id);
+        if (isVisible()) view.window->show();
+    }
 }
 
 }

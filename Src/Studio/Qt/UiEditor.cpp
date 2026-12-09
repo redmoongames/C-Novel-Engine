@@ -1,4 +1,5 @@
 #include "Studio/Qt/UiEditor.hpp"
+#include "Studio/Qt/GizmoIcon.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 #include "Studio/Qt/TreeNameEditor.hpp"
 
@@ -237,8 +238,18 @@ public:
     std::function<void(QPointF)> select;
     std::function<void(const SDL_Event&,QPointF,SDL_Keymod)> input;
     bool interactive=false;
+    QIcon ownerGizmo;
 
 protected:
+    void drawForeground(QPainter* painter,const QRectF& rect) override {
+        QGraphicsView::drawForeground(painter,rect);
+        if (ownerGizmo.isNull() || interactive) return;
+        const auto position=painter->worldTransform().map(sceneRect().topLeft()).toPoint()+QPoint(5,5);
+        painter->save();
+        painter->resetTransform();
+        ownerGizmo.paint(painter,QRect(position,QSize(20,20)));
+        painter->restore();
+    }
     void resizeEvent(QResizeEvent* event) override {
         QGraphicsView::resizeEvent(event);
         if (!sceneRect().isEmpty()) fitInView(sceneRect(),Qt::KeepAspectRatio);
@@ -391,8 +402,7 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
         add->setMenu(menu);
         hierarchyLayout->addWidget(add);
         tree_->setObjectName("uiElementTree");
-        tree_->setColumnCount(legacy_?1:2);
-        tree_->setHeaderLabels(legacy_?QStringList{tr("Элемент")}:QStringList{tr("Элемент"),tr("В игре")});
+        tree_->setHeaderLabel(tr("Элемент"));
         tree_->setColumnWidth(0,120);
         tree_->setDragDropMode(QAbstractItemView::InternalMove);
         hierarchyLayout->addWidget(tree_);
@@ -524,9 +534,6 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
         previewInput(event,position,modifiers);
     };
     if (tree_) {
-        connect(tree_,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
-            if (column==1) setElementEnabled(item->data(0,roleKey).toString(),item->checkState(1)==Qt::Checked);
-        });
         connect(tree_,&QTreeWidget::currentItemChanged,this,[this](const QTreeWidgetItem* item){
             if (item) selectElement(item->data(0,roleKey).toString());
         });
@@ -552,13 +559,21 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
 UiEditor::~UiEditor() { delete inspectorPanel_.data(); }
 void UiEditor::refresh() { update_.start(); }
 
+void UiEditor::setOwnerGizmo(std::string_view icon) {
+    static_cast<PreviewView*>(view_)->ownerGizmo=gizmoIcon(icon);
+    view_->viewport()->update();
+}
+
 void UiEditor::attachInspector(QStackedWidget& inspector) { inspector.addWidget(inspectorPanel_); }
 void UiEditor::showInspector(QStackedWidget& inspector) { inspector.setCurrentWidget(inspectorPanel_); }
 
-void UiEditor::populateAddMenu(QMenu& menu) {
+void UiEditor::populateAddMenu(QMenu& menu,const std::function<void()>& selectParent) {
     for (const auto& kind : legacy_?QStringList{"Container","Label","Image","Button"}:
             QStringList{"Container","Label","Image","Button","Progress Bar","Grid","Repeated List","Scroll View","Template"})
-        menu.addAction(tr(kind.toLatin1().constData()),this,[this,kind]{ addElement(kind); });
+        menu.addAction(tr(kind.toLatin1().constData()),this,[this,kind,selectParent]{
+            if (selectParent) selectParent();
+            addElement(kind);
+        });
 }
 
 void UiEditor::populateElementMenu(QMenu& actions) {
@@ -594,7 +609,7 @@ void UiEditor::renameElement(const QString& path,const QString& name) {
 
 void UiEditor::setElementEnabled(const QString& path,bool active) {
     if (legacy_ || path.isEmpty()) return;
-    // Recreate tree items after Qt has finished processing the checkbox event.
+    // Rebuild the inspector after the checkbox signal has returned.
     QTimer::singleShot(0,this,[this,path,active]{
         if (!syncDocument()) return;
         auto element=elementAt(markup_,path);
@@ -1021,10 +1036,6 @@ void UiEditor::appendElement(QTreeWidgetItem& parent,const QDomElement& element,
     row->setData(0,pathRole,nodePath(element));
     if (type!="body") setTreeEditName(*row,name.isEmpty()?description:name);
     if (!name.isEmpty()) row->setToolTip(0,description);
-    if (!legacy_) {
-        row->setFlags(row->flags() | Qt::ItemIsUserCheckable);
-        row->setCheckState(1,enabled(element)?Qt::Checked:Qt::Unchecked);
-    }
     if (!enabled(element)) row->setForeground(0,palette().brush(QPalette::Disabled,QPalette::Text));
     const auto override=previewVisibility_.find(previewKeyFor(element));
     if (override!=previewVisibility_.end())
@@ -1145,6 +1156,12 @@ void UiEditor::inspect() {
 
     const auto tag=element.tagName();
     const auto id=element.attribute("id");
+    auto* active=new QCheckBox(this);
+    active->setObjectName("ui.property.enabled");
+    active->setAccessibleName(tr("Активен"));
+    active->setChecked(enabled(element));
+    connect(active,&QCheckBox::clicked,active,[this,path=selection_](bool checked){ setElementEnabled(path,checked); });
+    fields_->addRow(tr("Активен"),active);
     attribute(tr("ID"),"id");
     attribute(tr("Условие показа"),"data-if");
     attribute(tr("Язык текста"),"lang");

@@ -1,8 +1,8 @@
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent Xml)
 
 add_library(cne_qt_studio_ui STATIC
-  AssetEditor.cpp AssetStorePanel.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp ProjectLauncher.cpp
-  GameView.cpp RoomPanel.cpp StudioAgent.cpp StudioMapEditor.cpp StudioTheme.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp ../WorkspaceLayout.cpp)
+  AssetEditor.cpp AssetFileHistory.cpp AssetStorePanel.cpp AssetTree.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp ProjectCreationPage.cpp ProjectLauncher.cpp
+  GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioTheme.cpp StudioTilePalette.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp ../WorkspaceLayout.cpp)
 target_link_libraries(cne_qt_studio_ui PUBLIC cne_studio_core cne_ui SDL3_ttf::SDL3_ttf Qt6::Widgets Qt6::Concurrent Qt6::Xml PRIVATE cne_runtime)
 qt_add_resources(cne_qt_studio_ui "studio_launcher"
   PREFIX "/studio"

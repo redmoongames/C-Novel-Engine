@@ -1,4 +1,6 @@
 #include "Studio/Qt/AssetStorePanel.hpp"
+#include <QCheckBox>
+#include <QDirIterator>
 
 #include <QDesktopServices>
 #include <QFont>
@@ -29,6 +31,9 @@ AssetStorePanel::AssetStorePanel(fs::path bundled,fs::path local,QWidget* parent
     layout->addLayout(tools);
     tools->addWidget(refreshButton);
     tools->addWidget(library);
+    tilesetsOnly_=new QCheckBox(tr("Пакеты с тайлами"),this);
+    tilesetsOnly_->setObjectName("assetStoreTilesOnly");
+    tools->addWidget(tilesetsOnly_);
     tools->addStretch();
     auto* split=new QSplitter(Qt::Horizontal,this);
     layout->addWidget(split,1);
@@ -80,6 +85,7 @@ AssetStorePanel::AssetStorePanel(fs::path bundled,fs::path local,QWidget* parent
     split->setSizes({200,390});
     library->setEnabled(!local_.empty());
     connect(refreshButton,&QPushButton::clicked,this,[this]{ refresh(); });
+    connect(tilesetsOnly_,&QCheckBox::toggled,this,[this]{ refresh(); });
     connect(library,&QPushButton::clicked,this,[this]{
         try {
             fs::create_directories(local_);
@@ -100,6 +106,10 @@ void AssetStorePanel::setProject(const Project* project) {
     showSelection();
 }
 
+void AssetStorePanel::showTilesets() {
+    tilesetsOnly_->setChecked(true);
+}
+
 void AssetStorePanel::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
     refresh();
@@ -109,6 +119,10 @@ void AssetStorePanel::refresh() {
     const int old=entries_->currentRow();
     const auto selected=old>=0?catalog_.packages.at(old).projectFolder():std::string{};
     catalog_=assetCatalog(bundled_,local_);
+    if (tilesetsOnly_->isChecked()) std::erase_if(catalog_.packages,[](const auto& entry){
+        QDirIterator paths(pathString(entry.directory/"Content"),{"*.tsj"},QDir::Files,QDirIterator::Subdirectories);
+        return !paths.hasNext();
+    });
     {
         const QSignalBlocker blocker(entries_);
         entries_->clear();
@@ -130,7 +144,7 @@ void AssetStorePanel::showSelection() {
     reveal_->setEnabled(false);
     const int row=entries_->currentRow();
     if (row<0) {
-        title_->setText(tr("Пакеты не найдены"));
+        title_->setText(tilesetsOnly_->isChecked()?tr("Пакеты с тайлами не найдены"):tr("Пакеты не найдены"));
         preview_->clear();
         summary_->clear();
         details_->clear();
@@ -171,7 +185,7 @@ void AssetStorePanel::importSelected() {
     const int row=entries_->currentRow();
     if (!project_ || row<0) return;
     try {
-        importAssetPackage(*project_,catalog_.packages.at(row));
+        if (importAssetPackage(*project_,catalog_.packages.at(row)) && onImported) onImported();
         showSelection();
     } catch (const std::exception& failure) { status_->setText(QString::fromUtf8(failure.what())); }
 }

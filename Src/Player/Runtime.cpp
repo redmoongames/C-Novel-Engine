@@ -206,9 +206,10 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
     Level level;
     level.id = id;
     level.mapStateKey=id;
-    const auto source = cn::readJson(project.scenePath(id));
+    const auto source = project.readScene(id);
     const auto game = cn::variableDefaults(project.data);
     level.variables = cn::variableDefaults(source);
+    if (!source.value("enabled",true)) return level;
     level.backgroundScene = source.value("backgroundScene", std::string{});
     level.backgroundSpawn = source.value("backgroundSpawn", std::string{});
     level.backgroundMap=source.value("backgroundMap",std::string{});
@@ -834,7 +835,7 @@ private:
             const auto boost=std::clamp(save.value("speedBoost",0.f),0.f,300.f);
             auto map=save.value("map",std::string{});
             if (!save.contains("map")) {
-                const auto source=cn::readJson(project_.scenePath(scene));
+                const auto source=project_.readScene(scene);
                 if (const auto* legacy=cn::findSceneMap(source.at("objects"))) map=legacy->at("id");
             }
             const auto candidate=load(project_,scene,uiOverrides_,items_,map);

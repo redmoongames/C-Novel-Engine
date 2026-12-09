@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace cn {
@@ -20,10 +21,24 @@ struct TileAtlas {
 };
 
 struct TileLayer {
+    struct Appearance {
+        std::uint32_t gid;
+        std::vector<std::uint32_t> frames;
+        unsigned fps=0;
+    };
     std::string name;
     int width, height;
     std::vector<std::uint32_t> cells;
+    bool authored=false;
+    std::string role;
+    int orderInLayers=0;
+    std::unordered_map<std::size_t,Appearance> appearances;
+
+    std::uint32_t displayedTile(std::size_t slot,std::uint64_t timeMs) const;
 };
+
+inline constexpr auto editableMapFormat="cnovels-map";
+inline constexpr auto mapAssetDraftField="mapAssetDraft";
 
 enum class FurnitureKind { WallTexture, FloorTexture, Ceiling, FloorObject };
 
@@ -97,8 +112,10 @@ struct Map2D {
     int tileWidth = 16, tileHeight = 16, columns = 0, rows = 0;
     SDL_Color floor{64, 50, 50, 255};
     SDL_Color ambient{255, 255, 255, 255};
+    SDL_Color gridColor{160,170,182,55};
+    float gridWidth=1;
     bool tiled = false, lighting = false;
-    bool lamp = false, drawPlayer = true;
+    bool lamp = false, drawPlayer = true, animatedTiles = false;
     int layer = 0, playerLayer = 0;
     SDL_Point playerFacing{0,1};
     SDL_FPoint spawn{64, 64};
@@ -132,7 +149,8 @@ const Json* findMap2D(const Json& nodes,std::string_view id={});
 const Json* sceneMap(const Json& scene,std::string_view requested={});
 const Json* editingMap(const Document& document);
 std::optional<bool> wallFace(const Map2D& map,int column,int row);
-Map2D loadMap2D(const Project& project, const Json& mapNode, std::string_view omittedObject = {});
+Map2D loadMap2D(const Project& project,const Json& mapNode,std::string_view omittedObject={},
+                const std::set<std::string>& hidden={});
 MapLight readMapLight(const Json& node);
 MapLight readObjectLight(const Json& object);
 void applyLightConditions(Map2D& map, const Json& game, const Json& scene);
@@ -149,6 +167,12 @@ struct MapViewport {
     LayerMask layers = allLayers;
     std::string_view suppressedObject{};
     std::span<const std::string_view> suppressedSelection{}; // Sorted object IDs.
+    bool showImplicitPlayer = true;
+    struct Colors {
+        std::optional<SDL_Color> floor, light;
+        std::span<const std::string> lightIds{};
+    } colors{};
+    std::optional<std::uint64_t> tileTimeMs;
 };
 
 class MapRenderer {

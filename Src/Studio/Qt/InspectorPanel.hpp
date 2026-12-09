@@ -13,10 +13,14 @@ public:
 
     void setSelection(const Project* project,const Document* document, bool force=false);
     std::function<void(const std::vector<std::string>&,const InspectorEdit&)> onEdit;
+    std::function<void(const std::vector<std::string>&,const std::string&,const QColor&)> onColorPreview;
     std::function<void(bool redo)> onHistory;
     std::function<void(bool canvas)> onAddSceneRoot;
+    std::function<void()> onShowSceneOrigin;
     std::function<void()> onOpenMapTools;
+    std::function<void()> onOpenTilePalette;
     std::function<void()> onOpenVisualMap;
+    std::function<void()> onStoreComponent;
     std::function<void(const std::string&)> onCreateLua,onSavePrefab;
 
 protected:

@@ -34,14 +34,14 @@ public:
              QPlainTextEdit* source,QWidget* parent=nullptr,bool docked=false);
     void refresh();
     void setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background);
+    void setOwnerGizmo(std::string_view icon);
     void attachInspector(QStackedWidget& inspector);
     void showInspector(QStackedWidget& inspector);
     void appendCanvasElements(QTreeWidgetItem& root,int pathRole) const;
-    void populateAddMenu(QMenu& menu);
+    void populateAddMenu(QMenu& menu,const std::function<void()>& selectParent={});
     void populateElementMenu(QMenu& menu);
     void selectElement(const QString& path);
     void renameElement(const QString& path,const QString& name);
-    void setElementEnabled(const QString& path,bool active);
     void removeElement();
     void moveElement(const QString& from,const QString& to,bool inside,bool after);
     std::function<void(const QString&)> canvasSelection, hierarchyChanged;
@@ -66,6 +66,7 @@ private:
     void rebuildTree();
     void appendElement(QTreeWidgetItem& parent,const QDomElement& element,int pathRole) const;
     void inspect();
+    void setElementEnabled(const QString& path,bool active);
     void inspectComponents(const QDomElement& element);
     QFormLayout* componentForm(const QString& name,const QString& id,std::function<void()> remove={});
     void editComponent(const QString& path,const std::function<void(QDomElement&)>& edit);

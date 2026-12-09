@@ -1,5 +1,6 @@
 #include "World/Map2D.hpp"
 #include "Studio/MapPlacement.hpp"
+#include "Studio/SceneEditing.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,75 @@ SDL_Color sample(SDL_Surface* surface, int x, int y) {
     SDL_Color result{};
     require(SDL_ReadSurfacePixel(surface, x, y, &result.r, &result.g, &result.b, &result.a), SDL_GetError());
     return result;
+}
+
+void tileLayerDrawing(const cn::fs::path& directory,SDL_Renderer* renderer,SDL_Surface* canvas) {
+    // Two one-pixel tiles, red and green, make it possible to sample the rendered stack.
+    const unsigned char atlas[]{
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,1,
+        8,2,0,0,0,123,64,232,221,0,0,0,15,73,68,65,84,120,156,99,248,207,192,192,
+        240,159,1,0,7,255,1,255,1,127,137,167,0,0,0,0,73,69,78,68,174,66,96,130};
+    cn::writeText(directory/"ordered-tiles.png",{reinterpret_cast<const char*>(atlas),sizeof(atlas)});
+    cn::writeJson(directory/"ordered-tiles.tsj",{{"columns",2},{"tilecount",2},{"tilewidth",1},{"tileheight",1},
+        {"image","ordered-tiles.png"}});
+    const auto project=cn::Project::open(directory);
+    auto node=cn::studio::newEditableMapAsset("order-test").at("object");
+    node["extraTilesets"]=cn::Json::array({{{"firstgid",1},{"source","ordered-tiles.tsj"}}});
+    const auto layer=[](const char* id,int order,unsigned gid) {
+        auto value=cn::studio::makeTileLayer(id,id,order);
+        value["children"].push_back({{"id",std::string(id)+"/tile"},{"type","Tile2D"},{"tile",{{"x",0},{"y",0},{"gid",gid}}}});
+        return value;
+    };
+    node["children"]=cn::Json::array({layer("green",0,2),
+        {{"id","room-group"},{"type","Group"},{"children",cn::Json::array({layer("red",-10,1)})}}});
+    auto* red=cn::findNode(node.at("children"),"red");
+    cn::MapRenderer world;
+    const auto paint=[&](bool showPlayer){
+        const auto map=cn::loadMap2D(project,node);
+        world.draw(renderer,map,{.origin={0,0},.width=160,.height=96,.showImplicitPlayer=showPlayer},{8,12},{0,1},false);
+        SDL_RenderPresent(renderer);
+        return sample(canvas,8,8);
+    };
+    require(paint(false).g==255,"A higher order must draw on top even when the lower layer is later in the hierarchy");
+    (*red)["tileLayer"]["orderInLayers"]=0;
+    require(paint(false).r==255,"Layers of equal order must draw in hierarchy order");
+    require(paint(true).r==111,"A zero-order tile layer must draw behind the player");
+    (*red)["tileLayer"]["orderInLayers"]=10;
+    require(paint(true).r==255,"A positive-order tile layer must draw over the player");
+
+    auto smart=layer("smart",0,1);
+    auto& cells=smart.at("children");
+    const auto rule=[](const char* right,const char* result,cn::Json frames) {
+        return cn::Json{{"neighbors",{"any","any","any","any",right,"any","any","any"}},
+                        {"output",result},{"frames",std::move(frames)},{"fps",4}};
+    };
+    cells.front()["type"]="Object";
+    cells.front()["smartTile"]={{"group","walls"},{"rules",cn::Json::array({
+        rule("same","animation",{2,1}),rule("empty","fixed",{1}),rule("any","random",{1,2})})}};
+    cells.push_back({{"id","neighbor"},{"type","Object"},{"tile",{{"x",1},{"y",0},{"gid",2}}},
+                     {"smartTile",{{"group","walls"}}}});
+    node["children"]=cn::Json::array({smart});
+    auto resolved=cn::loadMap2D(project,node);
+    const auto& base=resolved.back.front();
+    require(resolved.animatedTiles && base.cells[0]==1 && base.displayedTile(0,0)==2 && base.displayedTile(0,250)==1,
+            "The first matching rule uses an ordered animation without overwriting the authored GID");
+    world.draw(renderer,resolved,{.origin={0,0},.width=160,.height=96,.showImplicitPlayer=false,.tileTimeMs=0},
+               {},{0,1},false);
+    SDL_RenderPresent(renderer);
+    require(sample(canvas,8,8).g==255,"The shared renderer must draw the selected animation frame");
+    const auto hidden=cn::loadMap2D(project,node,{},{"neighbor"});
+    require(!hidden.animatedTiles && hidden.back.front().displayedTile(0,0)==1,
+            "A hidden neighbor is empty when evaluating rules in Studio");
+    auto& neighbor=node["children"][0]["children"][1];
+    neighbor["smartTile"]["group"]="water";
+    const auto variant=cn::loadMap2D(project,node);
+    const auto& random=variant.back.front();
+    require(!variant.animatedTiles && random.appearances.contains(0) && random.displayedTile(0,0)==random.displayedTile(0,900),
+            "An unmatched neighbor group must fall through to a stable per-cell variant");
+    node["children"][0]["children"][0]["smartTile"]["enabled"]=false;
+    const auto disabled=cn::loadMap2D(project,node);
+    require(disabled.back.front().appearances.empty() && disabled.back.front().displayedTile(0,0)==1,
+            "Disabling Smart Tile 2D restores the original texture");
 }
 
 void wallReceivers(const cn::fs::path& directory) {
@@ -447,6 +517,7 @@ int main(int argc, char** argv) {
         require(!cn::canWalk(map,{71,39,8,8}),"Render masks must leave gameplay collision intact");
         require(argc==3,"Expected starter and scratch project paths");
         importedAssets(argv[2]);
+        tileLayerDrawing(argv[2],renderer.get(),surface.get());
         wallReceivers(argv[2]);
         wallLights(argv[2], renderer.get(), surface.get());
         const unsigned char png[]={

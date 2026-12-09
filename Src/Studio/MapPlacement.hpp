@@ -27,10 +27,13 @@ struct MovePosition {
 struct SceneObjectMove {
     MoveObject object;
     Map2D backdrop;
+    std::optional<Map2D> editorPreview;
+
+    Map2D& preview() { return editorPreview?*editorPreview:backdrop; }
 };
 
 SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& document,
-                                       const Map2D& visible, const std::string& id);
+                                       const Map2D& visible,const std::string& id,bool previewVisibility=false);
 
 SDL_FRect playerCellBounds(const Map2D& map, SDL_FPoint position);
 MovePosition furniturePosition(const Map2D& map,FurnitureKind kind,SDL_FPoint cells,SDL_FPoint anchor);

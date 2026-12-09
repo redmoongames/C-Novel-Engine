@@ -3,9 +3,11 @@
 #include "Studio/MapPlacement.hpp"
 
 #include <QImage>
+#include <QIcon>
 
 #include <QPointF>
 #include <QRectF>
+#include <QTimer>
 #include <QWidget>
 
 #include <functional>
@@ -25,11 +27,23 @@ public:
 
     void setMap(std::optional<Map2D> map, const Json& nodes, bool recenter,
                 const std::set<std::string>& hidden={}, const std::set<std::string>& locked={});
+    struct ColorPreview {
+        enum class Field { Floor, Grid, Light };
+        Field field;
+        SDL_Color color;
+        std::vector<std::string> lightIds;
+    };
+    void setColorPreview(std::optional<ColorPreview> preview);
+    void setRootGizmos(const Json& scene,const Json* map);
     void selectObject(const std::string& id);
     void showCombatGuides(bool visible);
     void setCombatPreview(const Json& combat);
     void frameSelection();
     void frameMap();
+    void showSceneOrigin();
+    void setHandTool(bool enabled);
+    void setTileSelection(QRect area);
+    QRect tileSelection() const { return tileSelection_; }
     void selectObjects(const std::vector<std::string>& ids);
     bool cancelInteraction();
     QPointF mapToCanvas(QPointF world) const;
@@ -96,6 +110,9 @@ private:
     void drawCombatGuides(QPainter& painter);
     void drawLightMarkers(QPainter& painter);
     void drawSelection(QPainter& painter);
+    void drawGrid(QPainter& painter,QRectF bounds);
+    void drawGizmos(QPainter& painter);
+    void drawSceneOrigin(QPainter& painter);
     void updateMove(QPointF pointer);
     void drawOverlay(QPainter& painter, QRectF footprint, const QColor& tint, bool invalid);
     void drawFootprintCells(QPainter& painter,QRectF footprint,const QColor& tint);
@@ -105,10 +122,13 @@ private:
     RoomCell mapCell(QPointF point) const;
     void addGridPoint(RoomCell cell);
     void drawGridStroke(QPainter& painter);
+    void drawTileSelection(QPainter& painter);
     void drawRoomGuides(QPainter& painter);
 
     std::optional<Map2D> map_;
     std::vector<Marker> markers_;
+    struct Gizmo { QPointF anchor; QIcon icon; };
+    std::vector<Gizmo> gizmos_,rootGizmos_;
     std::vector<ActorRoute> actorRoutes_;
     bool combatGuidesVisible_=true;
     std::vector<std::string> selection_;
@@ -131,7 +151,12 @@ private:
     bool spacePan_=false;
     QPointF center_;
     double zoom_ = 1.;
+    bool sceneOriginVisible_=false;
+    bool handTool_=false;
+    QRect tileSelection_;
     bool frameDirty_ = true;
+    QTimer tileAnimation_;
+    std::optional<ColorPreview> colorPreview_;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface_{nullptr, SDL_DestroySurface};
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer_{nullptr, SDL_DestroyRenderer};
     std::unique_ptr<MapRenderer> mapRenderer_;

@@ -1,4 +1,5 @@
 #include "Studio/Qt/MapCanvas.hpp"
+#include "Studio/Qt/GizmoIcon.hpp"
 
 #include <QApplication>
 #include <QDragEnterEvent>
@@ -23,15 +24,27 @@ MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setMinimumSize(320,180);
     setAcceptDrops(true);
+    tileAnimation_.setInterval(16);
+    connect(&tileAnimation_,&QTimer::timeout,this,[this]{
+        if (!isVisible()) return;
+        frameDirty_=true;
+        update();
+    });
 }
 
 void MapCanvas::setMap(std::optional<Map2D> map,const Json& nodes,bool recenter,
                        const std::set<std::string>& hidden,const std::set<std::string>& locked) {
     objectSprites_.clear();
     map_ = std::move(map);
+    if (map_ && map_->animatedTiles) {
+        if (!tileAnimation_.isActive()) tileAnimation_.start();
+    } else tileAnimation_.stop();
+    colorPreview_.reset();
     cancelInteraction();
     ghostImages_.clear();
     markers_.clear();
+    gizmos_.clear();
+    rootGizmos_.clear();
     hidden_=hidden;
     if (map_) {
         if (recenter) {
@@ -47,14 +60,50 @@ void MapCanvas::setMap(std::optional<Map2D> map,const Json& nodes,bool recenter,
     update();
 }
 
+void MapCanvas::setColorPreview(std::optional<ColorPreview> preview) {
+    if (!preview && !colorPreview_) return;
+    colorPreview_=std::move(preview);
+    frameDirty_=true;
+    update();
+}
+
+void MapCanvas::setRootGizmos(const Json& scene,const Json* map) {
+    rootGizmos_.clear();
+    if (scene.value("enabled",true) && !hidden_.contains("scene")) {
+        const auto add=[&](const Json& node,QPointF anchor){
+            if (!node.value("enabled",true)) return;
+            auto icon=gizmoIcon(node.value("editorIcon",std::string{}));
+            if (!icon.isNull()) rootGizmos_.push_back({anchor,std::move(icon)});
+        };
+        const auto left=map_?map_->tileWidth*1.5:0.;
+        const auto top=map_&&map_->room?(roomTopPadding-map_->room->plan.wallHeight-1)*map_->tileHeight:0.;
+        add(scene,{left,top});
+        if (map && map_) add(*map,{left*2,top});
+    }
+    update();
+}
+
 void MapCanvas::collectMarkers(const Json& nodes,const std::set<std::string>& locked,bool suppressed) {
     for (const auto& node : nodes) {
         const auto id=node.at("id").get<std::string>();
+        const auto type=sceneObjectType(node);
         const bool hide=suppressed || hidden_.contains(id);
         if (hide) hidden_.insert(id);
         if (!node.value("enabled",true)) continue;
+        if (isTileObject(node) && !hide) {
+            const auto& cell=node.at("tile");
+            const QPointF origin(cell.at("x").get<int>()*map_->tileWidth,cell.at("y").get<int>()*map_->tileHeight);
+            const auto area=QRectF(origin,QSizeF(map_->tileWidth,map_->tileHeight));
+            markers_.push_back({id,origin,area,area,false});
+            auto icon=gizmoIcon(node.value("editorIcon",std::string{}));
+            if (!icon.isNull()) gizmos_.push_back({area.center(),std::move(icon)});
+            continue;
+        }
+        if (!hide) {
+            auto icon=gizmoIcon(node.value("editorIcon",std::string{}));
+            if (!icon.isNull()) gizmos_.push_back({{node.value("x",double(map_->spawn.x)),node.value("y",double(map_->spawn.y))},std::move(icon)});
+        }
         if (!hide && node.contains("x") && node.contains("y")) {
-            const auto type=sceneObjectType(node);
             const QPointF origin{node.at("x").get<double>(),node.at("y").get<double>()};
             QRectF artwork{origin,QSizeF{node.value("width",12.),node.value("height",12.)}};
             std::optional<QRectF> footprint;
@@ -153,6 +202,27 @@ void MapCanvas::frameMap() {
     update();
 }
 
+void MapCanvas::showSceneOrigin() {
+    cancelInteraction();
+    center_={};
+    sceneOriginVisible_=true;
+    frameDirty_=true;
+    update();
+}
+
+void MapCanvas::setHandTool(bool enabled) {
+    if (handTool_==enabled) return;
+    cancelInteraction();
+    handTool_=enabled;
+    setCursor(enabled?Qt::OpenHandCursor:Qt::ArrowCursor);
+}
+
+void MapCanvas::setTileSelection(QRect area) {
+    if (tileSelection_==area) return;
+    tileSelection_=area;
+    update();
+}
+
 QPointF MapCanvas::canvasToMap(QPointF position) const {
     return center_+(position-QPointF{width()/2.,height()/2.})/zoom_;
 }
@@ -177,10 +247,20 @@ void MapCanvas::renderMap() {
     const auto origin=canvasToMap({0.,0.});
     SDL_SetRenderDrawColor(renderer,30,30,30,255);
     SDL_RenderClear(renderer);
-    const auto& frame=drag_ && drag_->move && drag_->target?drag_->move->backdrop:*map_;
+    const auto& frame=drag_ && drag_->move && drag_->target?drag_->move->preview():*map_;
     std::vector<std::string_view> hidden(hidden_.begin(),hidden_.end());
-    mapRenderer_->draw(renderer,frame,{{float(origin.x()),float(origin.y())},width(),height(),float(zoom_),allLayers,{},hidden},
-                       frame.spawn,frame.playerFacing);
+    MapViewport view{{float(origin.x()),float(origin.y())},width(),height(),float(zoom_),allLayers,{},hidden};
+    view.showImplicitPlayer=false;
+    using Field=ColorPreview::Field;
+    if (colorPreview_) switch (colorPreview_->field) {
+    case Field::Floor: view.colors.floor=colorPreview_->color; break;
+    case Field::Grid: break;
+    case Field::Light:
+        view.colors.light=colorPreview_->color;
+        view.colors.lightIds=colorPreview_->lightIds;
+        break;
+    }
+    mapRenderer_->draw(renderer,frame,view,frame.spawn,frame.playerFacing);
     SDL_RenderPresent(renderer);
     frameDirty_=false;
 }
@@ -190,7 +270,9 @@ void MapCanvas::paintEvent(QPaintEvent*) {
     painter.fillRect(rect(),palette().window());
     painter.setPen(palette().windowText().color());
     if (!map_ || width()==0 || height()==0) {
-        painter.drawText(rect(),Qt::AlignCenter,tr("В сцене нет 2D-карты"));
+        if (!sceneOriginVisible_) painter.drawText(rect(),Qt::AlignCenter,tr("В сцене нет 2D-карты"));
+        drawGizmos(painter);
+        drawSceneOrigin(painter);
         return;
     }
     try {
@@ -199,6 +281,8 @@ void MapCanvas::paintEvent(QPaintEvent*) {
                            surface_->pitch,QImage::Format_RGBA8888);
         painter.drawImage(QPoint{0,0},frame);
         if (map_->room) drawRoomGuides(painter);
+        else drawGrid(painter,{0,0,double(map_->columns*map_->tileWidth),double(map_->rows*map_->tileHeight)});
+        drawTileSelection(painter);
         if (gridStroke_) drawGridStroke(painter);
         if (combatGuidesVisible_) drawCombatGuides(painter);
         if (drag_ && drag_->move && drag_->target) {
@@ -212,8 +296,51 @@ void MapCanvas::paintEvent(QPaintEvent*) {
             drawSelection(painter);
         }
         drawLightMarkers(painter);
+        drawGizmos(painter);
     } catch (const std::exception& error) {
         painter.drawText(rect(),Qt::AlignCenter,QString::fromUtf8(error.what()));
+    }
+    drawSceneOrigin(painter);
+}
+
+void MapCanvas::drawSceneOrigin(QPainter& painter) {
+    if (!sceneOriginVisible_) return;
+    const auto origin=mapToCanvas({});
+    if (!QRectF(rect()).contains(origin)) return;
+    const QLineF axes[]{QLineF(origin-QPointF(9,0),origin+QPointF(9,0)),
+                        QLineF(origin-QPointF(0,9),origin+QPointF(0,9))};
+    const auto label=QStringLiteral("(0, 0)");
+    auto labelBounds=painter.fontMetrics().boundingRect(label).adjusted(-4,-2,4,2);
+    labelBounds.translate(origin.toPoint()+QPoint(12,-5));
+    painter.save();
+    painter.fillRect(labelBounds,QColor(25,27,30,225));
+    painter.setPen(QPen(QColor(25,27,30),3));
+    painter.drawLines(axes,2);
+    painter.setPen(QColor(231,237,245));
+    painter.drawLines(axes,2);
+    painter.drawText(labelBounds,Qt::AlignCenter,label);
+    painter.restore();
+}
+
+void MapCanvas::drawGrid(QPainter& painter,QRectF bounds) {
+    const auto ink=colorPreview_ && colorPreview_->field==ColorPreview::Field::Grid?colorPreview_->color:map_->gridColor;
+    const auto w=map_->tileWidth,h=map_->tileHeight;
+    if (!ink.a || map_->gridWidth<=0 || std::min(w,h)*zoom_<6) return;
+    const auto begin=canvasToMap({0,0}),end=canvasToMap({double(width()),double(height())});
+    painter.save();
+    painter.setPen(QPen(QColor(ink.r,ink.g,ink.b,ink.a),map_->gridWidth));
+    const auto first=[](double min,double edge,int step){return edge+std::max(0.,std::ceil((min-edge)/step))*step;};
+    for (double x=first(begin.x(),bounds.left(),w);x<=std::min(end.x(),bounds.right());x+=w)
+        painter.drawLine(mapToCanvas({x,bounds.top()}),mapToCanvas({x,bounds.bottom()}));
+    for (double y=first(begin.y(),bounds.top(),h);y<=std::min(end.y(),bounds.bottom());y+=h)
+        painter.drawLine(mapToCanvas({bounds.left(),y}),mapToCanvas({bounds.right(),y}));
+    painter.restore();
+}
+
+void MapCanvas::drawGizmos(QPainter& painter) {
+    for (const auto* icons:{&rootGizmos_,&gizmos_}) for (const auto& item:*icons) {
+        const auto point=map_?mapToCanvas(item.anchor).toPoint():QPoint(26,26);
+        item.icon.paint(&painter,QRect(point-QPoint(10,10),QSize(20,20)));
     }
 }
 
@@ -231,20 +358,7 @@ void MapCanvas::drawRoomGuides(QPainter& painter) {
     const auto cellRect=[&](RoomCell cell,int w=1,int h=1) {
         return QRectF(cell.x*size,cell.y*size,w*size,h*size);
     };
-    if (showRoomPlan_) {
-        painter.save();
-        painter.setPen(QPen(QColor(160,170,182,55)));
-        const auto bounds=cellRect({roomSidePadding,roomTopPadding},room.plan.columns,room.plan.rows);
-        for (int x=0;x<=room.plan.columns;++x) {
-            const auto xx=bounds.x()+x*size;
-            painter.drawLine(mapToCanvas({xx,bounds.top()}),mapToCanvas({xx,bounds.bottom()}));
-        }
-        for (int y=0;y<=room.plan.rows;++y) {
-            const auto yy=bounds.y()+y*size;
-            painter.drawLine(mapToCanvas({bounds.left(),yy}),mapToCanvas({bounds.right(),yy}));
-        }
-        painter.restore();
-    }
+    if (showRoomPlan_) drawGrid(painter,cellRect({roomSidePadding,roomTopPadding},room.plan.columns,room.plan.rows));
     if (showRoomSelection_) {
         if (roomWall_) {
             for (const auto& face:room.faces) {
@@ -298,6 +412,13 @@ void MapCanvas::drawGridStroke(QPainter& painter) {
             (std::abs(a.x-b.x)+1)*double(w),(std::abs(a.y-b.y)+1)*double(h)},tint,false);
     } else for (const auto cell:stroke.cells)
         drawOverlay(painter,{cell.x*double(w),cell.y*double(h),double(w),double(h)},tint,false);
+}
+
+void MapCanvas::drawTileSelection(QPainter& painter) {
+    if (!tileSelection_.isValid()) return;
+    const auto w=map_->tileWidth,h=map_->tileHeight;
+    drawOverlay(painter,{tileSelection_.x()*double(w),tileSelection_.y()*double(h),
+                         tileSelection_.width()*double(w),tileSelection_.height()*double(h)},QColor(70,157,251),false);
 }
 
 void MapCanvas::drawLightMarkers(QPainter& painter) {
@@ -453,6 +574,7 @@ bool MapCanvas::cancelInteraction() {
     if (drag_ && drag_->move) frameDirty_=true;
     drag_.reset();
     pan_.reset();
+    if (handTool_) setCursor(Qt::OpenHandCursor);
     panButton_=Qt::NoButton;
     spacePan_=false;
     if (active) update();
@@ -466,11 +588,12 @@ void MapCanvas::updateMove(QPointF pointer) {
         if (std::hypot(delta.x(),delta.y())<=3 || !onPrepareMove) return;
         auto move=onPrepareMove(drag_->marker.id);
         if (!move) { cancelInteraction(); return; }
-        std::erase_if(move->backdrop.lights,[this](const auto& light){ return hidden_.contains(light.id); });
+        auto& preview=move->preview();
+        std::erase_if(preview.lights,[this](const auto& light){ return hidden_.contains(light.id); });
         const auto light=std::ranges::find(map_->lights,drag_->marker.id,&MapLight::id);
-        if (move->backdrop.lighting && light!=map_->lights.end() && light->active()) {
+        if (preview.lighting && light!=map_->lights.end() && light->active()) {
             drag_->light=&*light;
-            move->backdrop.lights.push_back(*light);
+            preview.lights.push_back(*light);
         }
         drag_->move=std::move(move);
         frameDirty_=true;
@@ -490,7 +613,7 @@ void MapCanvas::updateMove(QPointF pointer) {
         target.problem="За пределами карты";
     if (drag_->light && (!drag_->target || target.position.x!=drag_->target->position.x ||
                         target.position.y!=drag_->target->position.y || target.problem!=drag_->target->problem)) {
-        auto& light=drag_->move->backdrop.lights.back();
+        auto& light=drag_->move->preview().lights.back();
         light=*drag_->light;
         light.enabled=target.problem.empty();
         light.translate({target.position.x-move.object.origin.x, target.position.y-move.object.origin.y});
@@ -502,20 +625,24 @@ void MapCanvas::updateMove(QPointF pointer) {
 
 void MapCanvas::mousePressEvent(QMouseEvent* event) {
     if (event->button()==Qt::RightButton && cancelInteraction()) return;
-    if (event->button()==Qt::MiddleButton || (spacePan_ && event->button()==Qt::LeftButton)) {
+    if (event->button()==Qt::MiddleButton || ((spacePan_ || handTool_) && event->button()==Qt::LeftButton)) {
         const auto space=spacePan_;
         cancelInteraction();
         setFocus();
         spacePan_=space;
         pan_=event->position();
         panButton_=event->button();
+        if (handTool_) setCursor(Qt::ClosedHandCursor);
         return;
     }
     if (!map_ || event->button()!=Qt::LeftButton) return;
     const auto point=canvasToMap(event->position());
     if (const auto mode=onGridStart?onGridStart(event->modifiers()):GridGesture::None;mode!=GridGesture::None) {
         setFocus();
-        gridStroke_=GridStroke{{mapCell(event->position())},mode==GridGesture::Rectangle,event->modifiers()};
+        auto cell=mapCell(event->position());
+        cell.x=std::clamp(cell.x,-1,map_->columns);
+        cell.y=std::clamp(cell.y,-1,map_->rows);
+        gridStroke_=GridStroke{{cell},mode==GridGesture::Rectangle,event->modifiers()};
         update();
         return;
     }
@@ -561,7 +688,12 @@ void MapCanvas::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
-    if (pan_ && event->button()==panButton_) { pan_.reset(); panButton_=Qt::NoButton; return; }
+    if (pan_ && event->button()==panButton_) {
+        pan_.reset();
+        panButton_=Qt::NoButton;
+        if (handTool_) setCursor(Qt::OpenHandCursor);
+        return;
+    }
     if (gridStroke_ && event->button()==Qt::LeftButton) {
         addGridPoint(mapCell(event->position()));
         auto stroke=std::move(*gridStroke_);
@@ -660,6 +792,11 @@ void MapCanvas::keyPressEvent(QKeyEvent* event) {
         return;
     }
     if (event->key()==Qt::Key_Escape && cancelInteraction()) { event->accept(); return; }
+    if (event->key()==Qt::Key_Escape && tileSelection_.isValid()) {
+        setTileSelection({});
+        event->accept();
+        return;
+    }
     if (event->key()==Qt::Key_Space && !event->isAutoRepeat()) { spacePan_=true; event->accept(); return; }
     if (event->key()==Qt::Key_F && event->modifiers()==Qt::NoModifier) { frameSelection(); event->accept(); return; }
     QWidget::keyPressEvent(event);
@@ -681,7 +818,7 @@ void MapCanvas::hideEvent(QHideEvent* event) {
 }
 
 void MapCanvas::wheelEvent(QWheelEvent* event) {
-    if (!map_ || drag_) return;
+    if ((!map_ && !sceneOriginVisible_) || drag_) return;
     const auto anchor=canvasToMap(event->position());
     zoom_=std::clamp(zoom_*std::pow(1.15,event->angleDelta().y()/120.),.05,6.);
     center_+=anchor-canvasToMap(event->position());

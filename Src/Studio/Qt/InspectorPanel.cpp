@@ -1,10 +1,15 @@
 #include "Studio/Qt/InspectorPanel.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
+#include "Studio/Qt/GizmoIcon.hpp"
+#include "Studio/Qt/StudioComponentFiles.hpp"
 #include "Studio/MapPlacement.hpp"
 #include "Studio/HierarchyEditing.hpp"
+#include "Studio/SceneEditing.hpp"
 #include "Studio/Qt/InteractionEditor.hpp"
+#include "Studio/Qt/SmartTileEditor.hpp"
 #include "Core/Inventory.hpp"
 #include "Core/Interface.hpp"
+#include "Core/SmartTile.hpp"
 
 #include <QColorDialog>
 #include <QDoubleSpinBox>
@@ -21,8 +26,10 @@
 #include <QApplication>
 #include <memory>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QStandardItemModel>
 #include <QVBoxLayout>
 
 namespace cn::studio::qt {
@@ -63,6 +70,7 @@ struct Form {
     std::string section;
     QSet<QString>& collapsed;
     std::function<void(const InspectorEdit&)> edit;
+    std::function<void(const std::string&,const QColor&)> previewColor;
     const Project& project;
 
     void configureFields(QWidget* panel) {
@@ -139,7 +147,7 @@ struct Form {
         return [edit=edit,section=section,key](const Json& value){ edit({section,key,value}); };
     }
 
-    enum class InputKind { Text, Asset, Script, Color };
+    enum class InputKind { Text, Asset, Script, Color, AlphaColor };
 
     void text(const QString& label,const std::string& key,const std::optional<std::string>& value,
               InputKind kind=InputKind::Text) {
@@ -170,7 +178,7 @@ struct Form {
             pick->setObjectName("inspectorAssetPick");
             pick->setAccessibleName(QObject::tr("Выбрать файл"));
             pick->setToolTip(pick->accessibleName());
-            QObject::connect(pick,&QPushButton::clicked,pick,[pick,root=project.root(),kind,commit]{
+            QObject::connect(pick,&QPushButton::clicked,pick,[pick,root=project.root(),kind,key,commit]{
                 QFileDialog dialog(pick);
                 dialog.setOption(QFileDialog::DontUseNativeDialog);
                 dialog.setWindowTitle(QObject::tr("Ассет проекта"));
@@ -178,6 +186,7 @@ struct Form {
                 const auto scripts=root/scriptAssetsDirectory;
                 dialog.setDirectory(pathString(script && fs::is_directory(scripts)?scripts:root/"Assets"));
                 if (script) dialog.setNameFilter(QObject::tr("Скрипты Lua (*.lua)"));
+                if (key=="mapFile") dialog.setNameFilter(QObject::tr("Карты C-Novel (*.map)"));
                 dialog.setFileMode(QFileDialog::ExistingFile);
                 dialog.setAcceptMode(QFileDialog::AcceptOpen);
                 styleInspector(dialog);
@@ -192,14 +201,21 @@ struct Form {
             if (current.isValid()) {
                 pick->setStyleSheet(QString("QPushButton#inspectorColor { background-color: %1; }").arg(current.name()));
             }
-            QObject::connect(pick,&QPushButton::clicked,pick,[pick,commit,current]{
-                QColorDialog dialog(pick);
+            QObject::connect(pick,&QPushButton::clicked,pick,[pick,commit,current,kind,key,preview=previewColor]{
+                QColorDialog dialog(pick->window());
                 dialog.setOption(QColorDialog::DontUseNativeDialog);
+                dialog.setOption(QColorDialog::ShowAlphaChannel,kind==InputKind::AlphaColor);
                 dialog.setCurrentColor(current.isValid()?current:QColor(Qt::white));
                 dialog.setWindowTitle(QObject::tr("Цвет"));
                 styleInspector(dialog);
-                if (dialog.exec()==QDialog::Accepted && dialog.selectedColor().isValid())
-                    commit(dialog.selectedColor().name(QColor::HexRgb).toStdString());
+                QObject::connect(&dialog,&QColorDialog::currentColorChanged,&dialog,[preview,key](const QColor& color){
+                    preview(key,color);
+                });
+                const bool accepted=dialog.exec()==QDialog::Accepted;
+                preview(key,{});
+                const auto color=dialog.selectedColor();
+                if (accepted && color.isValid() && (!current.isValid() || color.rgba()!=current.rgba()))
+                    commit(color.name(kind==InputKind::AlphaColor?QColor::HexArgb:QColor::HexRgb).toStdString());
             });
         }
         row(label,controls);
@@ -265,7 +281,7 @@ struct Form {
         } else row(label,input);
     }
 
-    void choose(const QString& label,const std::string& key,const Choices& choices,const std::optional<Json>& value) {
+    QComboBox* choose(const QString& label,const std::string& key,const Choices& choices,const std::optional<Json>& value) {
         auto* input=new InspectorChoice(content);
         input->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         input->setMinimumContentsLength(8);
@@ -282,6 +298,7 @@ struct Form {
             if (index>=0) commit(choices.at(index).second);
         });
         row(label,input);
+        return input;
     }
 
     QPushButton* button(const QString& title,std::function<void()> action) {
@@ -371,6 +388,16 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         ids.push_back(id);
     }
     Json snapshot=selected;
+    const auto selectedType=selected.size()==1?sceneObjectType(selected.front()):std::string{};
+    const auto* owner=project && selected.size()==1?sceneOwner(document->data.at("objects"),ids.front()):nullptr;
+    const auto* map=selectedType=="Map2D"||selectedType=="TileMap2D"?owner:nullptr;
+    const bool canAddTileLayer=owner && sceneObjectType(*owner)=="Map2D";
+    const auto* tileSource=map?&mapTileSource(*map):nullptr;
+    const auto* detail=project&&selected.size()==1&&ids.front()!="scene"?findNode(document->data.at("objects"),ids.front()):nullptr;
+    const auto missing=detail?missingComponentFiles(*project,*detail):std::vector<std::string>{};
+    snapshot.push_back(missing);
+    if (document && selected.size()==1 && ids.front()=="scene") snapshot.push_back(document->path.generic_string());
+    if (tileSource) snapshot.push_back({tileSource->at("id"),tileSource->value("asset",std::string{})});
     if (project) snapshot.push_back(project->data.value("variables",Json::object()));
     if (document) snapshot.push_back(document->data.value("variables",Json::object()));
     if (!force && project_==project && document_==document && snapshot_==snapshot) return;
@@ -398,28 +425,109 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     }
     const auto& node=selected.front();
     const auto type=sceneObjectType(node);
+    const bool tileObject=isTileObject(node);
     const bool multiple=selected.size()>1;
     const bool root=ids.front()=="scene";
     const auto send=[this,ids,generation](const InspectorEdit& change){
         if (generation_==generation && onEdit) onEdit(ids,change);
     };
-    Form form{.content=body,.layout=layout,.section={},.collapsed=collapsedSections_,.edit=send,.project=*project};
-    const auto title=type=="Map2D"?QStringLiteral("Map 2D"):type=="Interface"?QStringLiteral("Canvas"):
+    const auto preview=[this,ids,generation](const std::string& field,const QColor& color){
+        if (onColorPreview && (!color.isValid() || generation_==generation)) onColorPreview(ids,field,color);
+    };
+    Form form{.content=body,.layout=layout,.section={},.collapsed=collapsedSections_,.edit=send,.previewColor=preview,.project=*project};
+    const auto title=type=="Map2D"?QStringLiteral("Map 2D"):type=="TileMap2D"?QStringLiteral("Tile Map 2D"):
+        type=="Interface"?QStringLiteral("Canvas"):
         type=="EditorFolder"?tr("Папка редактора"):string(type);
-    form.summary(multiple?tr("Выбрано объектов · %1").arg(selected.size()):root?tr("Сцена"):title);
+    form.summary(multiple?tr("Выбрано объектов · %1").arg(selected.size()):root?QStringLiteral("Scene"):title);
     form.text(tr("Название"),"name",common<std::string>(selected,[](const auto& item){ return objectEditorName(item); }));
     if (std::ranges::any_of(selected,[](const Json& item){ return item.value("type","")=="EditorFolder"; })) {
         layout->addStretch();
         return;
     }
-    if (!root) {
+    if (type!="TileMap2D" || isTileLayerObject(node)) {
+        form.flag(tr("Активен"),"enabled",common<bool>(selected,[](const auto& item){ return item.value("enabled",true); }));
+        const Choices choices{{tr("Без иконки"),""},{tr("Круг"),"circle"},{tr("Квадрат"),"square"},{tr("Ромб"),"diamond"},
+            {tr("Треугольник"),"triangle"},{tr("Метка"),"pin"},{tr("Флаг"),"flag"},{tr("Крест"),"cross"},{tr("Звезда"),"star"}};
+        auto* icons=form.choose(tr("Иконка гизмо"),"editorIcon",choices,common<std::string>(selected,[](const Json& item){
+            return item.value("editorIcon",std::string{});
+        }));
+        for (int i=1;i<icons->count();++i) icons->setItemIcon(i,gizmoIcon(choices[i].second.get_ref<const std::string&>()));
+    }
+    if (root) {
+        auto* file=new QLabel(pathString(document->path.lexically_relative(project->root())),body);
+        file->setTextFormat(Qt::PlainText);
+        file->setWordWrap(true);
+        file->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        form.row(tr("Файл сцены"),file);
+        if (!multiple) form.button(tr("Показать центр"),[this]{
+            if (onShowSceneOrigin) onShowSceneOrigin();
+        })->setObjectName("showSceneOrigin");
+        form.button(tr("Сохранить сцену как…"),[this]{ if (onStoreComponent) onStoreComponent(); })->setObjectName("storeComponentAs");
+    } else if (type=="Interface" && !multiple) {
+        form.text(tr("Файл интерфейса"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
+        form.button(tr("Сохранить Canvas как…"),[this]{ if (onStoreComponent) onStoreComponent(); })->setObjectName("storeComponentAs");
+    } else if (type=="Map2D" && tileSource) {
+        const auto colorKind=Form::InputKind::AlphaColor;
+        std::string background="#FF000000";
+        int size=tileSource->value("roomLayout",Json::object()).value("cellSize",16);
+        if (!tileSource->contains("roomLayout")) try {
+            const auto file=tileSource->contains("tileGrid")?tileSource->at("tileGrid"):readJson(project->asset(tileSource->at("asset")));
+            size=file.value("tilewidth",file.value("tileSize",16));
+            if (file.contains("tileSize") && !file.contains("tilewidth")) background=file.value("floor",std::string{"#403232"});
+        } catch (const std::exception&) {}
+        form.text(tr("Цвет фона"),"backgroundColor",node.value("backgroundColor",background),colorKind);
+        form.text(tr("Цвет сетки"),"gridColor",node.value("gridColor",std::string{"#37A0AAB6"}),colorKind);
+        form.number(tr("Толщина сетки, px"),"gridWidth",node.value("gridWidth",1.),0,8,2);
+        const Choices sizes{{"8 × 8",8},{"16 × 16",16},{"32 × 32",32},{"64 × 64",64}};
+        auto* grid=form.choose(tr("Размер тайла"),"tileSize",sizes,node.value("tileSize",size));
+        if (tileSource->contains("roomLayout")) try {
+            const auto supported=readJson(project->asset(tileSource->at("asset"))).at("cellSizes");
+            auto* choices=qobject_cast<QStandardItemModel*>(grid->model());
+            for (int i=0;i<grid->count();++i)
+                if (std::ranges::find(supported,sizes.at(i).second)==supported.end()) {
+                    choices->item(i)->setEnabled(false);
+                    choices->item(i)->setToolTip(tr("Размер не поддерживается этим набором комнат"));
+                }
+        } catch (const std::exception&) {}
+        form.text(tr("Файл карты"),"mapFile",node.value("mapFile",std::string{}),Form::InputKind::Asset);
+        form.flag(tr("Освещение 2D"),"lighting",node.value("lighting",true));
+    }
+    if (tileSource) {
+        const bool rooms=tileSource->contains("roomLayout");
+        if (rooms) form.button(tr("Редактировать комнату"),[this]{
+            if (onOpenMapTools) onOpenMapTools();
+        })->setObjectName("openMapTools");
+        form.button(tr("Палитра тайлов"),[this]{
+            if (onOpenTilePalette) onOpenTilePalette();
+        })->setObjectName(rooms?"openTilePalette":"openMapTools");
+        form.button(tr("Визуальный редактор"),[this]{
+            if (onOpenVisualMap) onOpenVisualMap();
+        })->setObjectName("openVisualMapEditor");
+    }
+    if (const auto storage=node.value("storageAsset",std::string{});!storage.empty()) {
+        auto* file=new QLabel(string(storage),body);
+        file->setTextFormat(Qt::PlainText);
+        file->setWordWrap(true);
+        file->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        form.row(tr("Файл компонента"),file);
+    }
+    if (!missing.empty()) {
+        QStringList paths;
+        for (const auto& path:missing) paths.push_back(string(path));
+        auto* warning=new QLabel(tr("По указанным путям нет файлов\n%1").arg(paths.join(u'\n')),body);
+        warning->setObjectName("inspectorMissingFiles");
+        warning->setTextFormat(Qt::PlainText);
+        warning->setWordWrap(true);
+        warning->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        form.fields->addRow(warning);
+    }
+    if (!root && type!="TileMap2D" && !tileObject && type!="Interface" && type!="Map2D") {
         if (std::ranges::all_of(selected,[](const auto& item){
                 return sceneObjectType(item)=="Trigger" || item.contains("on_interaction") || item.contains("on_enter");
             }))
             form.text(tr("Подпись взаимодействия"),"label",common<std::string>(selected,[](const auto& item){
                 return item.value("label",item.value("name",std::string{}));
             }));
-        form.flag(tr("Активен в игре"),"enabled",common<bool>(selected,[](const auto& item){ return item.value("enabled",true); }));
         const auto metadata=objectMetadata(project->data);
         Choices tags{{tr("Без тега"),""}},layers;
         for (const auto& tag : metadata.tags)
@@ -450,13 +558,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     }
     if (root) {
         form.group(tr("Корни сцены"),"sceneRoots");
-        form.button(tr("Добавить Map 2D…"),[this]{ if (onAddSceneRoot) onAddSceneRoot(false); });
+        form.button(tr("Добавить Map 2D"),[this]{ if (onAddSceneRoot) onAddSceneRoot(false); })->setObjectName("addInspectorMap2D");
         form.button(tr("Добавить Canvas…"),[this]{ if (onAddSceneRoot) onAddSceneRoot(true); });
         Choices choices{{tr("Первая активная карта"),""}};
         const auto addMaps=[&](auto& self,const Json& nodes)->void {
             for (const auto& item : nodes) {
                 if (!item.value("enabled",true)) continue;
-                if (item.value("type","")=="Map2D" && !item.value("asset","").empty())
+                if (item.value("type","")=="Map2D" && (item.contains("mapFile") || !mapTileSource(item).value("asset","").empty()))
                     choices.emplace_back(string(objectEditorName(item)),item.at("id"));
                 if (item.contains("children")) self(self,item.at("children"));
             }
@@ -476,6 +584,46 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     const auto component=[&](const QString& title,const char* key) {
         form.group(title,QString::fromLatin1(key),key,[send,key]{ send({"component",key,nullptr}); });
     };
+    if (tileObject) {
+        const auto atlasAction=[this,project,document,id=ids.front()](auto action) {
+            try {
+                const auto* map=sceneOwner(document->data.at("objects"),id);
+                if (!map || sceneObjectType(*map)!="Map2D") return;
+                action(loadMap2D(*project,*map).atlases);
+            } catch (const std::exception& failure) {
+                QMessageBox::warning(this,tr("Редактор тайлов"),QString::fromUtf8(failure.what()));
+            }
+        };
+        const auto& tile=node.at("tile");
+        const auto base=tile.at("gid").get<std::uint32_t>()&tileGidMask;
+        form.group(QStringLiteral("Tile 2D"),"tile","tile");
+        form.row(tr("Клетка"),new QLabel(QStringLiteral("%1, %2").arg(tile.at("x").get<int>()).arg(tile.at("y").get<int>()),body));
+        form.button(tr("Тайл атласа · %1").arg(base),[this,base,send,atlasAction]{
+            atlasAction([&](const auto& atlases){
+                if (const auto gid=pickAtlasTile(this,atlases,base);gid && *gid!=base) send({"tile","gid",*gid});
+            });
+        })->setObjectName("inspectorTileTexture");
+        if (node.contains("smartTile")) {
+            const auto data=node.at("smartTile");
+            component(QStringLiteral("Smart Tile 2D"),"smartTile");
+            form.flag(tr("Включён"),"enabled",data.value("enabled",true));
+            form.button(tr("Правила… (%1)").arg(data.value("rules",Json::array()).size()),[this,base,data,send,atlasAction]{
+                atlasAction([&](const auto& atlases){
+                    readSmartTile(data);
+                    if (const auto edit=editSmartTile(this,atlases,base,data)) send({"component","smartTile",*edit});
+                });
+            })->setObjectName("inspectorSmartTileRules");
+        }
+    }
+    if (isTileLayerObject(node)) {
+        const auto& layer=node.at("tileLayer");
+        component(tr("Tile Map 2D"),"tileLayer");
+        auto* order=form.numberField(tr("Order In Layers"),"orderInLayers",tileLayerOrder(layer),
+                                     -maxTileLayerOrder,maxTileLayerOrder,0);
+        order->setToolTip(tr("Меньшие значения рисуются раньше. Слои с положительным порядком рисуются над объектами карты."));
+        form.row(tr("Order In Layers"),order);
+        form.flag(tr("Коллизия"),"collision",layer.value("collision",false));
+    }
     const auto artwork=[&](const Json& sprite) {
         const auto asset=sprite.value("asset",std::string{});
         form.text(tr("Ассет"),"asset",asset,Form::InputKind::Asset);
@@ -600,19 +748,6 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.group("Light Source","lightSource");
         lightForm(form,node,false);
     }
-    if (type=="Map2D") {
-        const bool room=node.contains("roomLayout");
-        form.group(tr("Карта"),"tileMap");
-        form.text(room?tr("Набор комнат"):tr("Файл карты"),"asset",node.value("asset",std::string{}),Form::InputKind::Asset);
-        form.flag(tr("Освещение 2D"),"lighting",node.value("lighting",true));
-        form.button(room?tr("Редактировать комнату"):tr("Открыть палитру тайлов"),[this]{
-            if (onOpenMapTools) onOpenMapTools();
-        })->setObjectName("openMapTools");
-        form.button(tr("Визуальный редактор"),[this]{
-            if (onOpenVisualMap) onOpenVisualMap();
-        })->setObjectName("openVisualMapEditor");
-        form.text(tr("Фоновый свет"),"ambient",node.value("ambient",std::string{"#504858"}),Form::InputKind::Color);
-    }
     if (type=="Furniture") {
         form.group("Sprite","sprite");
         artwork(node);
@@ -628,7 +763,6 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         if (type=="Camera") form.flag(tr("Следовать за игроком"),"follow",node.value("follow",true));
         if (type=="Interface") {
             const auto asset=node.value("asset",std::string{});
-            form.text(tr("Файл интерфейса"),"asset",asset,Form::InputKind::Asset);
             if (fs::path(asset).extension()==".ui") {
                 try {
                     const auto doc=uiDocument(project->asset(asset),UiRole::Rpg);
@@ -681,25 +815,33 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         });
     }
 
-    if (node.value("type","")=="Object") {
+    if (node.value("type","")=="Object" && !tileObject) {
         form.group(tr("Prefab"),"prefab");
         if (node.contains("prefab")) {
             form.row(tr("Источник"),new QLabel(string(node.at("prefab").at("asset")),body));
             form.button(tr("Обновить из Prefab"),[send]{ send({"prefab","refresh",nullptr}); });
         } else form.button(tr("Сохранить как Prefab…"),[this,id=ids.front()]{ if (onSavePrefab) onSavePrefab(id); });
     }
-    if (node.value("type","")=="Object") {
+    if (tileObject || node.value("type","")=="Object") {
         auto* add=new QPushButton(tr("+ Добавить компонент"),body);
         add->setObjectName("inspectorAddComponent");
         layout->addWidget(add);
-        connect(add,&QPushButton::clicked,add,[add,node,send,hasInventory=project->data.contains("inventory")]{
+        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,hasInventory=project->data.contains("inventory")]{
+            QMenu menu(add);
+            if (tileObject) {
+                auto* smart=menu.addAction(QStringLiteral("Smart Tile 2D"),&menu,[send]{
+                    send({"component","smartTile",{{"rules",Json::array()}}});
+                });
+                smart->setEnabled(!node.contains("smartTile"));
+                menu.exec(add->mapToGlobal(QPoint(0,add->height())));
+                return;
+            }
             const std::pair<const char*,Json> definitions[]={
                 {"sprite",Json::object()},{"collider",true},{"audioSource",Json::object()},
                 {"lightSource",{{"offsetX",8},{"offsetY",8},{"radius",56},{"intensity",.65},{"color","#FFDDA6"}}},
                 {"on_interaction",Json::array()},{"script",Json::object()},{"health",{{"max",2}}},
                 {"navigationAgent",Json::object()},{"attack",Json::object()},{"loot",Json::object()},{"spawner",Json::object()},{"wall",Json::object()}};
             const QStringList labels={"Sprite","Collider 2D","Audio Source","Light Source","Interaction","Script","Health","Navigation Agent","Attack","Loot","Spawner","Wall"};
-            QMenu menu(add);
             for (std::size_t i=0;i<std::size(definitions);++i) {
                 const auto& [key,value]=definitions[i];
                 auto* action=menu.addAction(labels.at(i),&menu,[send,key,value]{ send({"component",key,value}); });
@@ -710,6 +852,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                     send({"component","itemPickup",{{"item",""}}});
                 });
                 pickup->setEnabled(!node.contains("itemPickup") && !node.value("collider",false));
+            }
+            if (canAddTileLayer) {
+                auto* layer=menu.addAction(tr("Tile Map 2D"),&menu,[send]{
+                    send({"component","tileLayer",{{"orderInLayers",0}}});
+                });
+                layer->setObjectName("addTileMapComponent");
+                layer->setEnabled(!node.contains("tileLayer"));
             }
             menu.exec(add->mapToGlobal(QPoint(0,add->height())));
         });

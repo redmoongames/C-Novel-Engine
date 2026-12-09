@@ -1,5 +1,6 @@
 #include "Core/Combat.hpp"
 #include "Studio/InspectorEditing.hpp"
+#include "Core/SmartTile.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Core/Inventory.hpp"
 
@@ -137,8 +138,42 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 else setProperty((*node)["canvas"],edit);
                 continue;
             }
+            const auto type=sceneObjectType(*node);
+            const bool mapSource=edit.section.empty() && edit.field=="asset" && (type=="Map2D" || type=="TileMap2D");
+            if (mapSource) {
+                if (edit.value.get<std::string>().empty()) throw std::runtime_error("Выберите файл карты");
+                const auto* owner=sceneOwner(data.at("objects"),id);
+                if (!owner || sceneObjectType(*owner)!="Map2D") throw std::runtime_error("Выберите Map 2D");
+                auto& map=*findNode(data.at("objects"),owner->at("id").get_ref<const std::string&>());
+                auto& source=mapTileSource(map);
+                if (source.value("asset",std::string{})==edit.value) continue;
+                source["asset"]=edit.value;
+                source.erase(mapAssetDraftField);
+                loadMapAssetDraft(project,map);
+                loadMap2D(project,map);
+                continue;
+            }
             auto& target=edit.section.empty()?*node:node->at(edit.section);
-            setProperty(target,edit);
+            if (edit.section=="tile" && edit.field=="gid") {
+                const auto gid=readTileGid(edit.value);
+                if (!isTileObject(*node) || !map || std::ranges::none_of(map->atlases,[gid](const auto& atlas){
+                        return gid>=atlas.first && gid-atlas.first<std::uint32_t(atlas.count);
+                    })) throw std::runtime_error("Тайла нет в наборах выбранной карты");
+                target["gid"]=gid|(target.at("gid").get<std::uint32_t>()&~tileGidMask);
+            } else if (edit.section=="tileLayer" && edit.field=="orderInLayers") {
+                const auto order=edit.value.get<double>();
+                if (!std::isfinite(order) || order!=std::trunc(order) || order < -maxTileLayerOrder || order > maxTileLayerOrder)
+                    throw std::runtime_error("Order In Layers должен быть целым числом от -100000 до 100000");
+                target["orderInLayers"]=static_cast<int>(order);
+                target.erase("foreground");
+            } else setProperty(target,edit);
+            if (sceneObjectType(*node)=="Map2D" && edit.section.empty() && edit.field=="tileSize") {
+                auto& source=mapTileSource(*node);
+                if (source.contains("roomLayout")) source.at("roomLayout")["cellSize"]=edit.value;
+                loadMap2D(project,*node);
+            }
+            if (sceneObjectType(*node)=="Map2D" && edit.field=="enabled" && edit.value==false &&
+                data.value("defaultMap",std::string{})==id) data.erase("defaultMap");
             if (edit.section=="wall") {
                 readWallComponent(*node);
                 if (const auto* owner=sceneOwner(data.at("objects"),id)) loadMap2D(project,*owner);
@@ -150,7 +185,6 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                     combatPrefab(project,edit.value);
             }
             if (edit.section.empty()) {
-                const auto type=sceneObjectType(*node);
                 if (type=="Interface" && edit.field=="asset" && !edit.value.get_ref<const std::string&>().empty())
                     interfaceElements(project.asset(edit.value),UiRole::Rpg);
                 if (type=="VisualNovel" && (edit.field=="layout" || edit.field=="mode")) {
@@ -177,9 +211,6 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
             else if (edit.field=="openWhen" && !edit.value.is_null()) {
                 if (!variable(readVariableRef(edit.value),game,variableDefaults(data)).is_boolean())
                     throw std::runtime_error("Дверь должна ссылаться на логическую переменную");
-            } else if (edit.field=="asset" && sceneObjectType(*node)=="Map2D") {
-                if (edit.value.get<std::string>().empty()) throw std::runtime_error("Выберите файл карты");
-                loadMap2D(project,*node);
             }
         }
     });

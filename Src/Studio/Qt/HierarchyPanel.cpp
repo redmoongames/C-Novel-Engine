@@ -1,9 +1,9 @@
 #include "Studio/Qt/HierarchyPanel.hpp"
+#include "Studio/Qt/StudioComponentFiles.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 #include "Studio/Qt/TreeNameEditor.hpp"
 #include "Studio/HierarchyEditing.hpp"
 
-#include <QComboBox>
 #include <QDropEvent>
 #include <QFileInfo>
 #include <QHeaderView>
@@ -12,8 +12,12 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QMimeData>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -27,13 +31,103 @@ constexpr int tileMapRole=Qt::UserRole+2;
 constexpr int uiLayoutRole=Qt::UserRole+3;
 constexpr int elementPathRole=Qt::UserRole+4;
 constexpr int folderRole=Qt::UserRole+5;
+constexpr int visibilityRole=Qt::UserRole+6;
+// The name stays at logical column 0 for the tree and its inline editor.
+constexpr int visibilityColumn=1;
+enum class Visibility { Shown=1, Hidden, HiddenByParent };
+
+Visibility visibility(const QModelIndex& row) {
+    return Visibility(row.siblingAtColumn(visibilityColumn).data(visibilityRole).toInt());
+}
 
 class HierarchyTree final : public QTreeWidget {
 public:
     using QTreeWidget::QTreeWidget;
     std::function<void(QTreeWidgetItem*,QTreeWidgetItem*,bool,bool)> moveElement;
+    std::function<void(const fs::path&)> importFile;
+    std::function<void(QTreeWidgetItem*,bool)> changeVisibility;
 protected:
+    void drawRow(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& row) const override {
+        QTreeWidget::drawRow(painter,option,row);
+        const auto state=visibility(row);
+        if (state!=Visibility::Hidden && state!=Visibility::HiddenByParent &&
+            !(state==Visibility::Shown && hovered_==row.siblingAtColumn(0))) return;
+        const auto x=columnViewportPosition(visibilityColumn)+columnWidth(visibilityColumn)/2.;
+        const auto y=option.rect.y()+option.rect.height()/2.;
+        const bool selected=option.state.testFlag(QStyle::State_Selected);
+        const auto ink=state==Visibility::HiddenByParent?palette().color(QPalette::Disabled,QPalette::Text):
+            palette().color(selected?QPalette::HighlightedText:QPalette::Text);
+        painter->save();
+        painter->translate(x,y);
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(ink,1.2,Qt::SolidLine,Qt::RoundCap));
+        painter->setBrush(Qt::NoBrush);
+        QPainterPath eye;
+        eye.moveTo(-7,0);
+        eye.quadTo(0,-8,7,0);
+        eye.quadTo(0,8,-7,0);
+        painter->drawPath(eye);
+        painter->drawEllipse(QPointF(0,0),1.8,1.8);
+        if (state!=Visibility::Shown) painter->drawLine(QPointF(-6,5.5),QPointF(6,-5.5));
+        painter->restore();
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override {
+        setHovered(indexAt(event->position().toPoint()).siblingAtColumn(0));
+        if (!pressed_.isValid()) QTreeWidget::mouseMoveEvent(event);
+    }
+
+    bool viewportEvent(QEvent* event) override {
+        if (event->type()==QEvent::Leave) setHovered({});
+        return QTreeWidget::viewportEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event) override {
+        const auto index=indexAt(event->position().toPoint());
+        if (event->button()==Qt::LeftButton && index.column()==visibilityColumn) {
+            pressed_=index;
+            event->accept();
+            return;
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* event) override {
+        if (event->button()==Qt::LeftButton && indexAt(event->position().toPoint()).column()==visibilityColumn)
+            event->accept();
+        else QTreeWidget::mouseDoubleClickEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override {
+        const auto index=indexAt(event->position().toPoint());
+        if (event->button()!=Qt::LeftButton || (!pressed_.isValid() && index.column()!=visibilityColumn)) {
+            QTreeWidget::mouseReleaseEvent(event);
+            return;
+        }
+        const bool toggle=index==pressed_ && index.isValid();
+        pressed_=QModelIndex{};
+        event->accept();
+        const auto state=visibility(index);
+        if (toggle && changeVisibility && (state==Visibility::Shown || state==Visibility::Hidden)) {
+            changeVisibility(itemFromIndex(index),state==Visibility::Shown);
+            setHovered(indexAt(event->position().toPoint()).siblingAtColumn(0));
+        }
+    }
+
+    void dragEnterEvent(QDragEnterEvent* event) override {
+        if (importFile && !incoming(event->mimeData()).empty()) event->acceptProposedAction();
+        else QTreeWidget::dragEnterEvent(event);
+    }
+    void dragMoveEvent(QDragMoveEvent* event) override {
+        if (importFile && !incoming(event->mimeData()).empty()) event->acceptProposedAction();
+        else QTreeWidget::dragMoveEvent(event);
+    }
     void dropEvent(QDropEvent* event) override {
+        if (const auto file=incoming(event->mimeData());importFile && !file.empty()) {
+            importFile(file);
+            event->acceptProposedAction();
+            return;
+        }
         auto* from=currentItem();
         auto* to=itemAt(event->position().toPoint());
         if (!from || !to || from==to || !moveElement) { event->ignore(); return; }
@@ -41,6 +135,21 @@ protected:
         moveElement(from,to,where==OnItem,where==BelowItem);
         event->acceptProposedAction();
     }
+
+private:
+    void setHovered(const QModelIndex& row) {
+        if (hovered_==row) return;
+        hovered_=row;
+        viewport()->update();
+    }
+
+    static fs::path incoming(const QMimeData* mime) {
+        const auto files=mime->urls();
+        if (files.size()!=1 || !files.front().isLocalFile()) return {};
+        const fs::path file(files.front().toLocalFile().toStdU16String());
+        return isSceneComponentFile(file)?file:fs::path{};
+    }
+    QPersistentModelIndex hovered_,pressed_;
 };
 constexpr int rpg=1,ui=2;
 
@@ -66,34 +175,33 @@ int subtreeScope(const Json& node) {
 }
 
 HierarchyPanel::HierarchyPanel(HierarchyKind kind,QWidget* parent)
-    :QWidget(parent),kind_(kind),search_(new QLineEdit(this)),tree_(new HierarchyTree(this)),controls_(new QHBoxLayout) {
+    :QWidget(parent),kind_(kind),search_(new QLineEdit(this)),tree_(new HierarchyTree(this)),toolbar_(new QHBoxLayout) {
     auto* layout=new QVBoxLayout(this);
     layout->setContentsMargins(2,2,2,2);
+    search_->setObjectName("hierarchySearch");
     search_->setPlaceholderText(tr("Поиск по объектам"));
     search_->setClearButtonEnabled(true);
-    layout->addWidget(search_);
-    layout->addLayout(controls_);
+    toolbar_->setSpacing(4);
+    toolbar_->addWidget(search_,1);
+    layout->addLayout(toolbar_);
     tree_->setObjectName(kind_==HierarchyKind::RPG?"sceneHierarchy":"uiHierarchy");
-    tree_->setHeaderHidden(false);
-    if (kind_==HierarchyKind::RPG) {
-        auto* scope=new QComboBox(this);
-        scope->setObjectName("hierarchyScope");
-        scope->addItem(tr("Все объекты"),3);
-        scope->addItem(tr("Карты"),1);
-        scope->addItem(tr("Canvas и сценарии"),2);
-        layout->insertWidget(1,scope);
-        connect(scope,&QComboBox::currentIndexChanged,this,[this,scope](int index){
-            scope_=scope->itemData(index).toInt();
-            setDocument(document_,document_?string(document_->data.value("name",std::string{})):QString{},canvases_);
-        });
-    }
+    tree_->setHeaderHidden(true);
     {
         tree_->setColumnCount(2);
-        tree_->setHeaderLabels({tr("Объект"),tr("В игре")});
+        tree_->setHeaderLabels({tr("Объект"),tr("Видимость в редакторе")});
+        tree_->header()->moveSection(visibilityColumn,0);
         tree_->header()->setSectionResizeMode(0,QHeaderView::Stretch);
-        tree_->header()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
+        tree_->header()->setSectionResizeMode(visibilityColumn,QHeaderView::Fixed);
+        tree_->setColumnWidth(visibilityColumn,23);
         tree_->header()->setStretchLastSection(false);
-        tree_->setDragDropMode(QAbstractItemView::InternalMove);
+        tree_->setTreePosition(0);
+        tree_->setMouseTracking(true);
+        tree_->viewport()->setMouseTracking(true);
+        tree_->setDragDropMode(QAbstractItemView::DragDrop);
+        static_cast<HierarchyTree*>(tree_)->changeVisibility=[this](QTreeWidgetItem* item,bool hidden){
+            if (onVisibilityChanged) onVisibilityChanged(objectId(item),hidden);
+        };
+        static_cast<HierarchyTree*>(tree_)->importFile=[this](const fs::path& file){ if (onImportFile) onImportFile(file); };
         static_cast<HierarchyTree*>(tree_)->moveElement=[this](QTreeWidgetItem* from,QTreeWidgetItem* to,bool inside,bool after){
             if (from->data(0,elementPathRole).isValid()) {
                 const auto id=canvasId(from);
@@ -117,26 +225,6 @@ HierarchyPanel::HierarchyPanel(HierarchyKind kind,QWidget* parent)
             if (onElementSelected) onElementSelected(id,path);
         } else if (onSelection) onSelection(selectedIds(false));
     });
-    {
-        connect(tree_,&QTreeWidget::itemChanged,this,[this](QTreeWidgetItem* item,int column){
-            if (column!=1 || !document_) return;
-            const auto path=item->data(0,elementPathRole);
-            if (path.isValid()) {
-                const auto id=canvasId(item);
-                if (!id.empty()) canvases_.at(id)->setElementEnabled(path.toString(),item->checkState(1)==Qt::Checked);
-                return;
-            }
-            if (!onUiEnabled) return;
-            const auto id=objectId(item);
-            const auto* node=findNode(document_->data.at("objects"),id);
-            if (!node) return;
-            const auto enabled=item->checkState(1)==Qt::Checked;
-            if (node->value("enabled",true)==enabled) return;
-            QTimer::singleShot(0,this,[this,document=document_,id,enabled]{
-                if (document_==document && onUiEnabled) onUiEnabled(id,enabled);
-            });
-        });
-    }
     nameEditor_=new TreeNameEditor(tree_,[this](const QModelIndex& index,const QString& name){
         if (!document_) return;
         auto* row=tree_->itemFromIndex(index);
@@ -183,9 +271,8 @@ bool HierarchyPanel::eventFilter(QObject* watched,QEvent* event) {
 
 QPushButton* HierarchyPanel::addButton(const QString& label) {
     auto* button=new QPushButton(label,this);
-    button->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
-    button->setMinimumWidth(56);
-    controls_->addWidget(button);
+    button->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
+    toolbar_->addWidget(button);
     return button;
 }
 
@@ -207,25 +294,50 @@ void HierarchyPanel::setDocument(const Document* document,const QString& sceneNa
     tree_->clear();
     if (!document_) return;
     auto* root=tree_->invisibleRootItem();
+    const bool sceneHidden=document_->editorHidden.contains("scene");
     if (kind_==HierarchyKind::RPG || canvases_.empty()) {
         root=new QTreeWidgetItem(tree_,{sceneName});
         root->setData(0,idRole,QStringLiteral("scene"));
+        setVisibility(*root,sceneHidden,false);
         items_.emplace("scene",root);
     }
-    appendObjects(root,document_->data.at("objects"));
-    if (kind_==HierarchyKind::RPG && (scope_ & rpg)) appendFolders();
+    appendObjects(root,document_->data.at("objects"),sceneHidden);
+    if (kind_==HierarchyKind::RPG) appendFolders();
     tree_->expandToDepth(2);
     for (const auto& id : collapsed)
         if (const auto item=items_.find(id);item!=items_.end()) item->second->setExpanded(false);
     filter();
     if (selected.first!=document_->selected || !selectElement(selected.first,selected.second))
         setSelection(document_->selection());
+    showFileWarnings();
 }
 
-void HierarchyPanel::appendObjects(QTreeWidgetItem* parent,const Json& nodes) {
-    const int view=kind_==HierarchyKind::RPG?scope_:ui;
+void HierarchyPanel::setFileWarnings(FileWarnings warnings) {
+    fileWarnings_=std::move(warnings);
+}
+
+void HierarchyPanel::showFileWarnings() {
+    for (const auto& [id,paths]:fileWarnings_) if (const auto row=items_.find(id);row!=items_.end()) {
+        QStringList missing;
+        for (const auto& path:paths) missing.push_back(string(path));
+        row->second->setIcon(0,style()->standardIcon(QStyle::SP_MessageBoxWarning));
+        row->second->setToolTip(0,tr("Не найдены файлы\n%1").arg(missing.join(u'\n')));
+    }
+}
+
+void HierarchyPanel::setVisibility(QTreeWidgetItem& item,bool hidden,bool parentHidden) {
+    const auto state=parentHidden?Visibility::HiddenByParent:hidden?Visibility::Hidden:Visibility::Shown;
+    item.setData(visibilityColumn,visibilityRole,int(state));
+    item.setToolTip(visibilityColumn,parentHidden?tr("Скрыт родительским объектом"):
+        hidden?tr("Показать в редакторе"):tr("Скрыть в редакторе"));
+    if (hidden || parentHidden) item.setForeground(0,tree_->palette().brush(QPalette::Disabled,QPalette::Text));
+}
+
+void HierarchyPanel::appendObjects(QTreeWidgetItem* parent,const Json& nodes,bool parentHidden) {
+    const int view=kind_==HierarchyKind::RPG?rpg|ui:ui;
     for (const auto& node : nodes) {
         const auto id=node.at("id").get<std::string>();
+        const bool hidden=document_->editorHidden.contains(id);
         if (sceneObjectType(node)=="Map2D") {
             auto* branch=parent;
             if (view & rpg) {
@@ -237,10 +349,11 @@ void HierarchyPanel::appendObjects(QTreeWidgetItem* parent,const Json& nodes) {
                 item->setToolTip(0,tr("Выберите, чтобы редактировать тайлы"));
                 item->setData(0,editableRole,true);
                 item->setFlags(item->flags() & ~Qt::ItemIsDragEnabled);
+                setVisibility(*item,hidden,parentHidden);
                 items_.emplace(id,item);
                 branch=item;
             }
-            if (node.contains("children")) appendObjects(branch,node.at("children"));
+            if (node.contains("children")) appendObjects(branch,node.at("children"),parentHidden || hidden);
             continue;
         }
         const int own=objectScope(node);
@@ -253,10 +366,10 @@ void HierarchyPanel::appendObjects(QTreeWidgetItem* parent,const Json& nodes) {
             setTreeEditName(*branch,name);
             branch->setData(0,idRole,string(id));
             branch->setData(0,editableRole,(scope & view)==scope);
+            const auto type=sceneObjectType(node);
+            if ((type=="TileMap2D" && !isTileLayerObject(node)) || isTileObject(node))
+                branch->setFlags(branch->flags() & ~Qt::ItemIsDragEnabled);
             if ((view & ui) && own==ui) {
-                branch->setFlags(branch->flags() | Qt::ItemIsUserCheckable);
-                branch->setCheckState(1,node.value("enabled",true)?Qt::Checked:Qt::Unchecked);
-                const auto type=sceneObjectType(node);
                 const auto asset=node.value(type=="Interface"?"asset":"layout",std::string{});
                 branch->setData(0,uiLayoutRole,string(asset));
                 if (const auto editor=canvases_.find(id);editor!=canvases_.end()) {
@@ -270,12 +383,11 @@ void HierarchyPanel::appendObjects(QTreeWidgetItem* parent,const Json& nodes) {
             if (!owner || owner->at("type")!="Map2D" || own==ui)
                 branch->setFlags(branch->flags() & ~Qt::ItemIsDragEnabled);
             items_.emplace(id,branch);
-            if (document_->editorHidden.contains(id))
-                branch->setForeground(0,tree_->palette().brush(QPalette::Disabled,QPalette::Text));
+            setVisibility(*branch,hidden,parentHidden);
             if ((scope & view)!=scope) branch->setToolTip(0,tr("Эта ветка включает объекты обеих иерархий"));
             else if (document_->editorLocked.contains(id)) branch->setToolTip(0,tr("Заблокирован в редакторе"));
         }
-        if (node.contains("children")) appendObjects(branch,node.at("children"));
+        if (node.contains("children")) appendObjects(branch,node.at("children"),parentHidden || hidden);
     }
 }
 
@@ -344,16 +456,6 @@ std::pair<std::string,QString> HierarchyPanel::selectedElement() const {
     const auto* item=tree_->currentItem();
     if (!item || !item->isSelected() || !item->data(0,elementPathRole).isValid()) return {};
     return {canvasId(item),item->data(0,elementPathRole).toString()};
-}
-
-UiEditor* HierarchyPanel::selectedCanvas() const {
-    const auto found=canvases_.find(canvasId(tree_->currentItem()));
-    return found==canvases_.end()?nullptr:found->second;
-}
-
-QString HierarchyPanel::currentElementPath() const {
-    const auto* item=tree_->currentItem();
-    return item?item->data(0,elementPathRole).toString():QString{};
 }
 
 bool HierarchyPanel::selectElement(const std::string& canvas,const QString& path) {
@@ -439,35 +541,31 @@ void HierarchyPanel::runShortcut(HierarchyCommand command) {
 void HierarchyPanel::showMenu(const QPoint& point) {
     if (!document_ || !onCommand) return;
     auto* item=tree_->itemAt(point);
-    if (item && item->data(0,elementPathRole).isValid()) {
-        const auto id=canvasId(item);
-        if (id.empty()) return;
-        tree_->setCurrentItem(item);
-        auto* editor=canvases_.at(id);
-        editor->selectElement(item->data(0,elementPathRole).toString());
-        auto* menu=new QMenu(tree_);
-        menu->setAttribute(Qt::WA_DeleteOnClose);
-        nameEditor_->addAction(*menu,item);
-        editor->populateElementMenu(*menu);
-        menu->popup(tree_->viewport()->mapToGlobal(point));
-        return;
-    }
-    const auto target=objectId(item);
-    auto ids=selectedIds(true);
-    if (!item || !item->isSelected())
-        ids=item && item->data(0,editableRole).toBool()?std::vector<std::string>{target}:std::vector<std::string>{};
+    const auto element=item?item->data(0,elementPathRole):QVariant{};
+    const auto target=element.isValid()?canvasId(item):objectId(item);
+    if (target.empty()) return;
 
     auto* menu=new QMenu(tree_);
     menu->setObjectName("hierarchyObjectMenu");
     menu->setAttribute(Qt::WA_DeleteOnClose);
     nameEditor_->addAction(*menu,item);
-    if (const auto canvas=canvases_.find(target);item && canvas!=canvases_.end()) {
-        tree_->setCurrentItem(item);
-        canvas->second->selectElement({});
-        auto* elements=menu->addMenu(tr("Добавить элемент"));
-        canvas->second->populateAddMenu(*elements);
-        menu->addSeparator();
+    if (onAddMenu) {
+        auto* add=menu->addMenu(tr("Добавить"));
+        add->setObjectName("hierarchyContextAdd");
+        onAddMenu(*add,target,element.toString());
     }
+    if (element.isValid()) {
+        auto* editor=canvases_.at(target);
+        tree_->setCurrentItem(item);
+        editor->selectElement(element.toString());
+        editor->populateElementMenu(*menu);
+        menu->popup(tree_->viewport()->mapToGlobal(point));
+        return;
+    }
+    auto ids=selectedIds(true);
+    if (!item || !item->isSelected())
+        ids=item && item->data(0,editableRole).toBool()?std::vector<std::string>{target}:std::vector<std::string>{};
+
     if (item && item->data(0,folderRole).toBool()) {
         menu->addAction(tr("Создать папку"),this,[this,target]{ onCommand(HierarchyCommand::CreateFolder,{},target); });
         menu->addAction(tr("Разгруппировать"),this,[this,target]{ onCommand(HierarchyCommand::Ungroup,{},target); });
@@ -477,6 +575,12 @@ void HierarchyPanel::showMenu(const QPoint& point) {
     if (item && kind_==HierarchyKind::RPG) {
         const auto* owner=sceneOwner(document_->data.at("objects"),target);
         if (owner && owner->at("type")=="Map2D") {
+            if (target==owner->at("id")) {
+                auto* save=menu->addAction(tr("Сохранить Map 2D как…"),this,[this,target]{
+                    onCommand(HierarchyCommand::SaveMapAs,{},target);
+                });
+                save->setObjectName("saveMapAs");
+            }
             menu->addAction(tr("Создать папку"),this,[this,target]{ onCommand(HierarchyCommand::CreateFolder,{},target); });
             if (!ids.empty() && target!=owner->at("id")) {
                 const auto map=owner->at("id").get<std::string>();

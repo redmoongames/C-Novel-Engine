@@ -8,6 +8,7 @@
 #include <map>
 
 class QMenu;
+class QAction;
 class QVBoxLayout;
 
 namespace cn::studio::qt {
@@ -15,10 +16,12 @@ namespace cn::studio::qt {
 class Workspace final : public QWidget {
 public:
     explicit Workspace(QWidget* parent=nullptr);
+    ~Workspace() override;
 
     enum class TabType { Document, Panel };
     void registerTab(std::string id, QString title, QWidget* content, TabType type=TabType::Document);
     void populatePanelMenu(QMenu& menu, std::function<void(const std::string&)> openPanel);
+    void setWindowActions(QList<QAction*> actions);
     bool isPanel(std::string_view id) const;
     void forgetTab(const std::string& id);
     void setTitle(const std::string& id, const QString& title);
@@ -42,15 +45,31 @@ private:
     };
 
     QWidget* build(WorkspacePane& pane);
+    void dock(const std::string& id);
+    void detach(const std::string& id,const QPoint& global);
     void rebuild();
+    void updateWindowTitle(int id);
+    QWidget* dropSurface(const QPoint& global) const;
     void previewDrop(const QPoint& global);
     void dropTab(const std::string& id,const QPoint& global);
     void clearDropPreview();
 
     WorkspaceLayout layout_=WorkspaceLayout::defaults();
     std::map<std::string,Tab,std::less<>> tabs_;
+    struct FloatingView {
+        QWidget* window;
+        QVBoxLayout* layout;
+        QWidget* body=nullptr;
+    };
+    std::map<int,FloatingView> floating_;
+    QList<QAction*> windowActions_;
     QVBoxLayout* container_;
     QWidget* body_=nullptr;
+    bool rebuilding_=false;
+
+protected:
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
 };
 
 }

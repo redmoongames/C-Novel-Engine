@@ -4,6 +4,7 @@
 #include <QWidget>
 
 class QLabel;
+class QCheckBox;
 class QListWidget;
 class QPushButton;
 class QShowEvent;
@@ -15,7 +16,9 @@ public:
     AssetStorePanel(fs::path bundled, fs::path local, QWidget* parent=nullptr);
 
     void setProject(const Project* project);
+    void showTilesets();
     std::function<void(const std::string&)> revealInProject;
+    std::function<void()> onImported;
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -29,6 +32,7 @@ private:
     AssetCatalog catalog_;
     const Project* project_=nullptr;
     QListWidget* entries_;
+    QCheckBox* tilesetsOnly_;
     QLabel *preview_, *title_, *summary_, *details_, *status_;
     QPushButton *import_, *reveal_;
 };

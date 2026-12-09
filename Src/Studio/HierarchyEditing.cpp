@@ -1,4 +1,5 @@
 #include "Studio/HierarchyEditing.hpp"
+#include "Studio/SceneEditing.hpp"
 #include "World/Map2D.hpp"
 
 #include <algorithm>
@@ -86,16 +87,21 @@ void keepTiledLightAliasesOnCopiedMaps(Json& nodes,bool insideMap=false) {
     }
 }
 
-std::vector<std::string> regenerateIds(Json& copies,const Json& destination) {
+using ObjectIdMap=std::map<std::string,std::string,std::less<>>;
+
+std::vector<std::string> regenerateIds(Json& copies,const Json& destination,ObjectIdMap* imported=nullptr) {
     ObjectIds used{"scene"};
     collectIds(destination,used);
-    std::map<std::string,std::string,std::less<>> replacements;
+    ObjectIdMap replacements;
     visitObjects(copies,[&](Json& node){
         const auto original=node.at("id").get<std::string>();
-        const auto id=nextId(used,original);
+        if (original.empty()) throw std::runtime_error("У объекта отсутствует ID");
+        const auto id=imported && used.insert(original).second?original:nextId(used,original);
         if (!replacements.emplace(original,id).second)
             throw std::runtime_error("В копии обнаружен повторяющийся ID объекта");
         node["id"]=id;
+        node.erase(mapAssetDraftField);
+        if (!imported) node.erase("storageAsset");
     });
     visitObjects(copies,[&](Json& node){
         rewriteObjectLinks(node,[&](const std::string& target) {
@@ -106,6 +112,7 @@ std::vector<std::string> regenerateIds(Json& copies,const Json& destination) {
     keepTiledLightAliasesOnCopiedMaps(copies);
     std::vector<std::string> ids;
     for (const auto& node : copies) ids.push_back(node.at("id").get<std::string>());
+    if (imported) *imported=std::move(replacements);
     return ids;
 }
 
@@ -175,6 +182,10 @@ void validateInsertion(const Json& roots,const std::string& parent,const Json& n
     if (parent!="scene" && (!owner || !target || owner->at("type")!="Map2D" || target->at("type")=="VisualNovel"))
         throw std::runtime_error("Выберите Map 2D или объект внутри карты");
     for (const auto& node : nodes) {
+        if (sceneObjectType(node)=="TileMap2D" || isTileObject(node))
+            throw std::runtime_error("Создавайте слои и тайлы инструментами карты");
+        if (target && isTileObject(*target))
+            throw std::runtime_error("Tile 2D не может содержать другие объекты");
         if (sceneRoot(node) && parent!="scene")
             throw std::runtime_error("Map 2D и Canvas добавляются в корень сцены");
         if (!sceneRoot(node) && parent=="scene" && sceneObjectType(node)!="VisualNovel")
@@ -279,22 +290,29 @@ Json copySceneObjects(const Document& document,const std::vector<std::string>& i
     return copies;
 }
 
-std::vector<std::string> duplicateSceneObjects(Document& document,const std::vector<std::string>& ids) {
+std::vector<std::string> duplicateSceneObjects(const Project& project,Document& document,const std::vector<std::string>& ids) {
     auto copies=copySceneObjects(document,ids);
     if (copies.empty()) return {};
+    if (std::ranges::any_of(copies,[](const Json& node){ return sceneObjectType(node)=="TileMap2D" || isTileObject(node); }))
+        throw std::runtime_error("Tile Map 2D копируется вместе с картой");
     std::vector<std::string> sources;
     for (const auto& node : copies) sources.push_back(node.at("id").get<std::string>());
     auto inserted=regenerateIds(copies,document.data.at("objects"));
     std::map<std::string,Json,std::less<>> duplicates;
     for (std::size_t i=0;i<sources.size();++i)
         duplicates.emplace(sources[i],std::move(copies.at(i)));
-    document.change([&](Json& scene){ insertDuplicates(scene.at("objects"),duplicates); });
+    document.change([&](Json& scene){
+        insertDuplicates(scene.at("objects"),duplicates);
+        for (const auto& id:inserted)
+            if (auto* node=findNode(scene.at("objects"),id);node && node->contains("mapFile")) (*node)["mapFile"]=nextMapFile(project,scene);
+    });
     return inserted;
 }
 
 std::vector<std::string> pasteSceneObjects(const Project& project, Document& document,const std::string& parent,Json objects) {
     if (!objects.is_array()) throw std::runtime_error("Некорректная копия объектов");
     if (objects.empty()) return {};
+    normalizeTileObjects(objects);
     validateInsertion(document.data.at("objects"),parent,objects);
     auto inserted=regenerateIds(objects,document.data.at("objects"));
     document.change([&](Json& scene){
@@ -307,9 +325,45 @@ std::vector<std::string> pasteSceneObjects(const Project& project, Document& doc
             destination=&node->at("children");
         }
         destination->insert(destination->end(),objects.begin(),objects.end());
+        for (const auto& id:inserted)
+            if (auto* node=findNode(roots,id);node && node->contains("mapFile")) (*node)["mapFile"]=nextMapFile(project,scene);
         validatePastedActions(project,scene,objects);
     });
     return inserted;
+}
+
+std::string importSceneComponent(const Project& project,Document& document,Json object,const Json& folders) {
+    if (!sceneRoot(object)) throw std::runtime_error("Файл должен содержать Map 2D или Canvas");
+    auto objects=Json::array({std::move(object)});
+    normalizeTileObjects(objects);
+    validateInsertion(document.data.at("objects"),"scene",objects);
+    ObjectIdMap ids;
+    const auto id=regenerateIds(objects,document.data.at("objects"),&ids).front();
+    auto& imported=objects.front();
+    if (sceneObjectType(imported)=="Map2D") loadMapAssetDraft(project,imported);
+    document.change([&](Json& data){
+        data.at("objects").push_back(std::move(imported));
+        if (folders.empty()) return;
+        if (!folders.is_object() || sceneObjectType(data.at("objects").back())!="Map2D")
+            throw std::runtime_error("Некорректные папки компонента");
+        ObjectIds used{"scene"};
+        collectIds(data.at("objects"),used);
+        if (const auto existing=data.find("editorFolders");existing!=data.end())
+            for (const auto& [key,folder]:existing->items()) used.insert(key);
+        ObjectIdMap folderIds;
+        for (const auto& [key,folder]:folders.items()) folderIds.emplace(key,nextId(used,key));
+        for (const auto& [key,folder]:folders.items()) {
+            auto restored=folder;
+            const auto parent=folder.at("parent").get<std::string>();
+            const auto otherFolder=folderIds.find(parent);
+            restored["owner"]=id;
+            restored["parent"]=otherFolder==folderIds.end()?ids.at(parent):otherFolder->second;
+            for (auto& member:restored.at("members")) member=ids.at(member.get_ref<const std::string&>());
+            data["editorFolders"][folderIds.at(key)]=std::move(restored);
+        }
+        validateFolderProjection(data);
+    });
+    return id;
 }
 
 const Json* editorFolder(const Json& scene,std::string_view id) {
@@ -393,10 +447,15 @@ void moveSceneHierarchy(Document& document,const std::vector<std::string>& ids,c
             throw std::runtime_error("Переместите папку отдельной операцией");
         auto sources=copySceneObjects(document,ids);
         if (sources.empty()) return;
+        const auto* destination=findNode(nodes,target);
+        if (destination && isTileObject(*destination))
+            throw std::runtime_error("Перемещайте тайлы инструментами карты");
         ObjectIds moving;
         for (const auto& node : sources) {
             const auto id=node.at("id").get<std::string>();
-            if (hierarchyOwnerId(scene,id)!=owner || sceneRoot(node) || id==target ||
+            const auto type=sceneObjectType(node);
+            if (hierarchyOwnerId(scene,id)!=owner || sceneRoot(node) || type=="TileMap2D" ||
+                isTileObject(node) || id==target ||
                 (node.contains("children") && findNode(node.at("children"),target)))
                 throw std::runtime_error("Перемещение допустимо внутри одного корня, вне собственного поддерева");
             moving.insert(id);
@@ -424,7 +483,6 @@ void moveSceneHierarchy(Document& document,const std::vector<std::string>& ids,c
             return;
         }
 
-        const auto* destination=findNode(nodes,target);
         if (!destination || destination->at("type")=="VisualNovel" ||
             (drop!=HierarchyDrop::Inside && sceneRoot(*destination)))
             throw std::runtime_error("Выберите допустимого родителя");
@@ -452,6 +510,12 @@ void deleteSceneObjects(Document& document,const std::vector<std::string>& ids) 
     document.change([&](Json& scene){
         ObjectIds removed;
         auto& nodes=scene.at("objects");
+        visitObjects(nodes,[&](Json& node){
+            if (sceneObjectType(node)!="Map2D" || requested.contains(node.at("id").get_ref<const std::string&>())) return;
+            auto& source=mapTileSource(node);
+            if (&source!=&node && requested.contains(source.at("id").get_ref<const std::string&>()))
+                transferTileMapSource(source,node);
+        });
         removeObjects(nodes,requested,removed);
         if (removed.empty()) return;
         if (removed.contains(scene.value("defaultMap",std::string{}))) scene.erase("defaultMap");

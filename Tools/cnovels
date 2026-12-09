@@ -55,6 +55,32 @@ def within(root, filename):
     return location
 
 
+def read_scene(root, file, on_issue=None):
+    scene = read(within(root, file))
+    for index, entry in enumerate(scene.get("objects", [])):
+        binding = entry.get("mapFile") if entry.get("type") == "Map2D" else None
+        if not binding:
+            continue
+        try:
+            data = read(within(root, binding))
+            if data.get("format") != "cnovels-map" or data.get("schema") != 2 or data["object"].get("type") != "Map2D":
+                raise ValueError(f"Invalid Map 2D file: {binding}")
+            obj = data["object"]
+            original_id = obj["id"]
+            obj.update(id=entry["id"], mapFile=binding)
+            for key, folder in data.get("editorFolders", {}).items():
+                folder["owner"] = entry["id"]
+                if folder["parent"] == original_id:
+                    folder["parent"] = entry["id"]
+                scene.setdefault("editorFolders", {})[key] = folder
+            scene["objects"][index] = obj
+        except (OSError, ValueError, KeyError) as error:
+            if on_issue is None:
+                raise
+            on_issue({"path": binding, "message": str(error)})
+    return scene
+
+
 def validate(root, manifest):
     issues = []
     tags = {"Untagged", "Respawn", "Finish", "MainCamera", "Player", "GameController"}
@@ -240,7 +266,9 @@ def validate(root, manifest):
 
     def has_map(nodes, map_id):
         return any(node.get("enabled", True) and
-                   ((node.get("type") == "Map2D" and node.get("id") == map_id and bool(node.get("asset"))) or
+                   ((node.get("type") == "Map2D" and node.get("id") == map_id and
+                     (bool(node.get("tileGrid")) or bool(node.get("asset")) or any(child.get("type") == "TileMap2D" and child.get("asset")
+                                                     for child in node.get("children", [])))) or
                     has_map(node.get("children", []), map_id)) for node in nodes)
 
     scene_sources = {}
@@ -249,7 +277,7 @@ def validate(root, manifest):
         if scene_id not in scene_sources:
             location = manifest["scenes"].get(scene_id)
             path = within(root, location) if location else None
-            scene_sources[scene_id] = read(path) if path and path.is_file() else {}
+            scene_sources[scene_id] = read_scene(root, location, issues.append) if path and path.is_file() else {}
         return scene_sources[scene_id]
 
     def visit(nodes, ids, scene, parent_enabled=True):
@@ -292,6 +320,12 @@ def validate(root, manifest):
             if node.get("type") == "VisualNovel":
                 role = "radio" if node.get("mode") == "overlay" else "visual-novel"
                 interface(node.get("layout"), role, scene)
+            if "tileLayer" in node:
+                settings = node["tileLayer"]
+                order = settings.get("orderInLayers", 0) if isinstance(settings, dict) else None
+                if (node.get("type") not in ("Object", "TileMap2D") or type(order) is not int or
+                        not -100000 <= order <= 100000):
+                    issues.append({"path": scene, "message": f"{key}: invalid Tile Map 2D component order"})
             for component, extension in (("script", ".lua"), ("spawner", ".prefab")):
                 definition = node.get(component)
                 if definition is None:
@@ -328,22 +362,29 @@ def validate(root, manifest):
                     if artwork.get(field):
                         check(artwork[field])
             asset = artwork.get("asset", "")
-            if node.get("type") == "Map2D" and "roomLayout" in node:
+            if "tileGrid" in node:
+                for atlas in node.get("extraTilesets", []):
+                    tileset(atlas["source"])
+            if node.get("type") in ("Map2D", "TileMap2D") and "roomLayout" in node:
                 room(node, scene)
             if asset.endswith(".furniture") and within(root, asset).is_file():
                 definition = furniture(asset)
                 view = artwork.get("orientation", definition.get("defaultView", "front"))
                 if view not in definition["views"]:
                     issues.append({"path": scene, "message": f"Unavailable furniture view: {view} on {key}"})
-            if asset.endswith(".tmj") and within(root, asset).is_file():
+            if (asset.endswith(".tmj") or (node.get("type") in ("Map2D", "TileMap2D") and asset.endswith(".map"))) and within(root, asset).is_file():
                 map_file = within(root, asset)
-                for atlas in read(map_file)["tilesets"]:
-                    if "source" in atlas:
-                        tileset(str((map_file.parent / atlas["source"]).relative_to(root)))
-                    elif "image" in atlas:
-                        check(str((map_file.parent / atlas["image"]).relative_to(root)))
-                for atlas in node.get("extraTilesets", []):
-                    tileset(atlas["source"])
+                map_source = read(map_file)
+                native_map = map_source.get("format") == "cnovels-map"
+                if asset.endswith(".tmj") or native_map:
+                    for atlas in map_source["tilesets"]:
+                        if "source" in atlas:
+                            tileset(str((map_file.parent / atlas["source"]).relative_to(root)))
+                        elif "image" in atlas:
+                            check(str((map_file.parent / atlas["image"]).relative_to(root)))
+                    content = map_source.get("tileContent", {}) if native_map else {}
+                    for atlas in content.get("extraTilesets", []) + node.get("extraTilesets", []):
+                        tileset(atlas["source"])
             enabled = parent_enabled and node.get("enabled", True)
             if enabled:
                 for field in ("on_interaction", "on_enter"):
@@ -831,7 +872,7 @@ def main():
         issues=validate(root,manifest)
         return {"ok":not issues,"issues":issues}
     return {"ok":True,"project":str(root),"manifest":manifest,
-            "scenes":{key:read(within(root,file)) for key,file in manifest["scenes"].items()}}
+            "scenes":{key:read_scene(root,file) for key,file in manifest["scenes"].items()}}
 
 
 if __name__=="__main__":

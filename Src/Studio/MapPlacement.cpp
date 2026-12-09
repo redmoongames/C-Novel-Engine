@@ -243,7 +243,7 @@ MovePosition movePosition(const Map2D& map, const MoveObject& object, double x, 
 }
 
 SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& document,
-                                       const Map2D& visible, const std::string& id) {
+                                       const Map2D& visible,const std::string& id,bool previewVisibility) {
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     const auto* map=sceneOwner(document.data.at("objects"),id);
     if (map && map->at("type")!="Map2D") map=nullptr;
@@ -252,9 +252,14 @@ SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& d
         throw std::runtime_error("Укажите объект на карте");
     if (document.editorLocked.contains(id) || !node->value("enabled",true))
         throw std::runtime_error("Объект заблокирован или отключён");
-    auto backdrop=loadMap2D(project,*map,id);
-    applyPlacementVariables(backdrop,variableDefaults(project.data),variableDefaults(document.data));
-    return {movingObject(visible,*node),std::move(backdrop)};
+    SceneObjectMove move{movingObject(visible,*node),loadMap2D(project,*map,id),{}};
+    const auto game=variableDefaults(project.data),scene=variableDefaults(document.data);
+    applyPlacementVariables(move.backdrop,game,scene);
+    if (previewVisibility && !document.editorHidden.empty()) {
+        move.editorPreview=loadMap2D(project,*map,id,document.editorHidden);
+        applyPlacementVariables(*move.editorPreview,game,scene);
+    }
+    return move;
 }
 
 bool moveSceneObject(const Project& project, Document& document, const std::string& idName, double x, double y) {

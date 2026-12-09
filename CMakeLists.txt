@@ -60,7 +60,7 @@ set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp"
 target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp")
 configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/RmlUi-LICENSE.txt" COPYONLY)
 
-add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp)
+add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
 target_link_libraries(cne_core PUBLIC LibXml2::LibXml2)
 target_include_directories(cne_core PUBLIC Src Third-Party)
 if(APPLE)

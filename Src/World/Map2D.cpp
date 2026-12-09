@@ -1,4 +1,5 @@
 #include "World/Map2D.hpp"
+#include "Core/SmartTile.hpp"
 
 #include "stb_image.h"
 
@@ -11,14 +12,14 @@
 namespace cn {
 namespace {
 
-constexpr auto gidMask = 0x0FFFFFFFu;
+constexpr auto gidMask = tileGidMask;
 
 SDL_Color color(std::string_view hex) {
     unsigned value = 0;
-    if (hex.size() != 7 || hex.front() != '#') throw std::runtime_error("Expected a color in #RRGGBB format");
+    if ((hex.size()!=7 && hex.size()!=9) || hex.front()!='#') throw std::runtime_error("Expected #RRGGBB or #AARRGGBB color");
     const auto parsed = std::from_chars(hex.data() + 1, hex.data() + hex.size(), value, 16);
     if (parsed.ec != std::errc{} || parsed.ptr != hex.data() + hex.size()) throw std::runtime_error("Invalid RGB color");
-    return {Uint8(value >> 16), Uint8(value >> 8), Uint8(value), 255};
+    return {Uint8(value >> 16),Uint8(value >> 8),Uint8(value),hex.size()==9?Uint8(value >> 24):Uint8(255)};
 }
 
 SDL_FRect bounds(const Json& item, float width = 0, float height = 0) {
@@ -38,7 +39,8 @@ Json properties(const Json& source) {
     return result;
 }
 
-void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::path& file, const Json& node) {
+void loadTiled(Map2D& map,const Project& project,const Json& data,const fs::path& file,
+               const Json& node,const Json& source,bool native) {
     if (data.value("orientation", std::string("orthogonal")) != "orthogonal" || data.value("infinite", false))
         throw std::runtime_error("Map2D requires a finite orthogonal Tiled map");
     map.floor = {0, 0, 0, 255};
@@ -67,21 +69,26 @@ void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::p
         map.atlases.push_back({first, count, columns, width, height, atlas.value("spacing", 0), atlas.value("margin", 0),
                                projectFile(project, definition.parent_path(), atlas.at("image")), definition});
     };
-    for (const auto& reference : data.at("tilesets")) addAtlas(reference, file.parent_path());
-    for (const auto& reference : node.value("extraTilesets", Json::array())) addAtlas(reference, project.root());
+    const auto draft=source.find(mapAssetDraftField);
+    const auto& edits=native&&draft!=source.end()?*draft:source;
+    const auto stored=native&&draft==source.end()?data.value("tileContent",Json::object()):Json::object();
+    for (const auto& reference : data.value("tilesets",Json::array())) addAtlas(reference, file.parent_path());
+    for (const auto* content:{&stored,&edits})
+        for (const auto& reference:content->value("extraTilesets",Json::array())) addAtlas(reference,project.root());
     std::sort(map.atlases.begin(), map.atlases.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     const auto imported = node.value("sceneObjectLayers", Json::array());
     const auto collision = node.value("collisionConditions", Json::object());
     const auto movedCollisions = node.value("sceneCollisionIds", Json::array());
-    for (const auto& layer : data.at("layers")) {
+    for (const auto& layer : data.value("layers",Json::array())) {
         const auto name = layer.value("name", std::string{});
         const bool visible = layer.value("visible", true);
         if (layer.value("type", std::string{}) == "tilelayer" && visible) {
             TileLayer tiles{name, layer.at("width"), layer.at("height"), layer.at("data").get<std::vector<std::uint32_t>>()};
             if (tiles.width != map.columns || tiles.height != map.rows || tiles.cells.size() != std::size_t(map.columns) * map.rows)
                 throw std::runtime_error("Tile layer dimensions differ from the map: " + name);
-            const auto overrides = node.value("tileEdits", Json::object());
-            if (overrides.contains(name)) {
+            for (const auto* content:{&stored,&edits}) {
+                const auto overrides=content->value("tileEdits",Json::object());
+                if (!overrides.contains(name)) continue;
                 if (!overrides.at(name).is_object()) throw std::runtime_error("Tile overrides must be an object");
                 for (const auto& [key, value] : overrides.at(name).items()) {
                     std::size_t index = 0;
@@ -91,6 +98,11 @@ void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::p
                     tiles.cells[index] = value.get<std::uint32_t>();
                 }
             }
+            if (native && name=="walls") {
+                for (int y=0;y<map.rows;++y) for (int x=0;x<map.columns;++x)
+                    if (tiles.cells[y*map.columns+x]&gidMask)
+                        map.wallCollision.push_back({float(x*map.tileWidth),float(y*map.tileHeight),float(map.tileWidth),float(map.tileHeight)});
+            }
             auto& target = name == "props_front" || name == "overhead" ? map.front : map.back;
             target.push_back(std::move(tiles));
         }
@@ -99,7 +111,10 @@ void loadTiled(Map2D& map, const Project& project, const Json& data, const fs::p
             if (!object.value("visible", true)) continue;
             const auto type = object.value("type", std::string{});
             const auto label = object.value("name", std::string{});
-            const auto rect = bounds(object);
+            auto rect=bounds(object);
+            const auto scaleX=float(map.tileWidth)/data.at("tilewidth").get<float>();
+            const auto scaleY=float(map.tileHeight)/data.at("tileheight").get<float>();
+            rect={rect.x*scaleX,rect.y*scaleY,rect.w*scaleX,rect.h*scaleY};
             if (name == "spawns" && !label.empty()) {
                 map.spawns.emplace(label, SDL_FPoint{rect.x, rect.y});
                 if (label == "start") map.spawn = {rect.x, rect.y};
@@ -180,10 +195,16 @@ struct WallTiles {
     bool receivesLight(int x,int y) const { return surface(x,y).value_or(false); }
 };
 
+template<class Map,class Match>
+auto findTileLayer(Map& map,Match matches) -> decltype(&map.back.front()) {
+    for (auto* layers : {&map.back,&map.front})
+        if (const auto layer=std::ranges::find_if(*layers,matches);layer!=layers->end()) return &*layer;
+    return nullptr;
+}
+
 WallTiles wallTiles(const Map2D& map) {
-    const auto find = [&](std::string_view name) -> const TileLayer* {
-        const auto layer = std::ranges::find(map.back, name, &TileLayer::name);
-        return layer == map.back.end() ? nullptr : &*layer;
+    const auto find = [&](std::string_view name) {
+        return findTileLayer(map,[&](const TileLayer& item){ return item.name==name || item.role==name; });
     };
     return {map,find("floor"),find("walls")};
 }
@@ -275,13 +296,98 @@ std::optional<SDL_FRect> spriteRegion(const Json& node) {
     return SDL_FRect{region.at(0), region.at(1), region.at(2), region.at(3)};
 }
 
-void loadObjects(Map2D& map, const Project& project, const Json& nodes, std::map<fs::path, Json>& furnitureAssets, std::string_view omittedObject) {
+void resolveSmartTiles(Map2D& map,TileLayer& layer,const std::unordered_map<std::size_t,SmartTile>& smartTiles) {
+    const auto available=[&](std::uint32_t gid) {
+        return std::ranges::any_of(map.atlases,[gid](const TileAtlas& atlas){
+            return gid>=atlas.first && gid-atlas.first<std::uint32_t(atlas.count);
+        });
+    };
+    for (const auto& [slot,tile]:smartTiles) {
+        if (tile.rules.empty()) continue;
+        const auto x=int(slot%layer.width),y=int(slot/layer.width);
+        const auto base=layer.cells[slot]&gidMask;
+        std::array<bool,smartTileOffsets.size()> occupied{},same{};
+        for (std::size_t i=0;i<smartTileOffsets.size();++i) {
+            const auto [dx,dy]=smartTileOffsets[i];
+            const auto nx=x+dx,ny=y+dy;
+            if (nx<0 || nx>=layer.width || ny<0 || ny>=layer.height) continue;
+            const auto neighborSlot=std::size_t(ny)*layer.width+nx;
+            const auto neighbor=layer.cells[neighborSlot]&gidMask;
+            if (!neighbor) continue;
+            occupied[i]=true;
+            const auto smart=smartTiles.find(neighborSlot);
+            const std::string_view group=smart==smartTiles.end()?std::string_view{}:smart->second.group;
+            same[i]=tile.group.empty() && group.empty()?neighbor==base:tile.group==group;
+        }
+        for (const auto& rule:tile.rules) {
+            const auto matches=[&](std::size_t i) {
+                switch (rule.neighbors[i]) {
+                case SmartNeighbor::Any: return true;
+                case SmartNeighbor::Same: return same[i];
+                case SmartNeighbor::Different: return !same[i];
+                case SmartNeighbor::Empty: return !occupied[i];
+                case SmartNeighbor::Occupied: return occupied[i];
+                }
+                return false;
+            };
+            bool matched=true;
+            for (std::size_t i=0;i<smartTileOffsets.size() && matched;++i) matched=matches(i);
+            if (!matched || !std::ranges::all_of(rule.frames,available)) continue;
+            TileLayer::Appearance appearance{rule.frames.front()};
+            if (rule.output==SmartOutput::Random) {
+                auto hash=std::uint32_t(x)*0x9e3779b9u ^ std::uint32_t(y)*0x85ebca6bu;
+                hash=(hash^(hash>>16))*0x7feb352du;
+                appearance.gid=rule.frames[(hash^(hash>>15))%rule.frames.size()];
+            } else if (rule.output==SmartOutput::Animation && rule.frames.size()>1) {
+                appearance.frames=rule.frames;
+                appearance.fps=rule.fps;
+                map.animatedTiles=true;
+            }
+            layer.appearances.emplace(slot,std::move(appearance));
+            break;
+        }
+    }
+}
+
+void loadTileLayer(Map2D& map,const Json& layer,const std::set<std::string>& hidden) {
+    const auto& settings=layer.at("tileLayer");
+    const auto order=tileLayerOrder(settings);
+    TileLayer output{layer.at("id"),map.columns,map.rows,
+        std::vector<std::uint32_t>(std::size_t(map.columns)*map.rows),true,settings.value("role",""),order};
+    const auto collision=settings.value("collision",false);
+    std::unordered_map<std::size_t,SmartTile> smartTiles;
+    if (const auto children=layer.find("children");children!=layer.end()) for (const auto& object:*children) {
+        if (!isTileObject(object) || !object.value("enabled",true) ||
+            hidden.contains(object.at("id").get_ref<const std::string&>())) continue;
+        const auto& tile=object.at("tile");
+        const auto x=tile.at("x").get<int>(),y=tile.at("y").get<int>();
+        if (x<0 || y<0 || x>=map.columns || y>=map.rows)
+            throw std::runtime_error("Tile outside map: "+object.at("id").get<std::string>());
+        const auto slot=std::size_t(y)*map.columns+x;
+        if (output.cells[slot]) throw std::runtime_error("Multiple tiles in one layer cell");
+        const auto gid=readTileGid(tile.at("gid"),true);
+        output.cells[slot]=gid;
+        if (const auto component=object.find("smartTile");component!=object.end()) {
+            auto smart=readSmartTile(*component);
+            if (smart.enabled) smartTiles.emplace(slot,std::move(smart));
+        }
+        if (collision && (gid&gidMask)) {
+            map.wallComponents[int(slot)]=true;
+            map.wallCollision.push_back({float(x*map.tileWidth),float(y*map.tileHeight),float(map.tileWidth),float(map.tileHeight)});
+        }
+    }
+    resolveSmartTiles(map,output,smartTiles);
+    (order>0?map.front:map.back).push_back(std::move(output));
+}
+
+void loadObjects(Map2D& map,const Project& project,const Json& nodes,std::map<fs::path,Json>& furnitureAssets,
+                 std::string_view omittedObject,const std::set<std::string>& hidden) {
     const auto emptyArtwork=Json::object();
     for (const auto& node : nodes) {
         const auto type = sceneObjectType(node);
         const bool object = node.value("type",std::string{}) == "Object";
         const auto id = node.value("id", std::string{});
-        const bool omitted = !omittedObject.empty() && id == omittedObject;
+        const bool omitted=hidden.contains(id) || (!omittedObject.empty() && id==omittedObject);
         const bool legacyLight = type == "Light2D" || type == "Light";
         const bool objectLight = object && node.contains("lightSource");
         if (legacyLight || objectLight) {
@@ -302,6 +408,7 @@ void loadObjects(Map2D& map, const Project& project, const Json& nodes, std::map
         }
         if (omitted && type=="Player") map.drawPlayer=false;
         if (omitted || !node.value("enabled", true)) continue;
+        if (isTileLayerObject(node)) loadTileLayer(map,node,hidden);
         const auto spriteStart = map.sprites.size();
         const auto layer=objectLayer(node);
         if (objectLight) map.lights.push_back(readObjectLight(node));
@@ -432,7 +539,7 @@ void loadObjects(Map2D& map, const Project& project, const Json& nodes, std::map
             map.sprites[index].objectId=id;
             map.sprites[index].layer=layer;
         }
-        if (node.contains("children")) loadObjects(map, project, node.at("children"), furnitureAssets, omittedObject);
+        if (node.contains("children")) loadObjects(map,project,node.at("children"),furnitureAssets,omittedObject,hidden);
     }
 }
 
@@ -456,19 +563,19 @@ void cutWallRects(std::vector<SDL_FRect>& walls, const SDL_FRect& opening) {
 }
 
 void cutDoorOpenings(Map2D& map) {
-    const auto walls = std::find_if(map.back.begin(), map.back.end(), [](const auto& layer) { return layer.name == "walls"; });
-    const auto floor = std::find_if(map.back.begin(), map.back.end(), [](const auto& layer) { return layer.name == "floor"; });
+    auto* walls=findTileLayer(map,[](const auto& layer){ return layer.name=="walls"; });
+    auto* floor=findTileLayer(map,[](const auto& layer){ return layer.name=="floor" || layer.role=="floor"; });
     for (const auto& door : map.doors) {
         if (!door.cutsWall) continue;
         cutWallRects(map.walls, door.bounds);
         cutWallRects(map.wallCollision, door.bounds);
-        if (walls == map.back.end()) continue;
+        if (!walls) continue;
         const auto x0 = int(door.bounds.x) / map.tileWidth, y0 = int(door.bounds.y) / map.tileHeight;
         const auto x1 = x0 + int(door.bounds.w) / map.tileWidth, y1 = y0 + int(door.bounds.h) / map.tileHeight;
         const auto cell = [&](int x, int y) { return y * map.columns + x; };
         for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
             walls->cells[cell(x,y)] = 0;
-            if (floor == map.back.end() || floor->cells[cell(x,y)]) continue;
+            if (!floor || floor->cells[cell(x,y)]) continue;
             const auto sample = [&](int sx, int sy) {
                 if (sx < 0 || sx >= map.columns || sy < 0 || sy >= map.rows) return std::uint32_t{0};
                 return floor->cells[cell(sx,sy)];
@@ -669,20 +776,40 @@ std::optional<bool> wallFace(const Map2D& map,int column,int row) {
     return wallTiles(map).surface(column,row);
 }
 
-Map2D loadMap2D(const Project& project, const Json& node, std::string_view omittedObject) {
-    const auto file = project.asset(node.at("asset"));
+std::uint32_t TileLayer::displayedTile(std::size_t slot,std::uint64_t timeMs) const {
+    const auto base=cells[slot];
+    if (appearances.empty()) return base;
+    const auto appearance=appearances.find(slot);
+    if (appearance==appearances.end()) return base;
+    const auto& [gid,frames,fps]=appearance->second;
+    if (frames.empty()) return gid|(base&~gidMask);
+    const auto elapsed=timeMs%(1000*frames.size());
+    const auto frame=elapsed*fps/1000%frames.size();
+    return frames[frame]|(base&~gidMask);
+}
+
+Map2D loadMap2D(const Project& project,const Json& node,std::string_view omittedObject,const std::set<std::string>& hidden) {
+    const auto& source=mapTileSource(node);
+    const bool inlineGrid=source.contains("tileGrid");
+    if (!inlineGrid && !source.contains("asset") && node.contains("mapFile"))
+        throw std::runtime_error("Не удалось открыть карту: "+node.at("mapFile").get<std::string>());
+    const auto file=inlineGrid?project.asset(node.value("mapFile","Assets/Map/Map2D.map")):project.asset(source.at("asset"));
     Map2D map;
-    const bool rooms=node.contains("roomLayout");
-    map.tiled = file.extension() == ".tmj";
+    const bool rooms=source.contains("roomLayout");
     map.layer=objectLayer(node);
     map.lighting = node.value("lighting", true);
     map.ambient = color(node.value("ambient", std::string("#504858")));
     if (rooms) {
-        const auto kit=readRoomKit(project,node.at("asset"));
-        buildRoomMap(map,kit,node.at("roomLayout"));
-        decorateRoomMap(map,kit,node.at("roomLayout"));
+        const auto kit=readRoomKit(project,source.at("asset"));
+        auto layout=source.at("roomLayout");
+        if (node.contains("tileSize")) layout["cellSize"]=node.at("tileSize");
+        buildRoomMap(map,kit,layout);
+        decorateRoomMap(map,kit,layout);
     } else {
-        const auto data = readJson(file);
+        const auto data=inlineGrid?source.at("tileGrid"):readJson(file);
+        const bool native=inlineGrid?data.contains("tilewidth"):data.value("format",std::string{})==editableMapFormat;
+        if (native && !inlineGrid && data.value("schema",0)!=1) throw std::runtime_error("Unsupported editable tile map schema");
+        map.tiled=file.extension()==".tmj"||native;
         map.tileWidth = data.at(map.tiled ? "tilewidth" : "tileSize");
         map.tileHeight = map.tiled ? data.at("tileheight").get<int>() : map.tileWidth;
         map.columns = data.at("width");
@@ -690,11 +817,17 @@ Map2D loadMap2D(const Project& project, const Json& node, std::string_view omitt
         if (map.tileWidth < 1 || map.tileWidth > 128 || map.tileHeight < 1 || map.tileHeight > 128 ||
             map.columns < 1 || map.columns > 4096 || map.rows < 1 || map.rows > 4096)
             throw std::runtime_error("Invalid map dimensions");
+        if (node.contains("tileSize")) {
+            const auto size=node.at("tileSize").get<int>();
+            if (size!=8 && size!=16 && size!=32 && size!=64) throw std::runtime_error("Unsupported Map 2D tile size");
+            map.tileWidth=map.tileHeight=size;
+        }
         if (map.tiled) {
-            loadTiled(map, project, data, file, node);
+            loadTiled(map,project,data,file,node,source,native);
         } else {
+            if (source.contains("extraTilesets")) loadTiled(map,project,Json::object(),file,node,source,false);
             map.floor = color(data.value("floor", std::string("#403232")));
-            const auto cells = wallCells(data, node.value("wallCells", Json::object()));
+            const auto cells = wallCells(data, source.value("wallCells", Json::object()));
             for (int y = 0; y < map.rows; ++y) {
                 for (int x = 0; x < map.columns;) {
                     if (!cells[y * map.columns + x]) { ++x; continue; }
@@ -708,11 +841,18 @@ Map2D loadMap2D(const Project& project, const Json& node, std::string_view omitt
             }
         }
     }
+    if (node.contains("backgroundColor")) map.floor=color(node.at("backgroundColor").get_ref<const std::string&>());
+    if (node.contains("gridColor")) map.gridColor=color(node.at("gridColor").get_ref<const std::string&>());
+    map.gridWidth=std::clamp(node.value("gridWidth",1.f),0.f,8.f);
     for (auto& sprite : map.sprites) sprite.layer=map.layer;
     for (auto& door : map.doors) door.layer=map.layer;
     for (auto& light : map.lights) light.layer=map.layer;
     std::map<fs::path, Json> furnitureAssets;
-    loadObjects(map, project, node.value("children", Json::array()), furnitureAssets, omittedObject);
+    const auto baseBack=map.back.size(),baseFront=map.front.size();
+    loadObjects(map,project,node.value("children",Json::array()),furnitureAssets,omittedObject,hidden);
+    const auto byOrder=[](const TileLayer& a,const TileLayer& b){ return a.orderInLayers<b.orderInLayers; };
+    std::stable_sort(map.back.begin()+baseBack,map.back.end(),byOrder);
+    std::stable_sort(map.front.begin()+baseFront,map.front.end(),byOrder);
     for (const auto& door : map.doors) {
         if (door.cutsWall && (door.bounds.x < 0 || door.bounds.y < 0 ||
             door.bounds.x + door.bounds.w > map.columns * map.tileWidth ||
@@ -776,38 +916,42 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
     const auto y0 = std::clamp(int(std::floor(view.origin.y / map.tileHeight)), 0, map.rows);
     const auto x1 = std::clamp(int(std::ceil((view.origin.x + view.width / view.scale) / map.tileWidth)), 0, map.columns);
     const auto y1 = std::clamp(int(std::ceil((view.origin.y + view.height / view.scale) / map.tileHeight)), 0, map.rows);
-    const auto tiles = [&](const std::vector<TileLayer>& layers) {
-        for (const auto& layer : layers) for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
-            const auto cell = layer.cells[y * layer.width + x];
-            const auto gid = cell & gidMask;
-            if (!gid) continue;
-            const auto atlas = std::find_if(map.atlases.begin(), map.atlases.end(), [&](const auto& item) {
-                return gid >= item.first && gid - item.first < std::uint32_t(item.count);
-            });
-            if (atlas == map.atlases.end()) continue;
-            const auto slot = int(gid - atlas->first);
-            const SDL_FRect src{float(atlas->margin + slot % atlas->columns * (atlas->width + atlas->spacing)),
-                               float(atlas->margin + slot / atlas->columns * (atlas->height + atlas->spacing)),
-                               float(atlas->width), float(atlas->height)};
-            const SDL_FRect cellBounds{float(x*map.tileWidth),float(y*map.tileHeight),float(map.tileWidth),float(map.tileHeight)};
-            const auto dst=map.room?roomRect(cellBounds):projectRect(cellBounds);
-            if (dst.w<=0 || dst.h<=0) continue;
-            auto* texture = image(renderer, atlas->image);
-            const bool flipX = (cell & 0x80000000u) != 0, flipY = (cell & 0x40000000u) != 0;
-            if (cell & 0x20000000u) {
-                SDL_Vertex vertices[4];
-                for (int i = 0; i < 4; ++i) {
-                    const bool right = (i & 1) != 0, bottom = (i & 2) != 0;
-                    vertices[i] = {{dst.x + right * dst.w, dst.y + bottom * dst.h}, {1, 1, 1, 1},
-                                   {(src.x + (bottom != flipY) * src.w) / texture->w,
-                                    (src.y + (right != flipX) * src.h) / texture->h}};
+    const auto tileTime=view.tileTimeMs.value_or(SDL_GetTicks());
+    const auto tiles = [&](const std::vector<TileLayer>& layers,bool authoredOnly=false) {
+        for (const auto& layer : layers) {
+            if (authoredOnly && !layer.authored) continue;
+            for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
+                const auto cell = layer.displayedTile(y * layer.width + x,tileTime);
+                const auto gid = cell & gidMask;
+                if (!gid) continue;
+                const auto atlas = std::find_if(map.atlases.begin(), map.atlases.end(), [&](const auto& item) {
+                    return gid >= item.first && gid - item.first < std::uint32_t(item.count);
+                });
+                if (atlas == map.atlases.end()) continue;
+                const auto slot = int(gid - atlas->first);
+                const SDL_FRect src{float(atlas->margin + slot % atlas->columns * (atlas->width + atlas->spacing)),
+                                   float(atlas->margin + slot / atlas->columns * (atlas->height + atlas->spacing)),
+                                   float(atlas->width), float(atlas->height)};
+                const SDL_FRect cellBounds{float(x*map.tileWidth),float(y*map.tileHeight),float(map.tileWidth),float(map.tileHeight)};
+                const auto dst=map.room?roomRect(cellBounds):projectRect(cellBounds);
+                if (dst.w<=0 || dst.h<=0) continue;
+                auto* texture = image(renderer, atlas->image);
+                const bool flipX = (cell & 0x80000000u) != 0, flipY = (cell & 0x40000000u) != 0;
+                if (cell & 0x20000000u) {
+                    SDL_Vertex vertices[4];
+                    for (int i = 0; i < 4; ++i) {
+                        const bool right = (i & 1) != 0, bottom = (i & 2) != 0;
+                        vertices[i] = {{dst.x + right * dst.w, dst.y + bottom * dst.h}, {1, 1, 1, 1},
+                                       {(src.x + (bottom != flipY) * src.w) / texture->w,
+                                        (src.y + (right != flipX) * src.h) / texture->h}};
+                    }
+                    constexpr int indices[]{0, 1, 3, 0, 3, 2};
+                    SDL_RenderGeometry(renderer, texture, vertices, 4, indices, 6);
+                } else {
+                    const auto flip = static_cast<SDL_FlipMode>((flipX ? SDL_FLIP_HORIZONTAL : 0) | (flipY ? SDL_FLIP_VERTICAL : 0));
+                    if (flip == SDL_FLIP_NONE) SDL_RenderTexture(renderer, texture, &src, &dst);
+                    else SDL_RenderTextureRotated(renderer, texture, &src, &dst, 0, nullptr, flip);
                 }
-                constexpr int indices[]{0, 1, 3, 0, 3, 2};
-                SDL_RenderGeometry(renderer, texture, vertices, 4, indices, 6);
-            } else {
-                const auto flip = static_cast<SDL_FlipMode>((flipX ? SDL_FLIP_HORIZONTAL : 0) | (flipY ? SDL_FLIP_VERTICAL : 0));
-                if (flip == SDL_FLIP_NONE) SDL_RenderTexture(renderer, texture, &src, &dst);
-                else SDL_RenderTextureRotated(renderer, texture, &src, &dst, 0, nullptr, flip);
             }
         }
     };
@@ -817,7 +961,12 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
             std::binary_search(view.suppressedSelection.begin(),view.suppressedSelection.end(),id));
     };
     if (included(map.layer)) {
-        fill({0, 0, float(map.columns * map.tileWidth), float(map.rows * map.tileHeight)}, map.floor);
+        SDL_BlendMode blend;
+        SDL_GetRenderDrawBlendMode(renderer,&blend);
+        SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
+        fill({0, 0, float(map.columns * map.tileWidth), float(map.rows * map.tileHeight)},
+             view.colors.floor.value_or(map.floor));
+        SDL_SetRenderDrawBlendMode(renderer,blend);
         if (!map.room || !map.room->decor) tiles(map.back);
         for (const auto& wall : map.walls) fill(wall, {86, 80, 105, 255});
         if (map.room && map.room->decor) {
@@ -833,6 +982,7 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
             }
             const auto bounds=roomRect({0,0,float(raster->width),float(raster->height)});
             SDL_RenderTexture(renderer,roomTexture_.get(),nullptr,&bounds);
+            tiles(map.back,true);
         }
     }
     for (const auto& item : map.placeholders)
@@ -850,13 +1000,14 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
         if (included(sprite.layer) && !suppressed(sprite.objectId)) offer(sprite);
     for (const auto& sprite : dynamicSprites)
         if (included(sprite.layer)) offer(sprite);
+    const bool drawPlayer=map.drawPlayer && (view.showImplicitPlayer || !map.playerObjectId.empty());
     const auto hero=playerSprite(map,player,facing,walkTime);
     const auto renderSprite=[&](const MapSprite* sprite) {
         const auto dst = projectRect(sprite->bounds);
         if (auto* tex = image(renderer, sprite->image)) {
             const auto& region = sprite->source;
             const auto* source = region ? &*region : nullptr;
-            const bool covered=sprite->cover && map.drawPlayer && SDL_PointInRectFloat(&player,&*sprite->cover);
+            const bool covered=sprite->cover && drawPlayer && SDL_PointInRectFloat(&player,&*sprite->cover);
             const auto opacity=sprite->opacity*(covered?sprite->coveredOpacity:1.f);
             float alpha=1.f;
             if (opacity!=1.f) {
@@ -892,7 +1043,7 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
             }
         }
     }
-    if (map.drawPlayer && included(map.playerLayer) && !suppressed(map.playerObjectId)) offer(hero);
+    if (drawPlayer && included(map.playerLayer) && !suppressed(map.playerObjectId)) offer(hero);
     std::stable_sort(visible.begin(), visible.end(), [](const auto* a, const auto* b) { return a->depth < b->depth; });
     for (const auto* sprite : visible) renderSprite(sprite);
     if (included(map.layer)) tiles(map.front);
@@ -922,7 +1073,11 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
     const auto wallLayout = wallTiles(map);
     for (const auto& light : map.lights) {
         if (!light.active() || !included(light.layer)) continue;
-        if (const auto emitter = projectWallLight(map, wallLayout, light)) emit(*emitter);
+        if (auto emitter = projectWallLight(map, wallLayout, light)) {
+            if (const auto& ink=view.colors.light;ink && std::ranges::find(view.colors.lightIds,light.id)!=view.colors.lightIds.end())
+                emitter->color={ink->r/255.f,ink->g/255.f,ink->b/255.f,emitter->color.a};
+            emit(*emitter);
+        }
     }
     for (const auto& light : playerLights) emit(light);
     if (playerLights.empty() && map.lamp) {

@@ -1,9 +1,218 @@
 #include "Core/Combat.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/SmartTile.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Studio/MapPlacement.hpp"
 
 namespace cn::studio {
+namespace {
+template<class Nodes,class Action>
+void visitMapNodes(Nodes& nodes,const Action& action) {
+    for (auto& node:nodes) {
+        if (sceneObjectType(node)=="Map2D") action(node);
+        if (node.contains("children")) visitMapNodes(node.at("children"),action);
+    }
+}
+
+Json& tileChanges(Json& node) {
+    return node.contains(mapAssetDraftField)?node.at(mapAssetDraftField):node;
+}
+
+bool isOwnedMapAsset(const Json& asset,const Json& node) {
+    return asset.value("format",std::string{})==editableMapFormat && asset.value("editorOwner",std::string{})==node.at("id");
+}
+
+bool hasPaintedTiles(const Json& node) {
+    const auto children=node.find("children");
+    return children!=node.end() && std::ranges::any_of(*children,[](const Json& child){
+        return isTileObject(child);
+    });
+}
+}
+
+void transferTileMapSource(Json& from,Json& to) {
+    for (const auto* key:{"asset","roomLayout","tileEdits","extraTilesets","wallCells",mapAssetDraftField}) {
+        const auto value=from.find(key);
+        if (value==from.end()) continue;
+        to[key]=std::move(*value);
+        from.erase(value);
+    }
+}
+
+void normalizeMapSource(Json& map) {
+    auto& previous=mapTileSource(map);
+    if (&previous==&map) return;
+    transferTileMapSource(previous,map);
+    previous["type"]="Group";
+}
+
+Json newEditableMapAsset(const std::string& owner) {
+    constexpr int width=32,height=24,size=16;
+    auto layers=Json::array();
+    layers.push_back(makeTileLayer(owner+"/floor","floor",-30));
+    layers.push_back(makeTileLayer(owner+"/walls","walls",-20,true));
+    layers.push_back(makeTileLayer(owner+"/decor","decor",-10));
+    layers.push_back(makeTileLayer(owner+"/overhead","overhead",10));
+    Json node={{"id",owner},{"name","Map2D"},{"type","Map2D"},
+               {"tileGrid",{{"width",width},{"height",height},{"tilewidth",size},{"tileheight",size}}},{"children",std::move(layers)}};
+    return mapFileData(node,Json::object());
+}
+
+Json makeTileLayer(const std::string& id,const std::string& name,int order,bool collision) {
+    return {{"id",id},{"name",name},{"type","Object"},
+            {"tileLayer",{{"orderInLayers",order},{"collision",collision},{"role",name=="floor"?"floor":""}}},
+            {"children",Json::array()}};
+}
+
+Json mapFileData(const Json& node,const Json& scene) {
+    auto content=node;
+    normalizeMapSource(content);
+    if (content.contains("children")) normalizeTileObjects(content.at("children"));
+    content.erase("mapFile");
+    content.erase("storageAsset");
+    mapTileSource(content).erase(mapAssetDraftField);
+    Json file={{"format",editableMapFormat},{"schema",2},{"object",std::move(content)}};
+    if (scene.contains("editorFolders"))
+        for (const auto& [key,folder]:scene.at("editorFolders").items())
+            if (folder.at("owner")==node.at("id")) file["editorFolders"][key]=folder;
+    return file;
+}
+
+std::string nextMapFile(const Project& project,const Json& scene) {
+    for (unsigned suffix=0;;++suffix) {
+        const auto candidate="Assets/Map/Map2D"+(suffix?"-"+std::to_string(suffix):std::string{})+".map";
+        if (!fs::exists(fs::symlink_status(project.asset(candidate))) &&
+            std::ranges::none_of(scene.at("objects"),[&](const auto& node){ return node.value("mapFile","")==candidate; })) return candidate;
+    }
+}
+
+void replaceMapFile(const Project& project,Document& document,const std::string& id,const std::string& path) {
+    if (path.empty() || !containsPath(project.asset("Assets"),project.asset(path)))
+        throw std::runtime_error("Выберите файл Map 2D внутри Assets");
+    document.change([&](Json& data) {
+        auto& root=data.at("objects");
+        auto* map=findNode(root,id);
+        if (!map || map->value("mapFile","")==path) return;
+        if (std::ranges::any_of(root,[&](const auto& node){ return node.value("mapFile","")==path; }))
+            throw std::runtime_error("Эта карта уже добавлена в сцену");
+        Json selected={{"objects",Json::array({{{"id",id},{"type","Map2D"},{"mapFile",path}}})}};
+        loadSceneMapFiles(project,selected);
+        auto replacement=std::move(selected.at("objects").front());
+        std::set<std::string> ids;
+        const auto collect=[&](auto& self,const Json& items)->void {
+            for (const auto& item:items) {
+                if (!ids.insert(item.at("id").get<std::string>()).second)
+                    throw std::runtime_error("Объекты выбранной карты уже существуют в этой сцене");
+                if (item.contains("children")) self(self,item.at("children"));
+            }
+        };
+        loadMap2D(project,replacement);
+        *map=std::move(replacement);
+        collect(collect,root);
+        if (data.contains("editorFolders")) {
+            auto& folders=data.at("editorFolders");
+            for (auto it=folders.begin();it!=folders.end();) {
+                if (it->at("owner")==id) it=folders.erase(it);
+                else ++it;
+            }
+        }
+        if (selected.contains("editorFolders"))
+            for (const auto& [key,folder]:selected.at("editorFolders").items()) data["editorFolders"][key]=folder;
+    });
+}
+
+void loadMapAssetDraft(const Project& project,Json& node) {
+    auto& tileMap=mapTileSource(node);
+    const auto asset=tileMap.value("asset",std::string{});
+    if (tileMap.contains("roomLayout") || fs::path(asset).extension()!=".map") return;
+    try {
+        const auto file=project.asset(asset);
+        if (!fs::is_regular_file(file)) return;
+        const auto source=readJson(file);
+        if (isOwnedMapAsset(source,node)) tileMap[mapAssetDraftField]=source.value("tileContent",Json::object());
+    } catch (const std::exception&) {}
+}
+
+void loadMapAssetDrafts(const Project& project,Json& scene) {
+    loadSceneMapFiles(project,scene,true);
+    visitMapNodes(scene.at("objects"),[&](Json& node){ loadMapAssetDraft(project,node); });
+}
+
+bool needsMapAssetSave(const Project& project,const Json& node,const Json* scene) {
+    if (node.contains("mapFile")) {
+        try {
+            auto stored=readMapFile(project,node.at("mapFile"));
+            const auto prior=stored.at("object").at("id");
+            stored["object"]["id"]=node.at("id");
+            if (stored.contains("editorFolders")) for (auto& folder:stored.at("editorFolders")) {
+                if (folder.at("owner")==prior) folder["owner"]=node.at("id");
+                if (folder.at("parent")==prior) folder["parent"]=node.at("id");
+            }
+            const auto current=mapFileData(node,scene?*scene:Json::object());
+            return stored.at("object")!=current.at("object") ||
+                (scene && stored.value("editorFolders",Json::object())!=current.value("editorFolders",Json::object()));
+        } catch (const std::exception&) {
+            return node.contains("tileGrid") || mapTileSource(node).contains("asset");
+        }
+    }
+    const auto& tileMap=mapTileSource(node);
+    const auto draft=tileMap.find(mapAssetDraftField);
+    if (draft==tileMap.end()) return false;
+    const auto file=project.asset(tileMap.at("asset"));
+    if (!fs::is_regular_file(file)) return true;
+    const auto source=readJson(file);
+    const auto saved=source.find("tileContent");
+    return saved==source.end()||*saved!=*draft;
+}
+
+bool hasUnsavedMapAssets(const Project& project,const Json& scene) {
+    bool pending=false;
+    visitMapNodes(scene.at("objects"),[&](const Json& node){ pending=pending||needsMapAssetSave(project,node,&scene); });
+    return pending;
+}
+
+void saveMapAsset(const Project& project,const Json& node) {
+    const auto& tileMap=mapTileSource(node);
+    const auto draft=tileMap.find(mapAssetDraftField);
+    if (draft==tileMap.end()) return;
+    const auto file=project.asset(tileMap.at("asset"));
+    auto source=readJson(file);
+    if (!isOwnedMapAsset(source,node)) throw std::runtime_error("Файл карты изменён или принадлежит другому объекту");
+    if (source.contains("tileContent")&&source.at("tileContent")==*draft) return;
+    source["tileContent"]=*draft;
+    writeJson(file,source);
+}
+
+void saveSceneMapAssets(const Project& project,Json& scene) {
+    std::set<std::string> storedMaps,folderOwners;
+    visitMapNodes(scene.at("objects"),[&](const Json& node){
+        if (!node.contains("mapFile")) return;
+        const auto asset=node.at("mapFile").get<std::string>();
+        if (!storedMaps.insert(asset).second) throw std::runtime_error("Несколько объектов используют один файл Map 2D");
+        if (!containsPath(project.asset("Assets"),project.asset(asset))) throw std::runtime_error("Файл Map 2D должен находиться в Assets");
+    });
+    visitMapNodes(scene.at("objects"),[&](Json& node){
+        saveMapAsset(project,node);
+        mapTileSource(node).erase(mapAssetDraftField);
+        if (!node.contains("mapFile")) return;
+        const auto asset=node.at("mapFile").get<std::string>();
+        if (node.contains("tileGrid") || mapTileSource(node).contains("asset")) {
+            const auto path=project.asset(asset);
+            const auto content=mapFileData(node,scene);
+            if (!fs::is_regular_file(path) || readJson(path)!=content) writeJson(path,content);
+        }
+        folderOwners.insert(node.at("id").get<std::string>());
+        node={{"id",node.at("id")},{"name",node.value("name","Map 2D")},{"type","Map2D"},{"mapFile",asset}};
+    });
+    if (scene.contains("editorFolders")) {
+        auto& folders=scene.at("editorFolders");
+        for (auto it=folders.begin();it!=folders.end();) {
+            if (folderOwners.contains(it->at("owner").get<std::string>())) it=folders.erase(it);
+            else ++it;
+        }
+        if (folders.empty()) scene.erase("editorFolders");
+    }
+}
 
 void validateObjectAudio(const Project& project, const Json& node, const Json& scene) {
     const auto game=cn::variableDefaults(project.data),local=cn::variableDefaults(scene);
@@ -19,11 +228,33 @@ void validateObjectAudio(const Project& project, const Json& node, const Json& s
 void setObjectComponent(const Project& project, Document& document, const std::string& idName, const std::string& key, const Json& value) {
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     if (key!="sprite" && key!="collider" && key!="audioSource" && key!="lightSource" && key!="wall" && key!="on_interaction" &&
-        key!="itemPickup" && !isCombatComponent(key))
+        key!="itemPickup" && key!="tileLayer" && key!="smartTile" && !isCombatComponent(key))
         throw std::runtime_error("Неизвестный компонент Object: "+key);
     document.change([&](Json& data) {
         auto* node=cn::findNode(data.at("objects"),idName);
+        if (key=="smartTile") {
+            if (!node || !isTileObject(*node)) throw std::runtime_error("Smart Tile 2D требует компонент Tile 2D");
+            if (value.is_null()) node->erase(key);
+            else {
+                readSmartTile(value);
+                (*node)[key]=value;
+            }
+            return;
+        }
         if (!node || node->at("type")!="Object") throw std::runtime_error("Выберите Object на карте");
+        if (isTileObject(*node)) throw std::runtime_error("Выберите объект без компонента Tile 2D");
+        if (key=="tileLayer") {
+            if (value.is_null()) {
+                if (hasPaintedTiles(*node)) throw std::runtime_error("Сначала удалите тайлы с этого слоя");
+            } else {
+                tileLayerOrder(value);
+                const auto* owner=sceneOwner(data.at("objects"),idName);
+                if (!owner || sceneObjectType(*owner)!="Map2D") throw std::runtime_error("Tile Map 2D требует Object внутри Map 2D");
+                auto& map=*findNode(data.at("objects"),owner->at("id").get_ref<const std::string&>());
+                normalizeMapSource(map);
+                if (!map.contains("mapFile")) map["mapFile"]=nextMapFile(project,data);
+            }
+        }
         if ((key=="lightSource" || key=="audioSource") && value.is_null() && node->contains(key)) {
             const auto usedBy=[&](const auto& visit,const Json& nodes) -> bool {
                 for (const auto& entry : nodes) {
@@ -134,6 +365,8 @@ void refreshObjectPrefab(const Project& project,Document& document,const std::st
         const auto baseline=object->at("prefab").at("baseline");
         const auto next=objectPrefab(project,source);
         applyPrefabChanges(*object,baseline,next);
+        if (!isTileLayerObject(*object) && hasPaintedTiles(*object))
+            throw std::runtime_error("Сначала удалите тайлы с этого слоя");
         (*object)["prefab"]["baseline"]=next;
         const auto* map=sceneOwner(scene.at("objects"),id);
         if (!map || map->at("type")!="Map2D") throw std::runtime_error("Prefab требует Map 2D");
@@ -219,13 +452,19 @@ bool attachTileset(const Project& project, Document& document, const std::string
         throw std::runtime_error("Выберите файл атласа Tiled (.tsj)");
     const auto* node=editingMap(document);
     if (!node) throw std::runtime_error("Откройте сцену с картой Tiled");
-    if (node->contains("roomLayout")) {
+    if (mapTileSource(*node).contains("roomLayout")) {
         const auto map=loadMap2D(project,*node);
         if (std::ranges::any_of(map.atlases,[&](const auto& atlas){return atlas.definition==definition;})) return false;
         throw std::runtime_error("Для комнат используйте тайлсеты совместимого набора");
     }
     const auto map=loadMap2D(project,*node);
-    if (!map.tiled) throw std::runtime_error("Выберите карту Tiled");
+    const auto hasLayers=[](const auto& self,const Json& nodes)->bool {
+        return std::ranges::any_of(nodes,[&](const Json& node){
+            return isTileLayerObject(node) || (node.contains("children") && self(self,node.at("children")));
+        });
+    };
+    if (!map.tiled && (!node->contains("children") || !hasLayers(hasLayers,node->at("children"))))
+        throw std::runtime_error("Добавьте слой тайлов к карте");
     const auto location=fs::canonical(definition);
     std::uint32_t first=1;
     for (const auto& atlas : map.atlases) {
@@ -235,7 +474,7 @@ bool attachTileset(const Project& project, Document& document, const std::string
     const auto mapId=node->at("id").get<std::string>();
     document.change([&](Json& data) {
         auto* edited=findNode(data.at("objects"),mapId);
-        (*edited)["extraTilesets"].push_back({{"source",asset},{"firstgid",first}});
+        tileChanges(mapTileSource(*edited))["extraTilesets"].push_back({{"source",asset},{"firstgid",first}});
         const auto updated=loadMap2D(project,*edited);
         const auto attached=std::ranges::find_if(updated.atlases,[first](const auto& atlas){ return atlas.first==first; });
         if (attached==updated.atlases.end() || !fs::is_regular_file(attached->image))
@@ -250,12 +489,53 @@ void paintTile(const Project& project, Document& document, const std::string& la
 }
 
 void paintTiles(const Project& project,Document& document,const std::string& layer,
-                std::span<const RoomCell> cells,std::uint32_t gid) {
+                std::span<const RoomCell> cells,std::uint32_t gid,const Json& smartTile) {
     const auto* map=editingMap(document);
     if (!map || cells.empty()) return;
+    const auto& sourceNode=mapTileSource(*map);
     const auto mapId=map->at("id").get<std::string>();
     const auto atlasId=gid & 0x0fffffffu;
-    if (map->contains("roomLayout")) {
+    if (const auto* selected=map->contains("children")?findNode(map->at("children"),layer):nullptr;
+        selected && isTileLayerObject(*selected)) {
+        const auto world=loadMap2D(project,*map);
+        if (atlasId && std::ranges::none_of(world.atlases,[&](const auto& atlas){
+                return atlasId>=atlas.first && atlasId-atlas.first<static_cast<std::uint32_t>(atlas.count);
+            })) throw std::runtime_error("Тайла нет в наборах выбранной карты");
+        if (gid && !smartTile.is_null()) readSmartTile(smartTile);
+        std::set<std::pair<int,int>> changed;
+        for (const auto cell:cells)
+            if (cell.x>=0 && cell.y>=0 && cell.x<world.columns && cell.y<world.rows) changed.emplace(cell.x,cell.y);
+        if (changed.empty()) return;
+        document.change([&](Json& data) {
+            auto& target=(*findNode(data.at("objects"),layer))["children"];
+            if (!target.is_array()) target=Json::array();
+            auto& tiles=target.get_ref<Json::array_t&>();
+            const auto positionOf=[](const Json& tile) {
+                return std::pair{tile.at("x").get<int>(),tile.at("y").get<int>()};
+            };
+            if (!gid) {
+                std::erase_if(tiles,[&](const Json& node){
+                    return isTileObject(node) && changed.contains(positionOf(node.at("tile")));
+                });
+                return;
+            }
+            for (auto& node:tiles) {
+                if (!isTileObject(node)) continue;
+                auto& tile=node.at("tile");
+                if (!changed.erase(positionOf(tile))) continue;
+                tile["gid"]=gid;
+                if (!smartTile.is_null()) node["smartTile"]=smartTile;
+            }
+            for (const auto& [x,y]:changed) {
+                const auto position=std::to_string(x)+","+std::to_string(y);
+                tiles.push_back({{"id",layer+"/"+position},{"name","Tile "+position},{"type","Object"},
+                                 {"tile",{{"x",x},{"y",y},{"gid",gid}}}});
+                if (!smartTile.is_null()) tiles.back()["smartTile"]=smartTile;
+            }
+        });
+        return;
+    }
+    if (sourceNode.contains("roomLayout")) {
         const auto world=loadMap2D(project,*map);
         const auto& room=*world.room;
         const bool walls=layer=="walls";
@@ -267,11 +547,11 @@ void paintTiles(const Project& project,Document& document,const std::string& lay
                 return atlasId>=item.first && atlasId-item.first<static_cast<std::uint32_t>(item.count);
             });
             if (tileset==world.atlases.end()) throw std::runtime_error("Тайла нет в наборе комнат");
-            const auto root=project.asset(map->at("asset")).parent_path();
+            const auto root=project.asset(sourceNode.at("asset")).parent_path();
             override={{"tileset",tileset->definition.lexically_relative(root).generic_string()},{"index",atlasId-tileset->first}};
         }
         document.change([&](Json& data) {
-            auto& target=(*findNode(data.at("objects"),mapId))["roomLayout"];
+            auto& target=mapTileSource(*findNode(data.at("objects"),mapId)).at("roomLayout");
             for (const auto [x,y]:cells) {
                 std::string key;
                 if (walls) {
@@ -296,8 +576,9 @@ void paintTiles(const Project& project,Document& document,const std::string& lay
             })) throw std::runtime_error("Тайла нет в наборах выбранной карты");
     }
     document.change([&](Json& data) {
-        auto* node=findNode(data.at("objects"),mapId);
-        const auto source=readJson(project.asset(node->at("asset")));
+        auto& node=mapTileSource(*findNode(data.at("objects"),mapId));
+        const auto source=readJson(project.asset(node.at("asset")));
+        const bool importedWalls=layer=="walls"&&source.value("format",std::string{})!=editableMapFormat;
         const auto width=source.at("width").get<int>();
         const auto height=source.at("height").get<int>();
         const auto inside=[&](RoomCell cell){ return cell.x>=0 && cell.y>=0 && cell.x<width && cell.y<height; };
@@ -310,11 +591,11 @@ void paintTiles(const Project& project,Document& document,const std::string& lay
         for (const auto cell:cells) {
             if (!inside(cell)) continue;
             const auto index=cell.y*width+cell.x;
-            if (layer=="walls" && (!gid || !match->at("data").at(index).get<std::uint32_t>())) {
+            if (importedWalls && (!gid || !match->at("data").at(index).get<std::uint32_t>())) {
                 if (cells.size()==1) throw std::runtime_error("Облицовка меняется только на существующей стене");
                 continue;
             }
-            (*node)["tileEdits"][layer][std::to_string(index)]=gid;
+            tileChanges(node)["tileEdits"][layer][std::to_string(index)]=gid;
         }
     });
 }

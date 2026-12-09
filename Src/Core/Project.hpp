@@ -24,6 +24,14 @@ Json* findNode(Json& nodes, std::string_view id);
 const Json* findNode(const Json& nodes, std::string_view id);
 const Json* sceneOwner(const Json& nodes,std::string_view id);
 const Json* findSceneMap(const Json& nodes,std::string_view id={});
+const Json& mapTileSource(const Json& map);
+Json& mapTileSource(Json& map);
+bool isTileLayerObject(const Json& node);
+bool isTileObject(const Json& node);
+inline constexpr int maxTileLayerOrder=100000;
+int tileLayerOrder(const Json& settings);
+void normalizeTileObjects(Json& nodes);
+bool isMapFile(const Json& data);
 bool sceneRoot(const Json& node);
 struct WallComponent { int columns, faceRows, capRows; };
 WallComponent readWallComponent(const Json& object);
@@ -36,17 +44,24 @@ struct Project {
 
     static Project open(const fs::path& path);
     static Project create(const fs::path& directory, const std::string& name, const fs::path& starter);
+    static Project create(const fs::path& directory, const std::string& name, const fs::path& folder,
+                          const fs::path& starter);
+    static bool validFolderName(const fs::path& folder);
     fs::path root() const { return manifest.parent_path(); }
     fs::path asset(const std::string& relative) const;
     fs::path scenePath(std::string_view id) const;
+    Json readScene(std::string_view id) const;
     std::string name() const { return data.at("name"); }
     std::string startupScene() const { return data.at("startup").at("scene"); }
     bool locked() const { return data.value("runtime", std::string{}) == "locked"; }
     Json validate() const;
 };
 
+Json readMapFile(const Project& project,const std::string& path);
+void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing=false);
+
 struct Document {
-    explicit Document(fs::path file);
+    explicit Document(fs::path file,const std::function<void(Json&)>& loadAssets={});
     fs::path path;
     Json data;
     std::string selected = "scene";
@@ -57,13 +72,15 @@ struct Document {
     void selectObject(std::string id);
     void retainExistingSelection();
     std::set<std::string> editorHidden, editorLocked;
+    bool isEditorHidden(const std::string& id) const;
     const std::string& baseRevision() const { return disk_; }
 
     bool dirty() const;
     void change(const std::function<void(Json&)>& edit);
     bool undo();
     bool redo();
-    void save();
+    void save(const std::function<void(Json&)>& saveAssets={});
+    void bindSavedFile(fs::path file);
 
 private:
     std::string disk_;

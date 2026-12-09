@@ -99,7 +99,15 @@ WorkspaceLayout WorkspaceLayout::restore(const Json& state, const std::function<
     WorkspaceLayout result;
     LayoutReader reader{available};
     const auto version=state.at("schema").get<int>();
-    if (version==2) result.root=reader.read(state.at("root"));
+    if (version==2) {
+        result.root=reader.read(state.at("root"));
+        for (const auto& data:state.value("windows",Json::array())) {
+            const auto id=reader.nextGroup++;
+            auto window=reader.read(data.at("root"));
+            const auto bounds=data.at("bounds").get<std::array<int,4>>();
+            if (!collapse(window)) result.floating.emplace(id,WorkspaceWindow{std::move(window),bounds});
+        }
+    }
     else if (version==1) {
         const auto& areas=state.at("areas");
         auto left=reader.readGroup(areas.at("left"));
@@ -114,15 +122,37 @@ WorkspaceLayout WorkspaceLayout::restore(const Json& state, const std::function<
     return result;
 }
 
-Json WorkspaceLayout::save() const { return {{"schema",2},{"root",writePane(root)}}; }
+Json WorkspaceLayout::save() const {
+    Json state={{"schema",2},{"root",writePane(root)}};
+    for (const auto& [id,window]:floating)
+        state["windows"].push_back({{"root",writePane(window.root)},{"bounds",window.bounds}});
+    return state;
+}
 
 const WorkspacePane* WorkspaceLayout::group(int id) const {
-    return findPane(root,[id](const auto& pane){ return pane.group==id; });
+    const auto match=[id](const auto& pane){ return pane.group==id; };
+    if (const auto* result=findPane(root,match)) return result;
+    for (const auto& [key,window]:floating)
+        if (const auto* result=findPane(window.root,match)) return result;
+    return nullptr;
+}
+
+WorkspacePane* WorkspaceLayout::mutableGroup(int id) {
+    return const_cast<WorkspacePane*>(std::as_const(*this).group(id));
 }
 
 int WorkspaceLayout::groupWith(std::string_view tab) const {
-    const auto* pane=findPane(root,[tab](const auto& group){ return std::ranges::find(group.tabs,tab)!=group.tabs.end(); });
-    return pane?pane->group:0;
+    const auto match=[tab](const auto& group){ return std::ranges::find(group.tabs,tab)!=group.tabs.end(); };
+    if (const auto* pane=findPane(root,match)) return pane->group;
+    for (const auto& [id,window]:floating)
+        if (const auto* pane=findPane(window.root,match)) return pane->group;
+    return 0;
+}
+
+int WorkspaceLayout::windowWith(int group) const {
+    for (const auto& [id,window]:floating)
+        if (findPane(window.root,[group](const auto& pane){ return pane.group==group; })) return id;
+    return 0;
 }
 
 int WorkspaceLayout::editorGroup() const {
@@ -130,28 +160,28 @@ int WorkspaceLayout::editorGroup() const {
     if (const auto* docs=findPane(root,[](const auto& group){
         return std::ranges::any_of(group.tabs,[](const auto& tab){ return tab.starts_with("scene:") || tab.starts_with("asset:"); });
     })) return docs->group;
-    if (const auto game=groupWith("game")) return game;
-    return group(2)?2:findPane(root,[](const auto&){ return true; })->group;
+    if (const auto* game=findPane(root,[](const auto& pane){ return std::ranges::find(pane.tabs,"game")!=pane.tabs.end(); }))
+        return game->group;
+    return findPane(root,[](const auto&){ return true; })->group;
 }
 
 void WorkspaceLayout::open(std::string tab, int id) {
     if (groupWith(tab)) { activate(tab); return; }
-    if (auto* pane=findPane(root,[id](const auto& group){ return group.group==id; })) {
+    if (auto* pane=mutableGroup(id)) {
         pane->tabs.push_back(tab);
         pane->selected=std::move(tab);
     }
 }
 
 void WorkspaceLayout::activate(std::string_view tab) {
-    const auto id=groupWith(tab);
-    if (auto* pane=findPane(root,[id](const auto& group){ return group.group==id; })) pane->selected=tab;
+    if (auto* pane=mutableGroup(groupWith(tab))) pane->selected=tab;
 }
 
 void WorkspaceLayout::move(std::string_view tab, int targetId, DropZone zone, std::size_t index) {
     const std::string key(tab);
     const auto sourceId=groupWith(key);
-    auto* source=findPane(root,[sourceId](const auto& pane){ return pane.group==sourceId; });
-    auto* target=findPane(root,[targetId](const auto& pane){ return pane.group==targetId; });
+    auto* source=mutableGroup(sourceId);
+    auto* target=mutableGroup(targetId);
     if (!source || !target) return;
     const bool edge=zone!=DropZone::Tabs && zone!=DropZone::Center;
     if (source==target && edge && source->tabs.size()==1) return;
@@ -172,15 +202,38 @@ void WorkspaceLayout::move(std::string_view tab, int targetId, DropZone zone, st
         target->tabs.insert(target->tabs.begin()+position,key);
         target->selected=key;
     }
-    collapse(root);
+    prune();
+}
+
+int WorkspaceLayout::detach(std::string_view tab,std::array<int,4> bounds) {
+    const auto groupId=groupWith(tab);
+    auto* source=mutableGroup(groupId);
+    if (!source) return 0;
+    const auto key=std::string(tab);
+    const auto existing=windowWith(groupId);
+    if (existing && &floating.at(existing).root==source && source->tabs.size()==1) {
+        floating.at(existing).bounds=bounds;
+        return existing;
+    }
+    erase(*source,key);
+    const auto windowId=nextGroup_++;
+    floating.emplace(windowId,WorkspaceWindow{WorkspacePane{nextGroup_++,{key},key},bounds});
+    prune();
+    return windowId;
 }
 
 void WorkspaceLayout::close(const std::vector<std::string>& tabs) {
-    for (const auto& tab : tabs) {
-        const auto id=groupWith(tab);
-        if (auto* pane=findPane(root,[id](const auto& group){ return group.group==id; })) erase(*pane,tab);
-    }
+    for (const auto& tab : tabs)
+        if (auto* pane=mutableGroup(groupWith(tab))) erase(*pane,tab);
+    prune();
+}
+
+void WorkspaceLayout::prune() {
     collapse(root);
+    for (auto it=floating.begin();it!=floating.end();) {
+        if (collapse(it->second.root)) it=floating.erase(it);
+        else ++it;
+    }
 }
 
 }

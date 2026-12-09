@@ -69,6 +69,17 @@ int main(int argc,char** argv) {
         missingCustomEntry.data["startup"]["source"]="missing.cpp";
         require(!missingCustomEntry.validate().empty(),"An explicitly configured native entry must still be validated");
         const auto project=cn::Project::create(scratch,"Story",starter.root());
+        const auto folder=cn::fs::path(u"Отдельная папка");
+        const auto named=cn::Project::create(project.root(),"Глава: Тест / II",folder,starter.root());
+        require(named.root().filename()==folder && cn::Project::open(named.root()).name()=="Глава: Тест / II",
+                "Project titles and Unicode directory names must be independent");
+        bool duplicateRejected=false;
+        try { cn::Project::create(project.root(),"Different title",folder,starter.root()); }
+        catch (const std::exception&) { duplicateRejected=true; }
+        require(duplicateRejected && cn::Project::open(named.root()).name()==named.name(),
+                "Project creation must not overwrite an existing destination");
+        require(!cn::Project::validFolderName("../Outside")&&!cn::Project::validFolderName("..")&&
+                cn::Project::validFolderName(folder),"A project folder must be a single path component");
         const auto directoryName = cn::defaultProjectsDirectory().filename();
         require(directoryName == "C-Novel-Projects", "Expected the common projects directory name");
         const auto projectsDirectory = project.root() / "User Documents" / directoryName;

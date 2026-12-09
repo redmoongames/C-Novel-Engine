@@ -5,6 +5,7 @@
 #include "World/Map2D.hpp"
 
 #include <QMainWindow>
+#include <QPointer>
 #include <QProcess>
 #include <QTimer>
 
@@ -13,12 +14,10 @@
 
 class QAction;
 class QComboBox;
-class QDockWidget;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
 class QFileSystemModel;
-class QTreeView;
 class QPlainTextEdit;
 class QMenu;
 class QListView;
@@ -29,6 +28,7 @@ class QToolBar;
 class QTabWidget;
 class QTemporaryDir;
 class QVBoxLayout;
+class QActionGroup;
 template<class T> class QFutureWatcher;
 
 namespace cn { struct ProjectCatalog; }
@@ -39,11 +39,14 @@ class MapCanvas;
 class UiEditor;
 class GameView;
 class ProjectLauncher;
+class ProjectCreationPage;
 class InspectorPanel;
 class HierarchyPanel;
 enum class HierarchyCommand;
 class AssetEditor;
+class AssetFileHistory;
 class AssetStorePanel;
+class AssetTree;
 class Workspace;
 class TileAtlasModel;
 class RoomPanel;
@@ -59,12 +62,16 @@ protected:
     void changeEvent(QEvent* event) override;
 
 private:
-    enum class MapTool { Select, Brush, Erase, Rectangle, Sample };
+    enum class MapTool { Select, Brush, Erase, Rectangle, Sample, Fill, Hand };
+    MapTool visualTool() const;
     void chooseProject();
     void loadProjectList();
+    void loadProject(Project project,std::string scene);
     bool leaveProject();
+    void unloadProject();
     void closeProject();
-    void createProject();
+    void showProjectCreation();
+    void createProject(const fs::path& directory,const std::string& name,const fs::path& folder);
     void recentProjects();
     void editSettings();
     void buildProject();
@@ -100,10 +107,25 @@ private:
     void selectUiElement(const std::string& id,const QString& path);
     UiEditor* canvasEditor(const std::string& id) const;
     void syncSceneMenu();
+    void rebuildSceneMenu();
+    void updateSceneFile(const std::string& id,const std::string& path);
+    void storeComponentAs(std::string selection);
+    void importComponentFile(const fs::path& source);
+    void saveComponentFiles(const Json& scene);
+    void syncAssetWarnings();
+    void saveSceneAssets(Json& scene);
     void openPanel(const std::string& id);
     void revealAsset(const std::string& path);
     void browseAssets(const fs::path& directory);
     void showAssetMenu(const QPoint& point);
+    std::optional<QString> askAssetName(const QString& title,const QString& label,const QString& initial);
+    void createAssetFolder(const fs::path& directory);
+    enum class AssetFileType { Map, Ui };
+    void createAssetFile(const fs::path& directory,AssetFileType type);
+    void renameAsset(const fs::path& path);
+    void deleteAssets(std::vector<fs::path> paths);
+    void focusAssets();
+    void assetFilesChanged();
     bool openAssetInEditor(const fs::path& file);
     void showAssetInFileBrowser(const fs::path& file);
     void addFurniture(const std::string& asset);
@@ -111,15 +133,32 @@ private:
     void openSelectedMapTools();
     void setupVisualMapEditor();
     void openVisualMapEditor();
+    void syncVisualMapEditor();
     void refreshVisualMap();
     void refreshVisualMapTools();
-    void openTilePalette();
+    const Json* selectedTileLayer() const;
+    const TileLayer* visualPaintLayer() const;
+    bool visualBrushAvailable() const;
+    void finishVisualStroke(const std::vector<RoomCell>& cells,Qt::KeyboardModifiers modifiers);
+    void visualTileClick(RoomCell cell,Qt::KeyboardModifiers modifiers);
+    void paintVisualTiles(std::span<const RoomCell> cells,std::uint32_t gid);
+    void fillVisualTiles(RoomCell cell);
+    void eraseVisualSelection();
+    void setupTilePalette();
+    void openTilePalette(bool focus=false);
     void refreshTiles();
+    void scanProjectTilesets();
+    void refreshTilePalette();
     void chooseAtlas();
-    std::string addSceneNode(const std::string& type,const std::string& name,Json components=Json::object());
+    void setTileBrush(std::uint32_t gid);
+    std::string addSceneNode(const std::string& type,const std::string& name,Json components=Json::object(),
+                             bool underSelection=false);
     void selectFromHierarchy(const std::vector<std::string>& ids);
-    void showSelectedSceneView();
+    void showSelectedSceneView(bool resetUiSelection=true);
     void addMapRoot();
+    void addTileMap(std::string target);
+    void addVisualNovel();
+    void populateHierarchyAddMenu(QMenu& menu,const std::string& id,const QString& element={});
     void addRoomRoot(const std::string& suppliedKit={});
     void refreshRoomPanel();
     void changeRoom(const std::function<void(Json&)>& edit);
@@ -127,14 +166,18 @@ private:
     void renameSceneObject(const std::string& id,const QString& name);
     void editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent);
     bool hasObjectClipboard() const;
-    void showMapScenes(QPushButton* anchor);
     void selectInterfaceLayout(bool createInterface,const std::string& novelMode={});
     void refreshMap();
+    void previewInspectorColor(const std::vector<std::string>& ids,const std::string& field,const QColor& color);
     void selectObject(const std::string& id);
     void toggleObjectSelection(const std::string& id);
     void refreshInspector();
+    bool assetsHaveFocus() const;
+    void refreshHistoryActions();
     void editHistory(bool redo);
     void saveCurrent();
+    bool sceneNeedsSave(const Document& document) const;
+    void saveDocument(Document& document);
     void saveScene();
     void saveAll();
     void closeFocusedTab();
@@ -156,6 +199,7 @@ private:
     void reportError(const char* detail);
 
     std::optional<Project> project_;
+    std::unique_ptr<AssetFileHistory> assetHistory_;
     struct SceneTab {
         Document document;
         MapCanvas* canvas;
@@ -170,33 +214,44 @@ private:
     Document* document_=nullptr;
     std::string sceneId_;
     MapCanvas* canvas_=nullptr;
+    QPointer<MapCanvas> colorPreviewCanvas_;
     Workspace* workspace_;
     GameView* gameView_;
     QStackedWidget* screens_;
     ProjectLauncher* launcher_=nullptr;
+    ProjectCreationPage* projectCreation_;
     QFutureWatcher<ProjectCatalog>* projectList_=nullptr;
     QToolBar* sceneToolbar_=nullptr;
     QFileSystemModel* assetsModel_;
-    QTreeView* assets_;
+    AssetTree* assets_;
     QPushButton* assetsHome_;
-    QPushButton* addUiElement_;
+    QPushButton* addHierarchy_;
     AssetStorePanel* assetStore_;
     QPlainTextEdit* console_;
     InspectorPanel* inspector_;
     QStackedWidget* inspectorDock_;
     QComboBox *tileLayer_, *tileset_;
+    QLineEdit* tileSearch_;
+    QLabel* tilePaletteStatus_;
     QListView* tileList_;
     TileAtlasModel* tileModel_;
     QWidget* tilePanel_;
     QFormLayout* tileForm_;
+    struct PaletteAtlas { TileAtlas atlas; QString title,search; };
+    std::vector<PaletteAtlas> projectAtlases_,paletteAtlases_;
+    QString paletteAtlasPath_,brushAtlasPath_;
+    std::uint32_t tileBrush_=1;
+    Json smartTileBrush_;
+    std::uint32_t brushTileIndex_=0,brushFlags_=0;
     RoomPanel* roomPanel_;
-    QVBoxLayout *roomPanelHome_, *tilePanelHome_, *visualControls_;
-    QPushButton *visualRoomLink_, *visualTileLink_;
-    QDockWidget* visualDock_=nullptr;
+    static constexpr auto visualMapTab="visual-map";
+    QWidget* visualEditor_=nullptr;
+    bool visualMapActive_=false;
     MapCanvas* visualCanvas_;
     QLabel* visualMapInfo_;
-    QListView* visualLayers_;
-    QComboBox* visualTool_;
+    QLabel* visualMapWarning_;
+    QActionGroup* visualTools_;
+    std::string visualSelectionLayer_;
     std::string visualSceneId_, visualMapId_;
     std::optional<RoomCell> roomWall_;
     std::string roomZone_;
@@ -204,6 +259,7 @@ private:
     QSpinBox* tileGid_;
     QTimer layoutSave_, draftSave_, agentPoll_;
     Json lastAgentState_;
+    std::set<std::string> reportedMissingFiles_;
     QMenu* recent_;
     QProcess builder_;
     HierarchyPanel* rpgHierarchy_;

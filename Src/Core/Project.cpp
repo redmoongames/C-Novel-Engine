@@ -5,6 +5,7 @@
 #include "Core/Interface.hpp"
 #include "Core/ObjectMetadata.hpp"
 #include "Core/Rooms.hpp"
+#include "Core/SmartTile.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -39,7 +40,8 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
 }
 
 void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata,
-                   const ItemCatalog& items,const Json& game,const Json& scene,bool parentEnabled) {
+                   const ItemCatalog& items,const Json& game,const Json& scene,bool parentEnabled,
+                   const Json* parent=nullptr,bool inMap=false) {
     if (!nodes.is_array()) throw std::runtime_error("objects must be an array");
     for (const auto& node : nodes) {
         const auto id = node.at("id").get<std::string>();
@@ -77,7 +79,30 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                     interfaceElements(path,novelUiRole(node.value("mode",std::string{"modal"})));
             }
         }
-        if (type=="Map2D" && node.contains("roomLayout")) {
+        if (type=="TileMap2D" && !isTileLayerObject(node) &&
+            (!parent || sceneObjectType(*parent)!="Map2D" || node.value("asset",std::string{}).empty()))
+            throw std::runtime_error(id+" requires a Map2D parent");
+        if (node.contains("tileLayer")) {
+            if (!isTileLayerObject(node) || !inMap) throw std::runtime_error(id+" requires an Object inside Map2D");
+            tileLayerOrder(node.at("tileLayer"));
+            std::set<std::pair<int,int>> cells;
+            for (const auto& child:node.value("children",Json::array())) {
+                if (!isTileObject(child)) continue;
+                const auto& tile=child.at("tile");
+                if (!tile.at("x").is_number_integer() || !tile.at("y").is_number_integer() ||
+                    tile.at("x")<0 || tile.at("x")>4095 || tile.at("y")<0 || tile.at("y")>4095 ||
+                    !cells.emplace(tile.at("x").get<int>(),tile.at("y").get<int>()).second)
+                    throw std::runtime_error(id+" has invalid or duplicate tile coordinates");
+                readTileGid(tile.at("gid"),true);
+            }
+        }
+        if (isTileObject(node) && (!parent || !isTileLayerObject(*parent) || node.contains("tileLayer")))
+            throw std::runtime_error(id+" requires a parent with a Tile Map 2D component");
+        if (node.contains("smartTile")) {
+            if (!isTileObject(node)) throw std::runtime_error(id+" requires a Tile 2D component");
+            readSmartTile(node.at("smartTile"));
+        }
+        if ((type=="Map2D" || type=="TileMap2D") && node.contains("roomLayout")) {
             const auto kit=readRoomKit(project,node.at("asset"));
             const auto plan=readRoomPlan(node.at("roomLayout"));
             const auto& sizes=kit.data.at("cellSizes");
@@ -110,11 +135,13 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 if (node.contains(field))
                     for (const auto& action : readInteraction(project,node,game,scene,field)) {
                         if (action.kind!=InteractionAction::Kind::LoadScene || action.map.empty()) continue;
-                        const auto target=readJson(project.scenePath(action.target));
+                        const auto target=project.readScene(action.target);
                         if (!findSceneMap(target.at("objects"),action.map))
                             throw std::runtime_error(id+" references unavailable map "+action.map+" in "+action.target);
                     }
-        if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,enabled);
+        const bool childrenInMap=type=="Map2D" || (inMap && type!="Interface");
+        if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,
+                                                     enabled,&node,childrenInMap);
     }
 }
 }
@@ -134,7 +161,8 @@ Json readJson(const fs::path& path) {
 
 void writeText(const fs::path& path, std::string_view text) {
     fs::create_directories(path.parent_path());
-    const fs::path temp = path.string() + ".tmp-" + nonce();
+    auto temp=path;
+    temp+=".tmp-"+nonce();
     try {
         std::ofstream output(temp, std::ios::binary);
         output.exceptions(std::ios::failbit | std::ios::badbit);
@@ -196,10 +224,53 @@ const Json* sceneOwner(const Json& nodes,std::string_view id) {
     return locate(locate,nodes,nullptr).second;
 }
 
+namespace {
+template<class Value>
+Value& tileSource(Value& map) {
+    if (map.contains("asset") || map.contains("tileGrid")) return map;
+    if (map.contains("children"))
+        for (auto& child:map.at("children"))
+            if (child.value("type",std::string{})=="TileMap2D" && child.contains("asset") && !isTileLayerObject(child)) return child;
+    return map;
+}
+}
+
+const Json& mapTileSource(const Json& map) { return tileSource(map); }
+Json& mapTileSource(Json& map) { return tileSource(map); }
+bool isTileLayerObject(const Json& node) {
+    const auto type=node.value("type","");
+    return (type=="Object" || type=="TileMap2D") && node.contains("tileLayer");
+}
+
+bool isTileObject(const Json& node) {
+    const auto type=node.value("type","");
+    return type=="Tile2D" || (type=="Object" && node.contains("tile"));
+}
+
+int tileLayerOrder(const Json& settings) {
+    const auto order=settings.find("orderInLayers");
+    if (order==settings.end()) return settings.value("foreground",false)?1:0;
+    if (!order->is_number_integer() || order->get<double>() < -maxTileLayerOrder || order->get<double>() > maxTileLayerOrder)
+        throw std::runtime_error("Order In Layers должен быть целым числом от -100000 до 100000");
+    return order->get<int>();
+}
+
+void normalizeTileObjects(Json& nodes) {
+    for (auto& node : nodes) {
+        if (isTileLayerObject(node) && node.at("type")=="TileMap2D") node["type"]="Object";
+        if (node.value("type","")=="Tile2D" && node.contains("tile")) node["type"]="Object";
+        if (node.contains("children")) normalizeTileObjects(node.at("children"));
+    }
+}
+bool isMapFile(const Json& data) {
+    return data.value("format","")=="cnovels-map" && data.value("schema",0)==2 &&
+           data.contains("object") && sceneObjectType(data.at("object"))=="Map2D";
+}
+
 const Json* findSceneMap(const Json& nodes,std::string_view id) {
     for (const auto& node : nodes) {
         if (!node.value("enabled",true)) continue;
-        if (node.value("type","")=="Map2D" && !node.value("asset","").empty() &&
+        if (node.value("type","")=="Map2D" && (node.contains("mapFile") || node.contains("tileGrid") || !mapTileSource(node).value("asset","").empty()) &&
             (id.empty() || node.at("id")==id)) return &node;
         if (node.contains("children"))
             if (const auto* found=findSceneMap(node.at("children"),id)) return found;
@@ -251,12 +322,29 @@ Project Project::open(const fs::path& path) {
 }
 
 Project Project::create(const fs::path& directory, const std::string& name, const fs::path& starter) {
-    if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:\t\r\n") != std::string::npos)
-        throw std::runtime_error("Enter a project name without path separators");
+    return create(directory,name,fs::path(std::u8string(name.begin(),name.end())),starter);
+}
+
+bool Project::validFolderName(const fs::path& folder) {
+    if (folder.empty() || folder!=folder.filename() || folder=="." || folder=="..") return false;
+    const auto name=folder.u16string();
+    if (name.find_first_of(u"/\\:")!=std::u16string::npos ||
+        std::ranges::any_of(name,[](char16_t ch){ return ch<32; })) return false;
+#ifdef _WIN32
+    if (name.find_first_of(u"<>\"|?*")!=std::u16string::npos || name.back()==u'.' || name.back()==u' ') return false;
+#endif
+    return true;
+}
+
+Project Project::create(const fs::path& directory,const std::string& name,const fs::path& folder,const fs::path& starter) {
+    if (name.find_first_not_of(" \t\r\n")==std::string::npos || name.find_first_of("\r\n\t")!=std::string::npos)
+        throw std::runtime_error("Enter a project name on one line");
+    if (!validFolderName(folder)) throw std::runtime_error("Enter a valid project folder name");
     if (!fs::is_directory(directory)) throw std::runtime_error("Select an existing parent directory");
-    const auto target = directory / name;
-    if (fs::exists(target)) throw std::runtime_error("A file or project with that name already exists");
-    const auto staging = directory / (".cnovels-create-" + nonce());
+    const auto parent=fs::canonical(directory);
+    const auto target=parent/folder;
+    if (fs::exists(fs::symlink_status(target))) throw std::runtime_error("A file or project with that name already exists");
+    const auto staging=parent/(".cnovels-create-"+nonce());
     if (!fs::create_directory(staging)) throw std::runtime_error("Cannot create project staging directory");
     try {
         fs::copy(starter, staging, fs::copy_options::recursive);
@@ -265,8 +353,11 @@ Project Project::create(const fs::path& directory, const std::string& name, cons
         auto config = readJson(manifest);
         config["name"] = name;
         writeJson(manifest, config);
+        auto project=open(manifest);
+        if (fs::exists(fs::symlink_status(target))) throw std::runtime_error("A file or project with that name already exists");
         fs::rename(staging, target);
-        return open(target);
+        project.manifest=target/manifest.filename();
+        return project;
     } catch (...) {
         std::error_code error;
         fs::remove_all(staging, error);
@@ -283,6 +374,47 @@ fs::path Project::asset(const std::string& relative) const {
 
 fs::path Project::scenePath(std::string_view id) const {
     return asset(data.at("scenes").at(std::string(id)).get<std::string>());
+}
+
+Json readMapFile(const Project& project,const std::string& path) {
+    auto file=readJson(project.asset(path));
+    if (!isMapFile(file)) throw std::runtime_error("Invalid Map 2D file: "+path);
+    auto& object=file.at("object");
+    if (object.contains("children")) normalizeTileObjects(object.at("children"));
+    return file;
+}
+
+void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing) {
+    for (auto& node:scene.at("objects")) {
+        if (sceneObjectType(node)!="Map2D" || !node.contains("mapFile")) continue;
+        const auto id=node.at("id").get<std::string>();
+        const auto path=node.at("mapFile").get<std::string>();
+        try {
+            auto file=readMapFile(project,path);
+            auto source=std::move(file.at("object"));
+            const auto stored=source.at("id").get<std::string>();
+            source["id"]=id;
+            source["mapFile"]=path;
+            if (file.contains("editorFolders")) {
+                for (auto& [key,folder]:file.at("editorFolders").items()) {
+                    if (folder.at("owner")!=stored) continue;
+                    folder["owner"]=id;
+                    if (folder.at("parent")==stored) folder["parent"]=id;
+                    scene["editorFolders"][key]=std::move(folder);
+                }
+            }
+            node=std::move(source);
+        } catch (const std::exception&) {
+            if (!allowMissing) throw;
+        }
+    }
+    normalizeTileObjects(scene.at("objects"));
+}
+
+Json Project::readScene(std::string_view id) const {
+    auto scene=readJson(scenePath(id));
+    loadSceneMapFiles(*this,scene);
+    return scene;
 }
 
 Json Project::validate() const {
@@ -319,14 +451,14 @@ Json Project::validate() const {
     }
     for (const auto& [id, file] : data.at("scenes").items()) {
         try {
-            const auto scene = readJson(scenePath(id));
+            const auto scene = readScene(id);
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
             const auto defaultMap=scene.value("defaultMap",std::string{});
             if (!defaultMap.empty() && !findSceneMap(scene.at("objects"),defaultMap))
                 throw std::runtime_error("Unavailable default map: "+defaultMap);
             const auto backgroundMap=scene.value("backgroundMap",std::string{});
             if (!backgroundMap.empty()) {
-                const auto background=readJson(scenePath(scene.at("backgroundScene").get_ref<const std::string&>()));
+                const auto background=readScene(scene.at("backgroundScene").get_ref<const std::string&>());
                 if (!findSceneMap(background.at("objects"),backgroundMap))
                     throw std::runtime_error("Unavailable background map: "+backgroundMap);
             }
@@ -339,7 +471,9 @@ Json Project::validate() const {
     return issues;
 }
 
-Document::Document(fs::path file) : path(std::move(file)), disk_(readText(path)), saved_(Json::parse(disk_)) {
+Document::Document(fs::path file,const std::function<void(Json&)>& loadAssets)
+    : path(std::move(file)), disk_(readText(path)), saved_(Json::parse(disk_)) {
+    if (loadAssets) loadAssets(saved_);
     data = saved_;
 }
 
@@ -356,6 +490,15 @@ std::vector<std::string> Document::selection() const {
 void Document::selectObject(std::string id) {
     selected = std::move(id);
     additionalSelected.clear();
+}
+
+bool Document::isEditorHidden(const std::string& id) const {
+    if (editorHidden.contains("scene") || editorHidden.contains(id)) return true;
+    const auto& nodes=data.at("objects");
+    for (const auto& hidden : editorHidden)
+        if (const auto* parent=findNode(nodes,hidden);
+            parent && parent->contains("children") && findNode(parent->at("children"),id)) return true;
+    return false;
 }
 
 void Document::retainExistingSelection() {
@@ -400,11 +543,22 @@ bool Document::redo() {
     return true;
 }
 
-void Document::save() {
-    if (!dirty()) return;
+void Document::save(const std::function<void(Json&)>& saveAssets) {
+    const bool sceneDirty=dirty();
+    if (!sceneDirty && !saveAssets) return;
     if (readText(path) != disk_) throw std::runtime_error("Scene was changed externally. Save a recovery copy before reopening.");
-    writeJson(path, data);
+    auto serialized=data;
+    if (saveAssets) saveAssets(serialized);
+    if (!sceneDirty) return;
+    writeJson(path, serialized);
     disk_ = readText(path);
     saved_ = data;
+}
+
+void Document::bindSavedFile(fs::path file) {
+    auto disk=readText(file);
+    path=std::move(file);
+    disk_=std::move(disk);
+    saved_=data;
 }
 }
