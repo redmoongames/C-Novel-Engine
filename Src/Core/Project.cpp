@@ -11,6 +11,7 @@
 #include "Core/SmartTile.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -1141,6 +1142,16 @@ void Document::change(const std::function<void(Json&)>& edit) {
     replace(std::move(updated));
 }
 
+Document Document::fork() const {
+    Document result;
+    result.path=path;
+    result.disk_=disk_;
+    result.saved_=saved_;
+    result.data=data;
+    result.editorLocked=editorLocked;
+    return result;
+}
+
 void Document::replace(Json updated,HistoryGroup group) {
     if (auto edit=prepareReplace(std::move(updated))) applyReplace(std::move(*edit),std::move(group));
 }
@@ -1152,11 +1163,20 @@ std::optional<Document::PreparedEdit> Document::prepareReplace(Json updated) con
 }
 
 void Document::applyReplace(PreparedEdit edit,HistoryGroup group) {
+    static std::atomic_uint64_t nextOperation{1};
+    const auto operation=group && group->operation?group->operation:nextOperation++;
+    if (group) group->operation=operation;
     reserveHistoryStep(false);
     dropHistory(redo_,redo_.size());
-    undo_.push_back({std::move(edit.backward),std::move(edit.forward),std::move(group)});
+    undo_.push_back({std::move(edit.backward),std::move(edit.forward),std::move(group),operation});
     data=std::move(edit.data);
     limitHistory();
+}
+
+std::uint64_t Document::historyOperation(bool redo) {
+    pruneHistory();
+    const auto& history=redo?redo_:undo_;
+    return history.empty()?0:history.back().operation;
 }
 
 Document::HistoryGroup Document::historyGroup(bool redo) {

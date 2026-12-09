@@ -128,8 +128,13 @@ void AssetFileHistory::createFile(const fs::path& directory,const fs::path& name
 
 bool AssetFileHistory::rename(const fs::path& path,const fs::path& name) {
     checkName(name);
+    return move(path,path.parent_path()/name);
+}
+
+bool AssetFileHistory::move(const fs::path& path,const fs::path& destination) {
+    checkName(destination.filename());
     checkEditPath(path);
-    const auto destination=path.parent_path()/name;
+    checkEditPath(destination);
     if (path==destination) return false;
     commit({{path,destination}});
     return true;

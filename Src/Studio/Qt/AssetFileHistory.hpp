@@ -13,6 +13,7 @@ public:
     void createFolder(const std::filesystem::path& directory,const std::filesystem::path& name);
     void createFile(const std::filesystem::path& directory,const std::filesystem::path& name,std::string_view contents);
     bool rename(const std::filesystem::path& path,const std::filesystem::path& name);
+    bool move(const std::filesystem::path& path,const std::filesystem::path& destination);
     bool erase(std::vector<std::filesystem::path> paths);
     bool drop(std::vector<std::filesystem::path> paths,const std::filesystem::path& directory);
     bool undo();

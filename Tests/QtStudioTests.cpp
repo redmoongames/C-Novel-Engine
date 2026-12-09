@@ -1620,7 +1620,10 @@ void deleteMapWithReferences(const fs::path& starter) {
 
     int sequence=0;
     const auto agent=[&](const Json& payload) {
-        const auto root=project.root()/".cnovels/QtAgent";
+        const auto bridge=project.root()/".cnovels/QtAgent";
+        const auto status=bridge/"studio.json";
+        require(QTest::qWaitFor([&]{ return fs::is_regular_file(status); },2000),"Studio must publish its Agent session");
+        const auto root=bridge/"Sessions"/cn::readJson(status).at("session").get<std::string>();
         const auto name="delete-test-"+std::to_string(++sequence)+".json";
         const auto reply=root/"Responses"/name;
         cn::writeJson(root/"Requests"/name,payload);
@@ -1632,6 +1635,16 @@ void deleteMapWithReferences(const fs::path& starter) {
         return agent({{"action","delete"},{"scene","interactions"},{"node","room"},{"confirm",plan.at("confirmation")}});
     };
     const auto document=[&](const char* id){ return agent({{"action","document"},{"scene",id}}).at("document"); };
+    {
+        QDialog modal(&studio);
+        modal.setModal(true);
+        modal.show();
+        require(QTest::qWaitFor([&]{ return QApplication::activeModalWidget()==&modal; },2000),
+                "The Agent busy test needs an active modal dialog");
+        const auto busy=agent({{"action","document"},{"scene","interactions"}});
+        require(busy.at("ok")==false && busy.at("code")=="studio.busy","Agent must report modal Studio instead of timing out");
+        modal.accept();
+    }
     const auto plan=preview();
     const auto& references=plan.at("references");
     const auto tracksDefault=[&](const char* file) {
@@ -2378,8 +2391,11 @@ void assetsAndDrafts(const fs::path& starter,const fs::path& font) {
         const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
         require(model->fileName(browser->rootIndex())=="Novels","Open Folder must navigate the Assets panel");
 
-        const auto request=agent/"Requests/add.json";
-        const auto response=agent/"Responses/add.json";
+        const auto bridgeStatus=agent/"studio.json";
+        require(QTest::qWaitFor([&]{ return fs::is_regular_file(bridgeStatus); },2000),"Studio must publish its Agent session");
+        const auto session=agent/"Sessions"/cn::readJson(bridgeStatus).at("session").get<std::string>();
+        const auto request=session/"Requests/add.json";
+        const auto response=session/"Responses/add.json";
         cn::writeJson(request,{{"action","add"},{"type","Group"},{"value","Draft Group"}});
         QElapsedTimer timer;
         timer.start();

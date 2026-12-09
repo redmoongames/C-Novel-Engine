@@ -18,6 +18,7 @@
 #include <QPushButton>
 #include <QSplitter>
 #include <QVBoxLayout>
+#include <QTextCursor>
 
 namespace cn::studio::qt {
 namespace {
@@ -29,6 +30,15 @@ void textAt(QGraphicsScene* scene,const std::string& value,const QRectF& rect) {
     label->setTextWidth(rect.width());
     label->setPos(rect.topLeft());
 }
+}
+
+void AssetEditor::replaceSource(const std::string& text) {
+    if (source()==text) return;
+    auto cursor=source_->textCursor();
+    cursor.beginEditBlock();
+    cursor.select(QTextCursor::Document);
+    cursor.insertText(QString::fromStdString(text));
+    cursor.endEditBlock();
 }
 
 AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs::path fallbackFont)

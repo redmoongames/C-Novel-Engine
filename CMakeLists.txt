@@ -160,7 +160,7 @@ add_custom_command(TARGET cnovels_player POST_BUILD
 if(BUILD_TESTING OR CNE_STUDIO)
   add_library(cne_studio_core STATIC
     Src/Studio/AssetStore.cpp Src/Studio/HierarchyEditing.cpp Src/Studio/InspectorEditing.cpp
-    Src/Studio/MapPlacement.cpp Src/Studio/PlaytestSnapshot.cpp Src/Studio/ProjectSaveJournal.cpp
+    Src/Studio/MapPlacement.cpp Src/Studio/PlaytestSnapshot.cpp Src/Studio/ProjectEditSession.cpp Src/Studio/ProjectSaveJournal.cpp
     Src/Studio/SceneEditing.cpp Src/Studio/WorkspaceLayout.cpp)
   target_link_libraries(cne_studio_core PUBLIC cne_world)
 endif()
@@ -231,6 +231,15 @@ if(BUILD_TESTING)
   set_tests_properties(cne_player_start cne_player_new_game cne_player_interactions PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software" TIMEOUT 20)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    if(TARGET cnovels_studio)
+      add_test(NAME cne_agent_workflow COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Tests/AgentWorkflow.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
+        "$<TARGET_FILE:cnovels_studio>" "$<TARGET_FILE:cnovels_player>"
+        "${cne_starter_project}" "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials" "${cne_interaction_demo}")
+      set_tests_properties(cne_agent_workflow PROPERTIES
+        ENVIRONMENT "CNOVELS_PREPARE=$<TARGET_FILE:cnovels_prepare>;QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
+        TIMEOUT 90)
+    endif()
     add_test(NAME cne_runtime_transactions COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/RuntimeTransactions.py" "$<TARGET_FILE:cnovels_player>"
       "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/CratesAndBarricades" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")

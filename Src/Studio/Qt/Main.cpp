@@ -68,7 +68,8 @@ int main(int argc, char** argv) {
         const auto project=parser.isSet("project")?parser.value("project"):QString{};
         result=cn::studio::qt::runStudio(application,settings,project,parser.value("scene"));
     } catch (const std::exception& error) {
-        QMessageBox::critical(nullptr,QObject::tr("C-Novel-Studio"),QString::fromUtf8(error.what()));
+        if (parser.isSet("project")) std::fprintf(stderr,"C-Novel-Studio: %s\n",error.what());
+        else QMessageBox::critical(nullptr,QObject::tr("C-Novel-Studio"),QString::fromUtf8(error.what()));
     }
     SDL_Quit();
     return result;

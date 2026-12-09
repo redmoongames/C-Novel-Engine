@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Studio/HierarchyEditing.hpp"
+#include "Studio/PlaytestSnapshot.hpp"
+#include "Studio/ProjectEditSession.hpp"
 #include "UI/ResponsiveUi.hpp"
 
 #include "World/Map2D.hpp"
@@ -19,6 +21,7 @@ class QFormLayout;
 class QLabel;
 class QLineEdit;
 class QFileSystemModel;
+class QLockFile;
 class QPlainTextEdit;
 class QMenu;
 class QListView;
@@ -84,8 +87,12 @@ private:
     void writeDraft();
     void clearDraft(const std::string& id);
     void pollAgent();
+    void closeAgentSession();
     Json agentState(bool running=true) const;
     Json agentRequest(const Json& request, const std::string& token);
+    Json agentSceneRequest(const Json& request,const std::string& scene,const std::string& id,const std::string& value);
+    Json agentProjectRequest(const std::string& action,const Json& request);
+    std::unique_ptr<QLockFile> lockSave() const;
     void resetWorkspace();
     void openScene(const std::string& id);
     void openAsset(const std::string& id);
@@ -182,10 +189,11 @@ private:
     void paintRoomMaterial(RoomCell point);
     void renameSceneObject(const std::string& id,const QString& name);
     void editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent);
-    Json deleteObjects(const std::vector<std::string>& ids,const std::string* agentConfirmation=nullptr);
+    Json deleteObjects(const std::vector<std::string>& ids,const std::string* agentConfirmation=nullptr,
+                       const std::string& scene={});
     bool editMapFile(const std::string& target,const std::string& path);
     Json applySceneObjectEdit(const std::function<SceneObjectEdit(const ReadScene&,const ReadReferenceIndex&)>& planEdit,
-                              bool mapFileEdit,const std::string* agentConfirmation=nullptr);
+                              bool mapFileEdit,const std::string* agentConfirmation=nullptr,const std::string& scene={});
     bool hasObjectClipboard() const;
     void selectNovelLayout(const std::string& novelMode={});
     bool reloadSceneView(SceneTab& entry,bool refreshPreview);
@@ -199,7 +207,7 @@ private:
     bool assetsHaveFocus() const;
     void refreshHistoryActions();
     void editHistory(bool redo);
-    void editSceneHistory(bool redo);
+    void editSceneHistory(bool redo,const std::string& id={});
     void trackLinkedHistory(const Document::HistoryGroup& group);
     std::set<std::string,std::less<>> scenesToSave(std::set<std::string,std::less<>> scenes) const;
     void saveLinkedScenes(const std::string& id);
@@ -221,6 +229,13 @@ private:
     void stopPreview();
     void clearPreview();
     void readCombatPreview();
+    Project capturePlaytest(const fs::path& destination,const std::optional<DetachedNovelPreview>& detached={});
+    static std::string playtestRevision(const Project& snapshot,const Json& preparation);
+    struct PreviewValidationError : std::runtime_error {
+        PreviewValidationError(std::string message,Json diagnostics)
+            : std::runtime_error(std::move(message)),issues(std::move(diagnostics)) {}
+        Json issues;
+    };
 
     template<class Action>
     void run(Action action) {
@@ -232,13 +247,14 @@ private:
     std::optional<Project> project_;
     std::unique_ptr<AssetFileHistory> assetHistory_;
     struct SceneTab {
-        Document document;
+        Document& document;
         MapCanvas* canvas;
         QStackedWidget* page;
         QTabWidget* uiPage=nullptr;
         std::vector<std::string> uiAssets;
         std::map<std::string,std::string,std::less<>> canvasAssets;
     };
+    ProjectEditSession editSession_;
     std::map<std::string,SceneTab> documents_;
     struct PendingProjectSave {
         struct Revision {
@@ -307,6 +323,9 @@ private:
     bool roomPlace_=false;
     QSpinBox* tileGid_;
     QTimer layoutSave_, draftSave_, agentPoll_;
+    std::unique_ptr<QLockFile> projectSessionLock_;
+    std::string agentSession_;
+    qint64 agentHeartbeat_=0;
     Json lastAgentState_;
     std::set<std::string> reportedMissingFiles_;
     QMenu* recent_;
@@ -315,6 +334,7 @@ private:
     QMenu* scenes_;
     QAction *save_, *undo_, *redo_, *play_, *stop_, *pause_, *playProject_, *closeTab_, *saveAll_;
     QProcess player_;
+    Json agentPreview_=nullptr;
     std::unique_ptr<QTemporaryDir> preview_;
     QTimer previewStopTimer_, combatPreviewTimer_;
     QAction* combatGuides_=nullptr;

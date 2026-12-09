@@ -132,3 +132,9 @@ if(BUILD_TESTING)
   set_tests_properties(cne_rooms_workflow PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 30)
 endif()
+set(agent_command_spec_path "${PROJECT_SOURCE_DIR}/Tools/AgentCommands.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${agent_command_spec_path}")
+file(READ "${agent_command_spec_path}" agent_command_spec)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/AgentCommands.hpp" CONTENT
+  "inline constexpr auto agentCommandSpec=R\"cnagent(@agent_command_spec@)cnagent\";\n" @ONLY)
+target_include_directories(cne_qt_studio_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

@@ -26,6 +26,8 @@ public:
     std::optional<SaveDraft> prepareSave() const;
     void markSaved(std::string content);
     std::string source() const;
+    const std::string& baseSource() const { return saved_; }
+    void replaceSource(const std::string& text);
     bool canUndo() const;
     bool canRedo() const;
     void history(bool redo);

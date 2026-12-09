@@ -3,12 +3,56 @@
 #include <iostream>
 #include <string_view>
 
+namespace {
+
+cn::fs::path argumentPath(std::string_view input) {
+    return cn::fs::path(std::u8string(input.begin(),input.end()));
+}
+
+cn::Json inspectProject(const cn::Project& project,std::string_view selected,std::string_view node,bool summary) {
+    auto result=cn::Json{{"ok",true},{"source","disk"},{"representation","normalized"},
+                         {"project",project.root().string()},{"manifest",project.data}};
+    if (summary) return result;
+    auto indexed=project;
+    indexed.indexMapAssets();
+    auto scenes=cn::Json::object();
+    auto issues=cn::Json::array();
+    const auto& declared=project.data.at("scenes");
+    if (!selected.empty() && !declared.contains(selected)) throw std::runtime_error("Unknown scene ID");
+    for (const auto& [id,path]:declared.items()) {
+        if (!selected.empty() && id!=selected) continue;
+        try {
+            auto document=indexed.readScene(id);
+            if (node.empty()) scenes[id]=std::move(document);
+            else if (const auto* object=cn::findNode(document.at("objects"),std::string(node))) result["node"]=*object;
+            else if (document.contains("editorFolders") && document.at("editorFolders").contains(node))
+                result["node"]=document.at("editorFolders").at(node);
+            else throw std::runtime_error("Unknown scene object or folder");
+        } catch (const std::exception& failure) {
+            issues.push_back({{"code","scene.inspect"},{"severity","error"},{"scene",id},{"path",path},{"message",failure.what()}});
+        }
+    }
+    if (node.empty()) result["scenes"]=std::move(scenes);
+    result["ok"]=issues.empty();
+    result["issues"]=std::move(issues);
+    return result;
+}
+
+}
+
 int main(int argc,char** argv) {
     cn::Json result;
     try {
-        if (argc!=2) throw std::runtime_error("Usage: cnovels_prepare <project directory or manifest>");
-        const std::string_view arg(argv[1]);
-        result=cn::prepareProject(cn::Project::open(cn::fs::path(std::u8string(arg.begin(),arg.end()))));
+        if (argc<2) throw std::runtime_error("Usage: cnovels_prepare <project directory or manifest>");
+        const std::string_view action(argv[1]);
+        if (action=="--init" && argc==5) {
+            const auto directory=cn::fs::absolute(argumentPath(argv[2]));
+            const auto project=cn::Project::create(directory.parent_path(),argv[3],directory.filename(),argumentPath(argv[4]));
+            result={{"ok",true},{"project",project.root().string()},{"manifest",project.manifest.string()}};
+        } else if (action=="--inspect" && argc==6) {
+            result=inspectProject(cn::Project::open(argumentPath(argv[2])),argv[3],argv[4],std::string_view(argv[5])=="summary");
+        } else if (argc==2) result=cn::prepareProject(cn::Project::open(argumentPath(action)));
+        else throw std::runtime_error("Invalid project preparation arguments");
     } catch (const std::exception& error) {
         const cn::Json issue={{"code","project.open"},{"severity","error"},{"path","project.cnproj"},
                               {"message",error.what()}};

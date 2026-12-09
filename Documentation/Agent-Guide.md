@@ -1,0 +1,56 @@
+# CLI для автоматизации Studio 0.2.1
+
+Используйте `Tools/cnovels` из репозитория или `C-Novel-Studio.app/Contents/Resources/Tools/cnovels` из сборки macOS. Запуск Studio принимает `--project` и `--scene`. В живых командах путь к манифесту определяет проект, а `--scene` задаёт цель независимо от выбранной вкладки. Открытие второй Studio для той же папки проекта завершается ошибкой.
+
+## Чтение и подготовка
+
+```sh
+Tools/cnovels init "$project" --name "Новая игра"
+Tools/cnovels inspect "$project" --summary
+Tools/cnovels inspect "$project" --scene startup --node camera
+Tools/cnovels inspect "$project" --raw --scene startup
+Tools/cnovels agent "$project" capabilities
+Tools/cnovels agent "$project" status
+Tools/cnovels agent "$project" document --scene startup --node camera
+```
+
+`inspect` использует загрузчик проекта C++. При ошибке одной сцены ответ содержит её диагностику и данные остальных сцен. `--raw` показывает исходный авторский JSON. `document` читает черновик открытой сцены или загрузит сохранённую сцену без смены вкладки. Из исходников при первом запросе CLI может собрать `cnovels_prepare`. Готовый бинарник можно указать через `CNOVELS_PREPARE`.
+
+## Совместные правки
+
+Берите `revision` из `document` и передавайте её вместе с запросом. Например, команда ниже меняет только ширину камеры.
+
+```sh
+Tools/cnovels agent "$project" set-field --scene startup --node camera \
+  --revision "$revision" --json '{"component":"camera","field":"width","value":512}'
+```
+
+Для полной замены компонента и пакета правок ревизия обязательна. Пакет для нескольких сцен принимает объект с `revisions` и `operations`. `revisions` связывает каждый ID сцены с прочитанной ревизией. В операции поле `scene` при необходимости переопределяет `--scene`, а `value` содержит её данные. Пакет применяется после проверки всех операций. Две несохранённые правки одного файла карты останавливаются с `document.shared_map_conflict`.
+
+Результат правки содержит `operation`. Передайте его в `undo --operation` или `redo --operation`. При более поздней записи в истории команда вернёт конфликт. Для добавления передайте явный `parent` или `map` в JSON. Позиция, возвращаемая `move`, уже учитывает привязку к сетке. `rename` меняет подпись редактора. Исходное игровое имя доступно в `name`.
+
+## Таймауты и состояние
+
+При таймауте сохраните `session` и `requestId` из ответа. Передача той же команды с обоими идентификаторами возвращает записанный результат или ждёт завершения. Изменённые аргументы с тем же ID вернут конфликт. Результат можно запросить из старого сеанса, пока его данные хранятся в `.cnovels/QtAgent/Sessions`.
+
+```sh
+Tools/cnovels agent "$project" result --session "$session" --request-id "$request"
+```
+
+`requestState` различает `queued`, `processing`, `completed`, `not_executed`, `unknown` и `not_found`. После аварии со статусом `unknown` проверьте документ или сохранённый результат перед новой правкой. Поле `studio.phase` показывает доступность Studio. Модальное окно возвращает `studio.busy`.
+
+## Ассеты, сохранение и проверки
+
+- `asset` читает текст и ревизию. `edit-asset` принимает `path` и `text`, меняет черновик редактора и добавляет шаг в его историю. Передавайте большие данные через `--json-file` или `--json-file -` из stdin.
+- `save --plan` показывает затронутые сцены и файлы и возвращает `confirmation`. Передайте этот токен в `save --confirm` для записи проверенного состава. JSON `{"scope":"project"}` включает все изменённые сцены и текстовые ассеты. Используйте тот же scope для плана и записи.
+- `references` ищет входящие ссылки. `replace-map` планирует смену карты в сцене. `move-asset` использует пару `from` и `to` и запрашивает подтверждение плана. Автоматический перенос связанных карт использует устойчивый `mapAssetId`. Если обнаружены ссылки, которые требуют переписывания, план сообщает `canMove: false`.
+- `agent … validate` проверяет снимок с черновиками. `validate` верхнего уровня проверяет сохранённый проект. `agent … play` возвращает ID предпросмотра, ревизию снимка и начальную фазу. Дальнейшие фазы и состояние Player доступны через `status`.
+
+```sh
+Tools/cnovels play "$project" --scene startup --input activate:start-playing \
+  --seed 7 --ticks 60 --expect-scene startup
+Tools/cnovels validate "$project"
+Tools/cnovels build "$project" --platform macos
+```
+
+Автономный `play` запускает сохранённый проект со временным профилем. Повторяйте `--input` для последовательности действий. `--state` сохраняет JSON, `--shot` сохраняет кадр BMP. Из исходников при необходимости укажите готовый Player через `--player`.

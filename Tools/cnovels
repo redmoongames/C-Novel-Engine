@@ -31,14 +31,21 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def write(path, data):
+def write(path, data, *, exclusive=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         temp = Path(handle.name)
         json.dump(data, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
     try:
-        os.replace(temp, path)
+        if exclusive:
+            try:
+                os.link(temp, path)
+            except FileExistsError:
+                return False
+        else:
+            os.replace(temp, path)
+        return True
     finally:
         temp.unlink(missing_ok=True)
 
@@ -533,6 +540,18 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
             if isinstance(follow, dict) and (not has_camera(node) or not isinstance(follow.get("target", ""), str)
                                             or type(follow.get("enabled", True)) is not bool):
                 issues.append({"path": scene, "message": f"{key} has invalid Follow Object settings"})
+            if "crtScanlines" in node:
+                scanlines = node["crtScanlines"]
+                if not has_camera(node):
+                    issues.append({"path": scene, "message": f"{key} CRT Scanlines requires a Camera"})
+                elif not isinstance(scanlines, dict) or type(scanlines.get("enabled", True)) is not bool:
+                    issues.append({"path": scene, "message": f"{key} CRT Scanlines has invalid settings"})
+                else:
+                    for field, minimum, maximum in (("pitch", 2, 80), ("thickness", .5, 80), ("opacity", 0, 100),
+                                                    ("softness", 0, 40), ("offset", 0, 79.5)):
+                        if field in scanlines and (type(scanlines[field]) not in (int, float)
+                                                   or not minimum <= scanlines[field] <= maximum):
+                            issues.append({"path": scene, "message": f"{key} CRT Scanlines has an invalid {field}"})
             movement = node.get("movement")
             if isinstance(movement, dict):
                 speed = movement.get("speed", 86)
@@ -779,6 +798,91 @@ def validate_for_tools(project_file, root, manifest, *, native_tool=None, depend
     return issues
 
 
+def project_tool(*arguments):
+    executable=preparation_tool()
+    result=subprocess.run([executable,*arguments],capture_output=True,text=True,encoding="utf-8")
+    try:
+        payload=json.loads(result.stdout)
+        if not isinstance(payload.get("ok"),bool) or result.returncode != (0 if payload["ok"] else 1):
+            raise ValueError("Inconsistent project tool result")
+        return payload
+    except (AttributeError,ValueError) as error:
+        raise RuntimeError(f"Invalid response from {executable}: {result.stderr.strip()}") from error
+
+
+def inspect_project(args):
+    if args.node and not args.scene or args.summary and (args.scene or args.node):
+        raise ValueError("Use --node with --scene, or --summary on its own")
+    manifest=project_file_path(args.project)
+    if not args.raw:
+        mode="summary" if args.summary else "scenes"
+        return project_tool("--inspect",manifest,args.scene,args.node,mode)
+    root,config=project(manifest)
+    result={"ok":True,"source":"disk","representation":"raw","project":str(root),"manifest":config}
+    if args.summary:
+        return result
+    declared=config["scenes"]
+    if args.scene and args.scene not in declared:
+        raise ValueError(f"Unknown scene: {args.scene}")
+    scenes={key:read(within(root,path)) for key,path in declared.items() if not args.scene or args.scene==key}
+    if not args.node:
+        return {**result,"scenes":scenes}
+    def find(nodes):
+        for node in nodes:
+            if node["id"]==args.node:
+                return node
+            child=find(node.get("children",[]))
+            if child is not None:
+                return child
+        return None
+    scene=scenes[args.scene]
+    target=find(scene["objects"]) or scene.get("editorFolders",{}).get(args.node)
+    if target is None:
+        raise ValueError(f"Unknown scene target: {args.node}")
+    return {**result,"node":target}
+
+
+def play_project(args):
+    executable=Path(args.player).expanduser().resolve() if args.player else bundled_player()
+    if not executable:
+        suffix=".exe" if NATIVE=="windows" else ""
+        executable=ENGINE/"Output"/"Build"/"Release"/"Bin"/("cnovels_player"+suffix)
+    if not executable.is_file():
+        raise ValueError("Build cnovels_player or pass the path via --player")
+    if not 0 < args.timeout <= 3600 or args.frames<1:
+        raise ValueError("Use a positive timeout and frame count")
+    environment=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
+    with tempfile.TemporaryDirectory(prefix="cnovels-play-") as folder:
+        temporary=Path(folder)
+        state=Path(args.state).expanduser().resolve() if args.state else temporary/"state.json"
+        captured=temporary/"state.json"
+        command=[executable,"--project",project_file_path(args.project),"--state",captured,
+                 "--save",temporary/"autosave.json","--frames",str(args.frames),"--seed",str(args.seed)]
+        for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),
+                           ("--novel-entry",args.novel_entry),("--expect-scene",args.expect_scene),
+                           ("--ticks",args.ticks),("--font",args.font)):
+            if value is not None:
+                command.extend((name,str(value)))
+        for instruction in args.input:
+            command.extend(("--input",instruction))
+        if args.shot:
+            command.extend(("--shot",str(Path(args.shot).expanduser().resolve())))
+        try:
+            run_result=subprocess.run(command,env=environment,capture_output=True,text=True,timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            return {"ok":False,"code":"player.timeout","error":"Player exceeded the timeout"}
+        if run_result.returncode:
+            return {"ok":False,"code":"player.failed","error":run_result.stderr.strip()[-4000:],
+                    "exitCode":run_result.returncode}
+        payload=read(captured)
+        if args.state:
+            write(state,payload)
+        result={"ok":True,"source":"disk","seed":args.seed,"state":payload}
+        if args.shot:
+            result["shot"]=str(Path(args.shot).expanduser().resolve())
+        return result
+
+
 def run(argv, log=None, env=None, cwd=None, timeout=None):
     if log is None:
         subprocess.run(argv, check=True, env=env, cwd=cwd, timeout=timeout)
@@ -1012,8 +1116,10 @@ def build_project(args):
     editor_artifact = None
     smoke = None
     inputs = {}
+    build_id=uuid.uuid4().hex
     def status(phase, **data):
-        write(state,{"phase":phase,"platform":args.platform,"config":args.config,"log":str(log),**inputs,**data})
+        write(state,{"phase":phase,"id":build_id,"project":str(project_file),"platform":args.platform,
+                     "config":args.config,"log":str(log),**inputs,**data})
     def reject(issues):
         status("failed", issues=issues)
         return {"ok":False, "issues":issues, "log":str(log)}
@@ -1137,7 +1243,7 @@ def build_project(args):
         if editor_artifact:
             packages["editorArtifact"] = str(editor_artifact)
         status("complete",**packages)
-        return {"ok":True,**packages,"log":str(log),"architecture":arch}
+        return {"ok":True,**packages,"id":build_id,"log":str(log),"architecture":arch}
     except Exception as error:
         status("failed",message=str(error))
         raise RuntimeError(f"{error}. See {log}") from error
@@ -1228,6 +1334,7 @@ def studio(args):
             tools = resources/"Tools"
             tools.mkdir(exist_ok=True)
             shutil.copy2(Path(__file__).resolve(), tools/"cnovels")
+            shutil.copy2(Path(__file__).resolve().with_name("AgentCommands.json"), tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
             kit_player = kit/"Contents"/"MacOS"/"cnovels_player"
@@ -1259,31 +1366,140 @@ def studio(args):
     return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
 
 
+@cache
+def agent_protocol():
+    return read(Path(__file__).resolve().with_name("AgentCommands.json"))
+
+
+def agent_identifier(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+        raise ValueError(f"{label} must contain 32 lowercase hexadecimal digits")
+    return value
+
+
+def studio_state(directory, manifest):
+    path = directory/"studio.json"
+    try:
+        state = read(path)
+    except FileNotFoundError:
+        return None
+    if Path(state["project"]).resolve() != manifest:
+        return None
+    if state.get("schema") != agent_protocol()["protocol"]:
+        return {**state, "running": False, "phase": "incompatible"}
+    if not state["running"]:
+        return state
+    age = time.time() - state["heartbeatMs"]/1000
+    dead = os.name == "nt" and age > 30
+    if os.name == "posix":
+        try:
+            pid = state["pid"]
+            if not isinstance(pid, int) or pid <= 0:
+                raise ValueError("Invalid Studio PID")
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            dead = True
+        except PermissionError:
+            pass
+    if dead:
+        return {**state, "running": False, "phase": "disconnected"}
+    if age > 5:
+        return {**state, "phase": "unresponsive"}
+    return state
+
+
+def agent_result(session_dir, session, key, *, running):
+    name = key+".json"
+    response = session_dir/"Responses"/name
+    if response.is_file():
+        return read(response)
+    queued = (session_dir/"Requests"/name).exists()
+    processing = (session_dir/"Processing"/name).exists()
+    if response.is_file():
+        return read(response)
+    if processing:
+        state = "processing" if running else "unknown"
+    elif queued:
+        state = "queued" if running else "not_executed"
+    elif (session_dir/"Records"/name).exists():
+        state = "unknown"
+    else:
+        state = "not_found"
+    return {"ok": state in ("queued", "processing"), "requestState": state, "session": session, "requestId": key}
+
+
 def agent(args):
-    root,_=project(args.project)
-    project_state=root/".cnovels"
+    if args.action=="capabilities":
+        return {"ok":True,**agent_protocol()}
+    manifest=project_file_path(args.project)
+    if not manifest.is_file():
+        return {"ok":False,"code":"project.not_found","error":f"Cannot find {manifest}"}
+    project_state=manifest.parent/".cnovels"
     directory=project_state/"QtAgent"
+    state=studio_state(directory,manifest)
+    running=state is not None and state["running"]
     if args.action=="status":
         player=project_state/"QtPlaytest"/"player.json"
-        return {"ok":True,"studio":read(directory/"studio.json") if (directory/"studio.json").exists() else None,
-                "build":read(project_state/"build.json") if (project_state/"build.json").exists() else None,
-                "player":read(player) if player.exists() else None}
-    state = read(directory/"studio.json")
-    if not state.get("running"):
-        raise ValueError("Open the project in Studio first")
-    key=uuid.uuid4().hex
-    write(directory/"Requests"/(key+".json"),{"action":args.action,"scene":args.scene,"node":args.node,
-            "value":args.value,"type":args.type,"confirm":args.confirm})
-    response=directory/"Responses"/(key+".json")
+        build=project_state/"build.json"
+        latest_build=read(build) if build.is_file() else None
+        if latest_build and latest_build.get("project")!=str(manifest):
+            latest_build=None
+        return {"ok":True,"studio":state,
+                "build":latest_build,
+                "player":read(player) if running and state.get("gameRunning") and player.exists() else None}
+    if args.action=="result":
+        session=agent_identifier(args.session or (state or {}).get("session"), "Session ID")
+        key=agent_identifier(args.request_id, "Request ID")
+        session_dir=directory/"Sessions"/session
+        metadata=session_dir/"session.json"
+        if not metadata.is_file() or Path(read(metadata)["project"]).resolve()!=manifest:
+            return {"ok":False,"code":"studio.session_not_found","error":"No such session for this project"}
+        return agent_result(session_dir,session,key,running=running and state["session"]==session)
+    if not running:
+        code="studio.incompatible" if state and state.get("phase")=="incompatible" else "studio.offline"
+        return {"ok":False,"code":code,"error":"Open the requested project in a compatible Studio"}
+    session=agent_identifier(state["session"], "Session ID")
+    if args.session and args.session!=session:
+        return {"ok":False,"code":"studio.session_changed","error":"The requested Studio session is no longer active"}
+    if args.request_id and not args.session:
+        raise ValueError("--request-id for a live command requires --session")
+    if not 0 <= args.timeout <= 3600:
+        raise ValueError("--timeout must be between 0 and 3600 seconds")
+    if args.operation<0:
+        raise ValueError("--operation must be a nonnegative ID")
+    key=agent_identifier(args.request_id,"Request ID") if args.request_id else uuid.uuid4().hex
+    session_dir=directory/"Sessions"/session
+    name=key+".json"
+    request={"action":args.action,"scene":args.scene,"node":args.node,
+             "value":args.value,"type":args.type,"confirm":args.confirm,
+             "revision":args.revision,"operation":args.operation,"plan":args.plan}
+    if args.json_file:
+        request["data"]=json.load(sys.stdin) if args.json_file=="-" else read(Path(args.json_file).expanduser())
+    elif args.json is not None:
+        request["data"]=json.loads(args.json)
+    record=session_dir/"Records"/name
+    if not write(record,request,exclusive=True) and read(record)!=request:
+        return {"ok":False,"code":"request.id_conflict","error":"The request ID already has different arguments"}
+    current=agent_result(session_dir,session,key,running=True)
+    if current["requestState"]=="completed":
+        return current
+    if current["requestState"]!="processing":
+        pending=session_dir/"Requests"/name
+        pending.parent.mkdir(parents=True,exist_ok=True)
+        try:
+            os.link(record,pending)
+        except FileExistsError:
+            pass
     deadline=time.monotonic()+args.timeout
-    while time.monotonic()<deadline:
-        if response.is_file():
-            result=read(response)
-            response.unlink()
-            return result
-        time.sleep(0.1)
-    (directory/"Requests"/(key+".json")).unlink(missing_ok=True)
-    raise ValueError("Studio did not respond before the timeout")
+    while True:
+        current=agent_result(session_dir,session,key,running=True)
+        if current["requestState"]=="completed":
+            return current
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            return {**current,"ok":False,"code":"request.timeout",
+                    "error":"Studio has not returned a result yet. Query it with agent result."}
+        time.sleep(min(0.1,remaining))
 
 
 def migrate_hierarchy(args):
@@ -1497,13 +1713,37 @@ def migrate_maps(args):
     return {**report, "output": str(destination / "project.cnproj")}
 
 
+class UsageError(ValueError):
+    pass
+
+
+class CommandParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(message)
+
+
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
+    parser=CommandParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
-    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps"):
+    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","init","play"):
         sub=commands.add_parser(name)
         sub.add_argument("project")
+    inspect=commands.choices["inspect"]
+    inspect.add_argument("--scene",default="")
+    inspect.add_argument("--node",default="")
+    inspect.add_argument("--summary",action="store_true")
+    inspect.add_argument("--raw",action="store_true",help="read the original authoring JSON")
+    commands.choices["init"].add_argument("--name",required=True)
+    commands.choices["init"].add_argument("--template",type=Path)
+    play=commands.choices["play"]
+    for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot"):
+        play.add_argument("--"+option)
+    play.add_argument("--input",action="append",default=[])
+    play.add_argument("--frames",type=int,default=1)
+    play.add_argument("--seed",type=int,default=0)
+    play.add_argument("--ticks",type=int)
+    play.add_argument("--timeout",type=float,default=20)
     for name in ("build","studio"):
         sub=commands.choices[name] if name=="build" else commands.add_parser(name)
         sub.add_argument("--config",default="Release",choices=["Debug","Release"])
@@ -1519,7 +1759,7 @@ def main():
     build.add_argument("--arch")
     build.add_argument("--version")
     live=commands.choices["agent"]
-    live.add_argument("action",choices=["status","open","document","select","add","delete","move","convert-object","set-snap-to-grid","set-object-component","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
+    live.add_argument("action",choices=agent_protocol()["commands"])
     live.add_argument("--studio",choices=["qt"],help=argparse.SUPPRESS)
     live.add_argument("--scene",default="")
     live.add_argument("--node",default="")
@@ -1527,30 +1767,39 @@ def main():
     live.add_argument("--value",default="")
     live.add_argument("--confirm",default="",help="apply the deletion plan with this confirmation token")
     live.add_argument("--timeout",type=float,default=10)
+    live.add_argument("--session",help="require a specific Studio session")
+    live.add_argument("--request-id",help="query or retry a request in the specified session")
+    live.add_argument("--revision",default="",help="require a draft revision returned by document")
+    live.add_argument("--operation",type=int,default=0,help="require a specific undo or redo operation")
+    data=live.add_mutually_exclusive_group()
+    data.add_argument("--json",help="typed JSON arguments for the selected command")
+    data.add_argument("--json-file",help="read JSON arguments from a file or from stdin with -")
+    live.add_argument("--plan",action="store_true",help="preview a save without writing")
     args=parser.parse_args()
     if args.command=="studio":
         if NATIVE!="macos": raise ValueError("Studio packaging is currently available on macOS")
         return studio(args)
     if args.command=="build": return build_project(args)
     if args.command=="agent": return agent(args)
+    if args.command=="inspect": return inspect_project(args)
+    if args.command=="play": return play_project(args)
+    if args.command=="init":
+        default=ENGINE/"Starter" if (ENGINE/"Starter").is_dir() else ENGINE/"Templates"/"Starter"
+        return project_tool("--init",Path(args.project).expanduser().resolve(),args.name,(args.template or default).resolve())
     if args.command=="migrate-hierarchy": return migrate_hierarchy(args)
     if args.command=="migrate-maps": return migrate_maps(args)
     root,manifest=project(args.project)
     if args.command=="validate":
         issues=validate_for_tools(project_file_path(args.project),root,manifest)
         return {"ok":not issues,"issues":issues}
-    map_resources = MapResourceCatalog(root)
-    duplicate = next(map_resources.duplicates(), None)
-    if duplicate is not None:
-        raise ValueError(duplicate["message"])
-    return {"ok":True,"project":str(root),"manifest":manifest,
-            "scenes":{key:read_scene(root,file,map_resources=map_resources) for key,file in manifest["scenes"].items()}}
 
 
 if __name__=="__main__":
     try:
         result=main()
+    except UsageError as exc:
+        result={"ok":False,"code":"cli.usage","error":str(exc)}
     except Exception as exc:
-        result={"ok":False,"error":str(exc)}
+        result={"ok":False,"code":"cli.failed","error":str(exc)}
     print(json.dumps(result,ensure_ascii=False,indent=2))
     sys.exit(0 if result.get("ok") else 1)

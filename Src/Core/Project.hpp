@@ -101,6 +101,7 @@ struct Document {
         bool applied=true;
         bool saved=false;
         bool retained=true;
+        std::uint64_t operation=0;
     };
     using HistoryGroup = std::shared_ptr<LinkedScenes>;
     struct PreparedEdit {
@@ -123,11 +124,13 @@ struct Document {
     const Json& savedData() const { return saved_; }
 
     bool dirty() const;
+    Document fork() const;
     void change(const std::function<void(Json&)>& edit);
     void replace(Json updated,HistoryGroup group={});
     std::optional<PreparedEdit> prepareReplace(Json updated) const;
     void applyReplace(PreparedEdit edit,HistoryGroup group={});
     HistoryGroup historyGroup(bool redo);
+    std::uint64_t historyOperation(bool redo);
     bool hasGroupedHistory() const;
     void reserveHistoryStep(bool redo);
     std::optional<Json> previewHistoryStep(bool redo);
@@ -140,9 +143,11 @@ struct Document {
     void bindSavedFile(fs::path file);
 
 private:
+    Document()=default;
     struct HistoryEntry {
         std::string backward,forward;
         HistoryGroup group;
+        std::uint64_t operation;
     };
     void pruneHistory();
     void limitHistory();
