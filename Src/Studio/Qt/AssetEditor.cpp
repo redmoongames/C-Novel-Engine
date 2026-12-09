@@ -2,6 +2,7 @@
 
 #include "AI/LuaBehavior.hpp"
 #include "Core/Interface.hpp"
+#include "Core/Novel.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 
 #include <QGraphicsScene>
@@ -11,19 +12,12 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSplitter>
+#include <QStringList>
 #include <QVBoxLayout>
 
 namespace cn::studio::qt {
 namespace {
 QString string(const std::string& value) { return QString::fromStdString(value); }
-
-const Json& firstNovelBlock(const Json& story) {
-    if (!story.contains("blocks")) return story;
-    const auto& blocks=story.at("blocks");
-    for (const auto& [id,block] : blocks.items())
-        if (!block.at("lines").is_array()) throw std::runtime_error(id+": lines must be an array");
-    return blocks.at(story.at("entry").get<std::string>());
-}
 
 void textAt(QGraphicsScene* scene,const std::string& value,const QRectF& rect) {
     auto* label=scene->addText(string(value));
@@ -77,13 +71,17 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
 
     preview_=new QGraphicsScene(0,0,480,270,this);
     auto* render=new QPushButton(tr("Обновить предпросмотр"),this);
+    auto* play=new QPushButton(tr("Запустить с метки…"),this);
+    play->setObjectName("playNovelFromLabel");
     auto* view=new QGraphicsView(preview_,this);
     auto* split=new QSplitter(Qt::Vertical,this);
     split->addWidget(source_);
     split->addWidget(view);
     layout->addWidget(render);
+    layout->addWidget(play);
     layout->addWidget(split,1);
     connect(render,&QPushButton::clicked,this,[this]{ preview(); });
+    connect(play,&QPushButton::clicked,this,[this]{ if (playNovel) playNovel(); });
     preview();
 }
 
@@ -109,8 +107,9 @@ void AssetEditor::save() {
     if (readText(path)!=saved_) throw std::runtime_error("Asset was changed externally: "+path.string());
     const auto data=source_->toPlainText().toUtf8();
     if (path.extension()==".novel") {
-        const auto script=Json::parse(data.constData());
-        if (!firstNovelBlock(script).at("lines").is_array()) throw std::runtime_error("Novel lines must be an array");
+        const std::string_view text(data.constData(),data.size());
+        if (isTextNovel(text)) compileNovel(text,path);
+        else readLegacyNovel(text);
     } else if (path.extension()==".prefab") {
         const auto prefab=Json::parse(data.constData());
         if (prefab.value("schema",0)!=1 || prefab.at("object").value("type",std::string{})!="Object")
@@ -136,9 +135,17 @@ void AssetEditor::preview() {
 }
 
 void AssetEditor::drawNovel() {
-    const auto story=Json::parse(source_->toPlainText().toStdString());
-    const auto& lines=firstNovelBlock(story).at("lines");
-    if (!lines.is_array()) throw std::runtime_error("Novel lines must be an array");
+    const auto text=source();
+    if (isTextNovel(text)) {
+        const auto program=compileNovel(text,path);
+        QStringList labels;
+        for (const auto& label:program.labels) labels << string(label);
+        textAt(preview_,tr("Метки: %1").arg(labels.join(", ")).toStdString(),QRectF(8,8,464,254));
+        return;
+    }
+    const auto story=readLegacyNovel(text);
+    const auto& block=story.contains("blocks")?story.at("blocks").at(story.at("entry").get<std::string>()):story;
+    const auto& lines=block.at("lines");
     if (lines.empty()) return;
     const auto& line=lines.front();
     const auto artwork=line.value("artwork",std::string{});

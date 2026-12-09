@@ -1,0 +1,42 @@
+# Один сценарий для пролога, разговора и эфира.
+character alpina "Альпина"
+character hoshi "Хоши"
+character radio_operator "Альпина · Рация"
+image waiting_room "Assets/Art/Medical/room.png"
+image alpina_neutral "Assets/Art/Medical/alpina.png"
+image alpina_relieved "Assets/Art/Medical/alpina-relieved.png"
+image hoshi_neutral "Assets/Art/Medical/hoshi.png"
+
+label prologue:
+    scene waiting_room
+    show alpina_neutral at left
+    show hoshi_neutral at right
+    "До рассвета в медблоке горела одна лампа."
+    alpina "Я встречу тебя у двери. Возьми рацию."
+    hoshi "Хорошо. Проверю, есть ли связь в коридоре."
+    load_scene "medical-ward"
+
+label medical_dialogue:
+    show alpina_neutral at left
+    if game.medical_door_open:
+        alpina "Дверь уже открыта. Проходи."
+        return
+    alpina "Мне открыть медблок?"
+    menu:
+        "Да, открой.":
+            set game.medical_door_open = true
+            show alpina_relieved at left
+            alpina "Готово. Если потеряешься, вызови меня по рации."
+        "Пока нет.":
+            alpina "Тогда встречаемся здесь. Я буду на связи."
+    return
+
+label medical_radio:
+    set scene.radio_used = true
+    voice "Assets/Audio/medical-radio.wav"
+    radio_operator "Медблок на связи."
+    if game.medical_door_open:
+        radio_operator "Дверь уже открыта, можешь проходить." for 2.5
+    else:
+        radio_operator "Дверь закрыта. Подойди ко мне, я открою." for 2.5
+    return

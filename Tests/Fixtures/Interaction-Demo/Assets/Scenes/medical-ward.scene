@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "id": "medical-ward",
+  "name": "Медблок · Коридор",
+  "variables": { "radio_used": false },
+  "objects": [
+    {
+      "id": "top-down",
+      "name": "Top Down Mechanic",
+      "type": "TopDownMechanic",
+      "tileSize": 16,
+      "children": [
+        { "id": "camera", "name": "Камера", "type": "Camera", "x": 240, "y": 135, "width": 480, "height": 270, "follow": false },
+        { "id": "player", "name": "Игрок", "type": "Player", "x": 196, "y": 139 },
+        {
+          "id": "map",
+          "name": "Коридор",
+          "type": "Map2D",
+          "asset": "Assets/Maps/interaction-room.map",
+          "ambient": "#888697"
+        },
+        {
+          "id": "map-items",
+          "name": "Map Items",
+          "type": "MapItems",
+          "children": [
+            {
+              "id": "operator",
+              "name": "Альпина",
+              "type": "Interaction2D",
+              "x": 176, "y": 126, "width": 14, "height": 14,
+              "on_interaction": [{ "type": "start_novel", "target": "medical-conversation" }]
+            },
+            {
+              "id": "medical-handset",
+              "name": "Рация",
+              "type": "Interaction2D",
+              "x": 210, "y": 126, "width": 14, "height": 14,
+              "on_interaction": [{ "type": "start_novel", "target": "medical-broadcast" }]
+            },
+            {
+              "id": "medical-door",
+              "name": "Дверь медблока",
+              "type": "Door2D",
+              "x": 240, "y": 112, "widthCells": 3, "axis": "vertical",
+              "openWhen": { "scope": "game", "name": "medical_door_open" }
+            },
+            {
+              "id": "warm-light",
+              "name": "Лампа",
+              "type": "Light2D",
+              "x": 201, "y": 96, "radius": 100, "color": "#FFD99B", "softness": 3
+            }
+          ]
+        }
+      ]
+    },
+    { "id": "hud", "type": "Interface", "name": "Подсказки", "asset": "Assets/UI/medical-hud.rml" },
+    {
+      "id": "medical-conversation",
+      "name": "Разговор с Альпиной",
+      "type": "VisualNovel",
+      "asset": "Assets/Novels/medical.novel",
+      "entry": "medical_dialogue",
+      "layout": "Assets/UI/medical-view.ui",
+      "mode": "modal"
+    },
+    {
+      "id": "medical-broadcast",
+      "name": "Эфир",
+      "type": "VisualNovel",
+      "asset": "Assets/Novels/medical.novel",
+      "entry": "medical_radio",
+      "layout": "Assets/UI/medical-view.ui",
+      "mode": "overlay"
+    }
+  ]
+}

@@ -20,6 +20,7 @@ NATIVE = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(platfor
 STUDIO_NAME = "C-Novel-Studio"
 APP = f"{STUDIO_NAME}.app"
 STUDIO_VERSION = (ENGINE / "VERSION").read_text(encoding="ascii").strip()
+MAP_INSTANCE_FIELDS = {"name", "enabled", "tag", "layer", "editorName", "editorIcon", "gridColor", "gridWidth", "spawnPoints"}
 
 
 def read(path):
@@ -55,29 +56,161 @@ def within(root, filename):
     return location
 
 
+def read_map_resource(root, entry):
+    hint = entry["mapFile"]
+
+    def read_map(path, label):
+        data = read(path)
+        if data.get("format") != "cnovels-map" or data.get("schema") != 2 or data["object"].get("type") != "Map2D":
+            raise ValueError(f"Invalid Map 2D file: {label}")
+        if "assetId" in data and (not isinstance(data["assetId"], str) or not data["assetId"]):
+            raise ValueError(f"Invalid Map 2D asset ID: {label}")
+        return data
+
+    path = within(root, hint)
+    if "mapAssetId" not in entry:
+        return hint, read_map(path, hint)
+    asset_id = entry["mapAssetId"]
+    if not isinstance(asset_id, str) or not asset_id:
+        raise ValueError(f"Invalid Map 2D asset ID in reference: {hint}")
+    assets = within(root, "Assets")
+    if not path.is_relative_to(assets):
+        raise ValueError(f"Map 2D asset is outside Assets: {hint}")
+
+    def matching_map(candidate, label):
+        try:
+            data = read_map(candidate, label)
+            if data.get("assetId") == asset_id:
+                return label, data
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return None
+
+    match = matching_map(path, hint)
+    if match:
+        return match
+    for candidate in (root / "Assets").rglob("*.map"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        label = candidate.relative_to(root).as_posix()
+        found = matching_map(within(root, label), label)
+        if found:
+            if match:
+                raise ValueError(f"Ambiguous Map 2D asset ID: {asset_id}")
+            match = found
+    if not match:
+        raise ValueError(f"Missing Map 2D asset ID: {asset_id} (last path: {hint})")
+    return match
+
+
+def project_map_objects(resource, instance, scene_id, scoped):
+    obj = resource["object"]
+    original, instance_id = obj["id"], instance["id"]
+    prefix = f"@map:{len(instance_id.encode('utf-8'))}:{instance_id}:"
+    aliases = instance.get("mapObjectAliases", {})
+    if not isinstance(aliases, dict) or not all(isinstance(item, str) for item in aliases.values()):
+        raise ValueError(f"Invalid Map 2D object aliases on {instance_id}")
+    remap, used = {original: instance_id}, {instance_id}
+
+    def objects(node):
+        yield node
+        for child in node.get("children", []):
+            yield from objects(child)
+
+    def record(local):
+        projected = aliases.get(local, prefix + local) if scoped else local
+        if not local or local in remap or projected in used:
+            raise ValueError(f"Duplicate or empty Map 2D object ID: {local}")
+        remap[local] = projected
+        used.add(projected)
+
+    nodes = list(objects(obj))
+    folders = {key: folder for key, folder in resource.get("editorFolders", {}).items() if folder["owner"] == original}
+    for child in nodes[1:]:
+        record(child["id"])
+    for key in folders:
+        record(key)
+
+    link_actions = {"start_novel", "toggle_light", "play_audio", "stop_audio", "set_audio_enabled"}
+    for node in nodes:
+        node["id"] = remap[node["id"]]
+        for field in ("on_interaction", "on_enter"):
+            for action in node.get(field, []):
+                if not isinstance(action, dict):
+                    continue
+                if action.get("type") in link_actions and action.get("target") in remap:
+                    action["target"] = remap[action["target"]]
+                if (action.get("type") == "load_scene" and scene_id and action.get("target") == scene_id
+                        and action.get("map") == original):
+                    action["map"] = instance_id
+        for field in ("novel", "mainCamera"):
+            if isinstance(node.get(field), str) and node[field] in remap:
+                node[field] = remap[node[field]]
+        follow = node.get("followObject")
+        if isinstance(follow, dict) and isinstance(follow.get("target"), str) and follow["target"] in remap:
+            follow["target"] = remap[follow["target"]]
+        command, _, target = node.get("action", "").partition(" ")
+        if command in link_actions and target in remap:
+            node["action"] = f"{command} {remap[target]}"
+
+    for folder in folders.values():
+        folder["owner"] = instance_id
+        folder["parent"] = remap.get(folder["parent"], folder["parent"])
+        folder["members"] = [remap.get(member, member) for member in folder["members"]]
+    return {remap[key]: folder for key, folder in folders.items()}
+
+
 def read_scene(root, file, on_issue=None):
     scene = read(within(root, file))
-    for index, entry in enumerate(scene.get("objects", [])):
-        binding = entry.get("mapFile") if entry.get("type") == "Map2D" else None
-        if not binding:
-            continue
-        try:
-            data = read(within(root, binding))
-            if data.get("format") != "cnovels-map" or data.get("schema") != 2 or data["object"].get("type") != "Map2D":
-                raise ValueError(f"Invalid Map 2D file: {binding}")
-            obj = data["object"]
-            original_id = obj["id"]
-            obj.update(id=entry["id"], mapFile=binding)
-            for key, folder in data.get("editorFolders", {}).items():
-                folder["owner"] = entry["id"]
-                if folder["parent"] == original_id:
-                    folder["parent"] = entry["id"]
-                scene.setdefault("editorFolders", {})[key] = folder
-            scene["objects"][index] = obj
-        except (OSError, ValueError, KeyError) as error:
-            if on_issue is None:
-                raise
-            on_issue({"path": binding, "message": str(error)})
+    resources = set()
+
+    def load_maps(nodes):
+        for index, entry in enumerate(nodes):
+            if entry.get("type") == "TopDownMechanic":
+                load_maps(entry.get("children", []))
+                continue
+            binding = entry.get("mapFile") if entry.get("type") == "Map2D" else None
+            if not binding:
+                continue
+            try:
+                if "tileGrid" in entry or "asset" in entry or any(
+                    child.get("type") == "TileMap2D" and "asset" in child for child in entry.get("children", [])
+                ):
+                    resources.add(within(root, binding))
+                    continue
+                resolved, data = read_map_resource(root, entry)
+                location = within(root, resolved)
+                scoped = entry.get("mapObjectScope", False)
+                if type(scoped) is not bool:
+                    raise ValueError(f"Invalid Map 2D object scope on {entry['id']}")
+                scoped = scoped or location in resources
+                folders = project_map_objects(data, entry, scene.get("id", ""), scoped)
+                obj = data["object"]
+                if "mapInstance" in entry:
+                    properties = entry["mapInstance"]
+                    if not isinstance(properties, dict) or properties.keys() - MAP_INSTANCE_FIELDS:
+                        raise ValueError(f"Invalid Map 2D instance properties on {entry['id']}")
+                    for key in MAP_INSTANCE_FIELDS:
+                        obj.pop(key, None)
+                    obj.update(properties)
+                obj["mapFile"] = resolved
+                if "assetId" in data:
+                    obj["mapAssetId"] = data["assetId"]
+                if scoped:
+                    obj["mapObjectScope"] = True
+                if folders:
+                    scene_folders = scene.setdefault("editorFolders", {})
+                    if scene_folders.keys() & folders.keys():
+                        raise ValueError(f"Duplicate Map 2D folder ID in {location}")
+                    scene_folders.update(folders)
+                resources.add(location)
+                nodes[index] = obj
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                if on_issue is None:
+                    raise
+                on_issue({"path": binding, "message": str(error)})
+
+    load_maps(scene.get("objects", []))
     return scene
 
 
@@ -131,8 +264,10 @@ def validate(root, manifest):
                 check(view["image"])
         return checked_furniture[path]
 
-    def room(node, scene):
+    def room(node, scene, inherited_grid=None):
         layout = node["roomLayout"]
+        if inherited_grid is not None:
+            layout = {**layout, "cellSize": inherited_grid}
         try:
             asset = node["asset"]
             kit_path = within(root, asset)
@@ -223,7 +358,7 @@ def validate(root, manifest):
             for item in read(path)["tilesets"]:
                 tileset(item["asset"])
 
-    def interface(location, expected_role, scene):
+    def interface(location, expected_role, scene, require_version_two=False):
         if not location or Path(location).suffix != ".ui":
             return
         path = within(root, location)
@@ -233,6 +368,8 @@ def validate(root, manifest):
             ui = ET.parse(path).getroot()
             if ui.tag != "rml" or ui.get("version") not in {"1", "2"}:
                 raise ValueError(".ui requires an <rml> root with version 1 or 2")
+            if require_version_two and ui.get("version") != "2":
+                raise ValueError("Visual Novel View requires a version 2 .ui asset")
             if ui.get("version") == "2":
                 if ui.find("body") is None:
                     raise ValueError("UI document requires a <body>")
@@ -246,7 +383,9 @@ def validate(root, manifest):
                     if sheet.get("type") in {"text/rcss", "text/template"} and sheet.get("href"):
                         href = sheet.get("href")
                         check(str((path.parent / href).relative_to(root)))
-            if ui.get("role") != expected_role:
+            if expected_role is None and ui.get("role") not in {"rpg", "visual-novel", "radio"}:
+                raise ValueError(f'unknown UI role {ui.get("role", "")}')
+            if expected_role is not None and ui.get("role") != expected_role:
                 raise ValueError(f'expected UI role {expected_role}, found {ui.get("role", "")}')
         except (ET.ParseError, ValueError) as error:
             issues.append({"path": scene, "message": f"{location}: {error}"})
@@ -280,9 +419,55 @@ def validate(root, manifest):
             scene_sources[scene_id] = read_scene(root, location, issues.append) if path and path.is_file() else {}
         return scene_sources[scene_id]
 
-    def visit(nodes, ids, scene, parent_enabled=True):
+    def has_camera(node):
+        return node.get("type") == "Camera" or isinstance(node.get("camera"), dict)
+
+    def find_descendant(nodes, key):
+        for node in nodes:
+            if node.get("id") == key:
+                return node
+            found = find_descendant(node.get("children", []), key)
+            if found is not None:
+                return found
+        return None
+
+    def visit(nodes, ids, scene, parent_enabled=True, parent_type=None, inherited_grid=None):
         for node in nodes:
             key = node["id"]
+            kind = node.get("type")
+            children = node.get("children", [])
+            if kind == "Map2D" and "spawnPoints" in node:
+                points = node["spawnPoints"]
+                if not isinstance(points, dict):
+                    issues.append({"path": scene, "message": "Map 2D spawnPoints must be an object"})
+                else:
+                    for name, point in points.items():
+                        if not name or not isinstance(point, list) or len(point) != 2 or any(
+                            type(value) not in (int, float) or not -3.402823466e38 <= value <= 3.402823466e38 for value in point
+                        ):
+                            issues.append({"path": scene, "message": f"Invalid Map 2D spawn point: {name}"})
+            if kind == "TopDownMechanic":
+                size = node.get("tileSize")
+                if parent_type is not None or type(size) is not int or size not in (8, 16, 32, 64):
+                    issues.append({"path": scene, "message": f"{key} requires a scene root with a supported grid size"})
+                if sum(child.get("type") == "Map2D" for child in children) > 1:
+                    issues.append({"path": scene, "message": f"{key} can contain at most one Map 2D"})
+                main_camera = node.get("mainCamera", "")
+                camera = find_descendant(children, main_camera) if isinstance(main_camera, str) and main_camera else None
+                if main_camera != "" and (camera is None or not has_camera(camera)):
+                    issues.append({"path": scene, "message": f"{key} has a Main Camera outside its hierarchy or without a Camera component"})
+            for component in ("camera", "player", "mapItems", "movement", "followObject"):
+                if component in node and not isinstance(node[component], dict):
+                    issues.append({"path": scene, "message": f"{key} has an invalid component: {component}"})
+            follow = node.get("followObject")
+            if isinstance(follow, dict) and (not has_camera(node) or not isinstance(follow.get("target", ""), str)
+                                            or type(follow.get("enabled", True)) is not bool):
+                issues.append({"path": scene, "message": f"{key} has invalid Follow Object settings"})
+            movement = node.get("movement")
+            if isinstance(movement, dict):
+                speed = movement.get("speed", 86)
+                if type(speed) not in (int, float) or not 1 <= speed <= 500 or type(movement.get("enabled", True)) is not bool:
+                    issues.append({"path": scene, "message": f"{key} has invalid Movement settings"})
             if key in ids or not key:
                 issues.append({"path": scene, "message": f"Duplicate or empty object ID: {key}"})
             ids.add(key)
@@ -292,8 +477,9 @@ def validate(root, manifest):
                 issues.append({"path": scene, "message": f"{key} references an unknown tag"})
             if type(layer) is not int or str(layer) not in layers:
                 issues.append({"path": scene, "message": f"{key} references an unnamed layer"})
-            if node.get("type") == "Camera" or (node.get("type") == "Object" and "camera" in node):
-                mask = node.get("cullingMask", 0xFFFFFFFF)
+            if has_camera(node):
+                camera = node.get("camera", node)
+                mask = camera.get("cullingMask", node.get("cullingMask", 0xFFFFFFFF)) if isinstance(camera, dict) else 0xFFFFFFFF
                 if type(mask) is not int or not 0 <= mask <= 0xFFFFFFFF:
                     issues.append({"path": scene, "message": f"{key} has an invalid 32-bit culling mask"})
             for field in ("asset", "layout", "style", "openAsset", "overlayAsset"):
@@ -318,8 +504,18 @@ def validate(root, manifest):
                     elif not asset.endswith(".ui"):
                         issues.append({"path": scene, "message": f"{key} requires version 2 UI for Canvas settings"})
             if node.get("type") == "VisualNovel":
-                role = "radio" if node.get("mode") == "overlay" else "visual-novel"
-                interface(node.get("layout"), role, scene)
+                mode = node.get("mode", "modal")
+                if mode not in ("fullscreen", "modal", "overlay"):
+                    issues.append({"path": scene, "message": f"{key} has an invalid Visual Novel mode"})
+                script = node.get("asset")
+                layout = node.get("layout")
+                script_path = within(root, script) if script else None
+                text_novel = (script_path and script_path.is_file() and
+                              not script_path.read_text(encoding="utf-8-sig").lstrip().startswith("{"))
+                if text_novel and layout and Path(layout).suffix != ".ui":
+                    issues.append({"path": scene, "message": f"{key} requires a version 2 .ui View"})
+                role = None if text_novel else ("radio" if mode == "overlay" else "visual-novel")
+                interface(layout, role, scene, require_version_two=bool(text_novel))
             if "tileLayer" in node:
                 settings = node["tileLayer"]
                 order = settings.get("orderInLayers", 0) if isinstance(settings, dict) else None
@@ -365,8 +561,8 @@ def validate(root, manifest):
             if "tileGrid" in node:
                 for atlas in node.get("extraTilesets", []):
                     tileset(atlas["source"])
-            if node.get("type") in ("Map2D", "TileMap2D") and "roomLayout" in node:
-                room(node, scene)
+            if kind in ("Map2D", "TileMap2D") and "roomLayout" in node:
+                room(node, scene, inherited_grid if parent_type == "TopDownMechanic" else None)
             if asset.endswith(".furniture") and within(root, asset).is_file():
                 definition = furniture(asset)
                 view = artwork.get("orientation", definition.get("defaultView", "front"))
@@ -401,7 +597,7 @@ def validate(root, manifest):
                         elif "map" in action and (not isinstance(action["map"], str) or
                                 (action["map"] and not has_map(scene_source(target).get("objects", []), action["map"]))):
                             issues.append({"path": scene, "message": f"Unavailable map {action['map']!r} on {key} ({field})"})
-            visit(node.get("children", []), ids, scene, enabled)
+            visit(children, ids, scene, enabled, kind, node.get("tileSize") if kind == "TopDownMechanic" else None)
     if "source" in manifest["startup"]:
         check(manifest["startup"]["source"])
     if manifest["startup"]["scene"] not in manifest["scenes"]:
@@ -742,7 +938,7 @@ def agent(args):
         raise ValueError("Open the project in Studio first")
     key=uuid.uuid4().hex
     write(directory/"Requests"/(key+".json"),{"action":args.action,"scene":args.scene,"node":args.node,
-            "value":args.value,"type":args.type})
+            "value":args.value,"type":args.type,"confirm":args.confirm})
     response=directory/"Responses"/(key+".json")
     deadline=time.monotonic()+args.timeout
     while time.monotonic()<deadline:
@@ -832,11 +1028,122 @@ def migrate_hierarchy(args):
     return {**result, "output": str(destination/"project.cnproj")}
 
 
+def migrate_maps(args):
+    root, manifest = project(args.project)
+    issues = validate(root, manifest)
+    if issues:
+        return {"ok": False, "issues": issues}
+
+    scenes, resources, created = {}, {}, set()
+
+    def asset_id(key):
+        return uuid.uuid5(uuid.NAMESPACE_URL, f"cnovels-map-migration/{key}").hex
+
+    for scene_id, file in manifest["scenes"].items():
+        scene = read(within(root, file))
+        folders = scene.get("editorFolders", {})
+        changed = False
+
+        def bind_maps(nodes):
+            nonlocal changed
+            for index, node in enumerate(nodes):
+                if node["type"] == "TopDownMechanic":
+                    bind_maps(node.get("children", []))
+                    continue
+                if node["type"] != "Map2D":
+                    continue
+                identifier = node["id"]
+                has_contents = bool(node.get("asset")) or "tileGrid" in node or any(
+                    child.get("type") == "TileMap2D" and child.get("asset") for child in node.get("children", [])
+                )
+                if "mapFile" in node:
+                    path, data = read_map_resource(root, node)
+                    if node.get("mapAssetId") and node["mapFile"] == path:
+                        continue
+                    if has_contents:
+                        raise ValueError(f"Save the inline edits to map {identifier} in {file} before migrating")
+                    location = within(root, path)
+                    if not location.is_relative_to(within(root, "Assets")):
+                        raise ValueError(f"Map 2D asset is outside Assets: {path}")
+                    path = location.relative_to(root).as_posix()
+                    if "assetId" not in data:
+                        data["assetId"] = asset_id(path)
+                        resources[path] = data
+                    node.update(mapFile=path, mapAssetId=data["assetId"])
+                else:
+                    if not has_contents:
+                        continue
+                    key = f"{file}#{identifier}"
+                    stable_id = asset_id(key)
+                    label = re.sub(r"[^A-Za-z0-9_-]+", "-", scene_id).strip("-")[:60] or "scene"
+                    map_label = re.sub(r"[^A-Za-z0-9_-]+", "-", identifier).strip("-")[:40] or "map"
+                    path = f"Assets/Map-Resources/{label}-{map_label}-{stable_id[:8]}.map"
+                    if within(root, path).exists() or path in resources:
+                        raise ValueError(f"Migration destination already contains a map: {path}")
+                    data = {"format": "cnovels-map", "schema": 2, "assetId": stable_id, "object": node}
+                    owned = {key: folder for key, folder in folders.items() if folder.get("owner") == identifier}
+                    if owned:
+                        data["editorFolders"] = owned
+                        for key in owned:
+                            del folders[key]
+                    resources[path] = data
+                    created.add(path)
+                    props = {key: value for key, value in node.items() if key in MAP_INSTANCE_FIELDS}
+                    nodes[index] = {"id": identifier, "type": "Map2D", "name": node.get("name", "Map 2D"),
+                                    "mapFile": path, "mapAssetId": stable_id, "mapInstance": props}
+                changed = True
+
+        bind_maps(scene["objects"])
+        if changed:
+            if not folders:
+                scene.pop("editorFolders", None)
+            scenes[file] = scene
+
+    report = {"ok": True, "scenes": len(manifest["scenes"]), "changedScenes": len(scenes),
+              "createdMapResources": len(created), "updatedMapResources": len(resources) - len(created),
+              "files": sorted(scenes.keys() | resources.keys())}
+    if not args.output:
+        return report
+    destination = Path(args.output).resolve()
+    if destination.exists() or destination.is_relative_to(root):
+        raise ValueError("Choose a new output directory outside the source project")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    def playable_scene(location, file):
+        scene = read_scene(location, file)
+        if not scene.get("editorFolders"):
+            scene.pop("editorFolders", None)
+
+        def strip_locations(nodes):
+            for node in nodes:
+                if node["type"] == "Map2D":
+                    node.pop("mapFile", None)
+                    node.pop("mapAssetId", None)
+                strip_locations(node.get("children", []))
+
+        strip_locations(scene["objects"])
+        return scene
+
+    with tempfile.TemporaryDirectory(prefix=".cn-map-migration-", dir=destination.parent) as directory:
+        staged = Path(directory) / "project"
+        shutil.copytree(root, staged, ignore=shutil.ignore_patterns(".git", ".cnovels", "Output", ".DS_Store"))
+        for file, data in (*resources.items(), *scenes.items()):
+            write(within(staged, file), data)
+        issues = validate(staged, manifest)
+        if issues:
+            return {"ok": False, "issues": issues}
+        for file in manifest["scenes"].values():
+            if playable_scene(root, file) != playable_scene(staged, file):
+                return {"ok": False, "issues": [{"path": file, "message": "Map migration changed the resolved scene"}]}
+        staged.rename(destination)
+    return {**report, "output": str(destination / "project.cnproj")}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
-    for name in ("inspect","validate","build","agent","migrate-hierarchy"):
+    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps"):
         sub=commands.add_parser(name)
         sub.add_argument("project")
     for name in ("build","studio"):
@@ -848,17 +1155,19 @@ def main():
     commands.choices["studio"].add_argument("--qt",action="store_true",help=argparse.SUPPRESS)
     commands.choices["studio"].add_argument("--macdeployqt")
     commands.choices["migrate-hierarchy"].add_argument("--output",help="write a migrated copy to a new directory")
+    commands.choices["migrate-maps"].add_argument("--output",help="write a migrated copy to a new directory")
     build=commands.choices["build"]
     build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
     build.add_argument("--arch")
     build.add_argument("--version")
     live=commands.choices["agent"]
-    live.add_argument("action",choices=["status","open","document","select","add","move","convert-object","set-snap-to-grid","set-object-component","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
+    live.add_argument("action",choices=["status","open","document","select","add","delete","move","convert-object","set-snap-to-grid","set-object-component","set-variable","set-interaction","bind-door","rename","enabled","save","undo","redo","play","stop","snapshot","open-panel","move-tab","select-tab","close-tab","reset-layout"])
     live.add_argument("--studio",choices=["qt"],help=argparse.SUPPRESS)
     live.add_argument("--scene",default="")
     live.add_argument("--node",default="")
     live.add_argument("--type",default="Group")
     live.add_argument("--value",default="")
+    live.add_argument("--confirm",default="",help="apply the deletion plan with this confirmation token")
     live.add_argument("--timeout",type=float,default=10)
     args=parser.parse_args()
     if args.command=="studio":
@@ -867,6 +1176,7 @@ def main():
     if args.command=="build": return build_project(args)
     if args.command=="agent": return agent(args)
     if args.command=="migrate-hierarchy": return migrate_hierarchy(args)
+    if args.command=="migrate-maps": return migrate_maps(args)
     root,manifest=project(args.project)
     if args.command=="validate":
         issues=validate(root,manifest)

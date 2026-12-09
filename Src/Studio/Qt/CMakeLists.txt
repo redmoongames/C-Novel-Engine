@@ -2,12 +2,30 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent Xml)
 
 add_library(cne_qt_studio_ui STATIC
   AssetEditor.cpp AssetFileHistory.cpp AssetStorePanel.cpp AssetTree.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp ProjectCreationPage.cpp ProjectLauncher.cpp
-  GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioTheme.cpp StudioTilePalette.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp ../WorkspaceLayout.cpp)
+  GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioStartup.cpp StudioTheme.cpp StudioTilePalette.cpp StudioTranslator.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp ../WorkspaceLayout.cpp)
 target_link_libraries(cne_qt_studio_ui PUBLIC cne_studio_core cne_ui SDL3_ttf::SDL3_ttf Qt6::Widgets Qt6::Concurrent Qt6::Xml PRIVATE cne_runtime)
+if(APPLE)
+  target_sources(cne_qt_studio_ui PRIVATE AssetStoreWebView.mm)
+  set_target_properties(cne_qt_studio_ui PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+  target_compile_options(cne_qt_studio_ui PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_link_libraries(cne_qt_studio_ui PRIVATE "-framework WebKit" "-framework AppKit")
+endif()
+file(GLOB default_room_kit CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/Assets/Studio/Room-Kits/Default/*")
 qt_add_resources(cne_qt_studio_ui "studio_launcher"
   PREFIX "/studio"
   BASE "${PROJECT_SOURCE_DIR}/Assets/Studio"
-  FILES "${PROJECT_SOURCE_DIR}/Assets/Studio/AppIcon.png")
+  FILES
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/AppIcon.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/gb.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/ru.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/es.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/fr.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/de.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/en.json"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/es.json"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/fr.json"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/de.json"
+    ${default_room_kit})
 
 qt_add_executable(cnovels_studio WIN32 MACOSX_BUNDLE Main.cpp)
 target_link_libraries(cnovels_studio PRIVATE cne_qt_studio_ui)
@@ -70,7 +88,17 @@ if(BUILD_TESTING)
   add_dependencies(cne_qt_studio_tests cnovels_player)
   add_test(NAME cne_qt_studio_workflow COMMAND cne_qt_studio_tests
     "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${asset_store}")
-  set_tests_properties(cne_qt_studio_workflow PROPERTIES
+  add_test(NAME cne_qt_novel_draft COMMAND cne_qt_studio_tests
+    "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${asset_store}" --novel-draft-only)
+  add_test(NAME cne_qt_first_launch COMMAND cne_qt_studio_tests --first-launch-only)
+  add_test(NAME cne_qt_canvas_creation COMMAND cne_qt_studio_tests --canvas-creation-only)
+  set_tests_properties(cne_qt_studio_workflow cne_qt_novel_draft cne_qt_first_launch cne_qt_canvas_creation PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
+    TIMEOUT 20)
+  add_executable(cne_scene_save_tests "${PROJECT_SOURCE_DIR}/Tests/SceneSaveTests.cpp")
+  target_link_libraries(cne_scene_save_tests PRIVATE cne_qt_studio_ui)
+  add_test(NAME cne_linked_scene_recovery COMMAND cne_scene_save_tests "${cne_interaction_demo}")
+  set_tests_properties(cne_linked_scene_recovery PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
     TIMEOUT 20)
   add_executable(cne_room_tests "${PROJECT_SOURCE_DIR}/Tests/RoomTests.cpp")

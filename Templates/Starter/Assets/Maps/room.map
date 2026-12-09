@@ -1,6 +1,7 @@
 {
   "format": "cnovels-map",
   "schema": 2,
+  "assetId": "3e9b382f1a00411ca68873534debe626",
   "object": {
     "id": "room",
     "name": "Room",
@@ -18,9 +19,6 @@
         [29, 1, 1, 15]
       ]
     },
-    "children": [
-      {"id": "camera", "name": "Camera", "type": "Camera", "x": 240, "y": 136, "width": 480, "height": 270, "follow": false},
-      {"id": "player", "name": "Player", "type": "Player", "x": 240, "y": 192}
-    ]
+    "children": []
   }
 }

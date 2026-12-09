@@ -1,0 +1,214 @@
+{
+  "sprites": [
+    {
+      "id": "edge-N-0-up",
+      "rect": [
+        0,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-N-0-flat-up",
+      "rect": [
+        0,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-W-0-void-up",
+      "rect": [
+        16,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-E-0-void-up",
+      "rect": [
+        32,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        -1,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-N-0-wa",
+      "rect": [
+        0,
+        80,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        -1
+      ],
+      "role": "wall"
+    },
+    {
+      "id": "edge-N-1-up",
+      "rect": [
+        0,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-N-1-flat-up",
+      "rect": [
+        0,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-W-1-void-up",
+      "rect": [
+        16,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-E-1-void-up",
+      "rect": [
+        32,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        -1,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-N-1-wa",
+      "rect": [
+        0,
+        80,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        -1
+      ],
+      "role": "wall"
+    },
+    {
+      "id": "edge-N-2-up",
+      "rect": [
+        0,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-N-2-flat-up",
+      "rect": [
+        0,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-W-2-void-up",
+      "rect": [
+        16,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-E-2-void-up",
+      "rect": [
+        32,
+        64,
+        16,
+        16
+      ],
+      "offset": [
+        -1,
+        0
+      ],
+      "role": "floor"
+    },
+    {
+      "id": "edge-N-2-wa",
+      "rect": [
+        0,
+        80,
+        16,
+        16
+      ],
+      "offset": [
+        0,
+        -1
+      ],
+      "role": "wall"
+    }
+  ]
+}

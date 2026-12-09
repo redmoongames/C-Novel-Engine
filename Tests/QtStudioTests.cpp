@@ -8,6 +8,7 @@
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/Qt/StudioTheme.hpp"
+#include "Studio/Qt/StudioStartup.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 #include "Studio/Qt/Workspace.hpp"
 
@@ -27,12 +28,15 @@
 #include <QMessageBox>
 #include <QTabBar>
 #include <QTimer>
+#include <QLocale>
+#include <QSettings>
 #include <QToolBar>
 #include <QToolButton>
 #include <QLabel>
 #include <QStatusBar>
 #include <QPlainTextEdit>
 #include <QPainter>
+#include <QRawFont>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QDropEvent>
@@ -42,6 +46,7 @@
 #include <QGraphicsScene>
 #include <QHeaderView>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <QSpinBox>
 #include <QLineEdit>
 #include <QTreeWidget>
@@ -427,6 +432,7 @@ void workflow(const fs::path& starter,const fs::path& font) {
                                   {"collider",true},{"snapToGrid",true},{"x",288},{"y",160}});
     map->at("children").push_back({{"id","blocking-object"},{"name","Blocker"},{"type","Object"},
                                   {"sprite",Json::object()},{"collider",true},{"snapToGrid",true},{"x",352},{"y",176}});
+    cn::normalizeMechanicObjects(original.at("objects"));
     cn::writeJson(scene,original);
 
     cn::studio::qt::StudioWindow studio;
@@ -714,6 +720,13 @@ QWidget* groupView(Workspace& workspace,int id) {
     throw std::runtime_error("Workspace group was not rendered");
 }
 
+std::pair<QString,QIcon> workspaceTab(Workspace& workspace,const std::string& id) {
+    const auto* bar=groupView(workspace,workspace.layout().groupWith(id))->findChild<QTabBar*>();
+    for (int i=0;i<bar->count();++i)
+        if (bar->tabData(i).toString().toStdString()==id) return {bar->tabText(i),bar->tabIcon(i)};
+    throw std::runtime_error("Workspace tab was not rendered");
+}
+
 void dragTab(Workspace& workspace,std::string_view tab,const QPoint& endGlobal) {
     auto* source=groupView(workspace,workspace.layout().groupWith(tab))->findChild<QTabBar*>();
     int tabIndex=0;
@@ -804,6 +817,8 @@ QMenu* assetMenu(QTreeView& browser,const fs::path& file) {
     require(menu && browser.currentIndex()==index,"Right-click must act on the clicked asset");
     return menu;
 }
+
+QTreeWidgetItem* hierarchyItem(QTreeWidget& tree,const std::string& id);
 
 void assetFilesWorkflow(const fs::path& starter) {
     QTemporaryDir directory;
@@ -959,6 +974,50 @@ void assetFilesWorkflow(const fs::path& starter) {
     require(!fs::exists(newUi),"The asset history must undo creating a UI document");
     shortcut(QKeySequence::Redo);
     require(cn::readText(newUi)==layout,"Redo must restore the UI document without changes");
+
+    runMenu(assetMenu(*browser,newMap),"useAssetOnMap");
+    runMenu(assetMenu(*browser,newMap),"useAssetOnMap");
+    const auto* inspector=studio.findChild<QScrollArea*>("studioInspector");
+    auto* points=inspector?inspector->findChild<QPushButton*>("editMapSpawnPoints"):nullptr;
+    require(points,"The selected map instance must expose its spawn points");
+    QTimer::singleShot(0,&studio,[&]{
+        auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* table=dialog->findChild<QTableWidget*>("mapSpawnPoints");
+        auto* buttons=dialog->findChild<QDialogButtonBox*>();
+        if (!table || !buttons) { dialog->reject(); return; }
+        table->insertRow(0);
+        table->setItem(0,0,new QTableWidgetItem("entry"));
+        table->setItem(0,1,new QTableWidgetItem("48"));
+        table->setItem(0,2,new QTableWidgetItem("64"));
+        buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    points->click();
+    save->trigger();
+    const auto savedScene=project.readScene("interactions");
+    int instances=0,withSpawn=0;
+    std::vector<std::string> floors;
+    for (const auto& map:savedScene.at("objects")) {
+        if (map.value("mapFile","")!="Assets/Kitchen.map") continue;
+        ++instances;
+        floors.push_back(map.at("children").front().at("id").get<std::string>());
+        if (map.value("spawnPoints",Json::object()).value("entry",Json::array())==Json::array({48,64})) ++withSpawn;
+    }
+    require(instances==2 && withSpawn==1 && cn::readJson(newMap)==kitchen,
+            "Adding the same map twice must share one asset and save an edited spawn only on the selected instance");
+    auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+    auto* layer=tree?hierarchyItem(*tree,floors.back()):nullptr;
+    require(layer,"The second map must expose its shared layer in the hierarchy");
+    tree->setCurrentItem(layer);
+    auto* layerName=inspector->findChild<QLineEdit*>("inspector..name");
+    require(layerName,"The shared layer must expose its name");
+    layerName->setText("Shared floor");
+    layerName->setModified(true);
+    QMetaObject::invokeMethod(layerName,"editingFinished",Qt::DirectConnection);
+    save->trigger();
+    const auto* refreshed=hierarchyItem(*tree,floors.front());
+    require(refreshed && refreshed->text(0).contains("Shared floor"),
+            "Saving a shared resource edit must refresh the other instance in the open scene");
 }
 
 MapCanvas* sceneCanvas(StudioWindow& studio,std::string_view id) {
@@ -1025,6 +1084,9 @@ void workspaceWorkflow(const fs::path& starter) {
             throw std::runtime_error("Missing default workspace group");
         };
         QTest::qWait(25);
+        const auto [firstTitle,firstIcon]=workspaceTab(workspace,first);
+        require(firstTitle==QString::fromStdU16String(firstScene.filename().u16string()) && firstIcon.isNull(),
+                "A saved scene tab shows its filename and extension without a modified marker");
         auto* hierarchy=groupFor("hierarchy");
         auto* assets=groupFor("assets");
         auto* scene=groupFor(first);
@@ -1055,6 +1117,11 @@ void workspaceWorkflow(const fs::path& starter) {
         auto* secondCanvas=sceneCanvas(studio,"mansion");
         firstCanvas->onMove(moveId,304,176);
         secondCanvas->onMove(moveId,320,192);
+        const auto [dirtyTitle,dirtyIcon]=workspaceTab(workspace,first);
+        const auto dot=dirtyIcon.pixmap(QSize(8,8)).toImage();
+        require(dirtyTitle==firstTitle && !dot.isNull() && dot.pixelColor(dot.width()/2,dot.height()/2)==QColor(Qt::white) &&
+                !workspaceTab(workspace,second).second.isNull(),
+                "Unsaved scene tabs keep the filename and show a white marker for each pending document");
         require(cn::findNode(cn::readJson(firstScene).at("objects"),moveId)->at("x")==288 &&
                 cn::findNode(cn::readJson(secondScene).at("objects"),moveId)->at("x")==288,
                 "Both edits must still be unsaved");
@@ -1065,6 +1132,7 @@ void workspaceWorkflow(const fs::path& starter) {
         require(floating!=&studio && floating->isWindow() && floating->isVisible() &&
                 workspace.layout().windowWith(workspace.layout().groupWith(second)),
                 "A scene dragged outside Studio must become a native floating window with its original canvas");
+        require(!workspaceTab(workspace,second).second.isNull(),"The modified marker follows a detached scene tab");
         bool cancelled=false;
         QTimer cancelClose;
         cancelClose.setInterval(5);
@@ -1150,9 +1218,13 @@ void workspaceWorkflow(const fs::path& starter) {
         firstCanvas->onSelect(moveId);
         require(inspectorPosition(studio)==QPointF(304,176),"First scene must retain its changes after regrouping");
         undo->trigger();
-        require(inspectorPosition(studio)==QPointF(288,160),"First scene must retain an independent undo history");
+        require(inspectorPosition(studio)==QPointF(288,160) && workspaceTab(workspace,first).second.isNull(),
+                "Undoing the last edit clears the modified marker");
         redo->trigger();
+        require(!workspaceTab(workspace,first).second.isNull(),"Redo restores the modified marker");
         save->trigger();
+        require(workspaceTab(workspace,first).second.isNull() && !workspaceTab(workspace,second).second.isNull(),
+                "Saving one scene clears its marker independently of another scene");
         secondCanvas->onSelect(moveId);
         require(inspectorPosition(studio)==QPointF(320,192),"Second scene must retain its independent edit");
         save->trigger();
@@ -1191,6 +1263,100 @@ QTreeWidgetItem* hierarchyItem(QTreeWidget& tree,const std::string& id) {
     return nullptr;
 }
 
+void canvasCreationWorkflow() {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Temporary project directory must be available");
+    const auto root=fs::path(directory.path().toStdU16String());
+    const auto sceneFile=root/"Assets/Scenes/startup.scene";
+    const Json original={{"schema",1},{"id","startup"},{"name","Startup"},{"objects",Json::array()}};
+    cn::writeJson(sceneFile,original);
+    cn::writeJson(root/"project.cnproj",{{"schema",1},{"name","Canvas Creation"},{"runtime","cnovels"},
+        {"startup",{{"scene","startup"}}},{"scenes",{{"startup","Assets/Scenes/startup.scene"}}}});
+
+    StudioWindow studio;
+    studio.openProject(root);
+    studio.show();
+    auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+    auto* inspector=studio.findChild<QScrollArea*>("studioInspector");
+    tree->setCurrentItem(tree->topLevelItem(0));
+    auto* add=inspector->widget()->findChild<QPushButton*>("addInspectorCanvas");
+    require(add && add->isEnabled() && !fs::exists(root/"Assets/UI"),"Canvas creation can start without a UI folder");
+    add->click();
+    const auto first=root/"Assets/UI/Canvas.ui";
+    require(fs::is_regular_file(first) && cn::readJson(sceneFile)==original,
+            "The Canvas file and its folder must be created immediately while the scene is still a draft");
+    const auto* row=tree->currentItem();
+    require(row && row->text(0)=="Canvas · Canvas.ui","The new Canvas must be selected and display its asset");
+    const auto created=row->data(0,Qt::UserRole).toString().toStdString();
+    tree->setFocus();
+    studio.findChild<QAction*>("undoScene")->trigger();
+    require(!hierarchyItem(*tree,created) && fs::is_regular_file(first),"Canvas undo must preserve the file for redo");
+    studio.findChild<QAction*>("redoScene")->trigger();
+    require(hierarchyItem(*tree,created),"Canvas redo must restore the scene object");
+
+    const auto existing=root/"Assets/UI/Canvas-1.ui";
+    const auto existingSource=cn::readText(first)+"<!-- Existing UI -->\n";
+    cn::writeText(existing,existingSource);
+    tree->setCurrentItem(tree->topLevelItem(0));
+    auto* menu=studio.findChild<QPushButton*>("hierarchyAdd")->menu();
+    QMetaObject::invokeMethod(menu,"aboutToShow");
+    auto* action=menu->findChild<QAction*>("createSceneCanvas");
+    require(action && action->isEnabled(),"The scene hierarchy must offer direct Canvas creation");
+    action->trigger();
+    require(fs::is_regular_file(root/"Assets/UI/Canvas-2.ui") && cn::readText(existing)==existingSource,
+            "Canvas creation must choose an unused filename and preserve existing assets");
+
+    studio.findChild<QAction*>("saveScene")->trigger();
+    const auto scene=cn::readJson(sceneFile);
+    const auto& nodes=scene.at("objects");
+    require(nodes.size()==2 && nodes.front().at("id")==created && nodes.front().at("asset")=="Assets/UI/Canvas.ui" &&
+            nodes.back().at("type")=="Interface" && nodes.back().at("asset")=="Assets/UI/Canvas-2.ui" &&
+            cn::Project::open(root).validate().empty(),"Both saved Canvas objects must link to their new UI documents");
+}
+
+void deleteMapAfterFirstClick(const fs::path& starter) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Temporary project directory must be available");
+    const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Map Deletion Test",starter);
+    const auto path=project.scenePath("interactions");
+    cn::writeJson(path,{{"schema",1},{"id","interactions"},{"name","Map and Canvas"},
+        {"objects",Json::array({
+            {{"id","room"},{"name","Room"},{"type","Map2D"},
+             {"tileGrid",{{"tileSize",16},{"width",30},{"height",17},{"walls",Json::array()}}}},
+            {{"id","hud"},{"name","HUD"},{"type","Interface"},{"asset","Assets/UI/hud.ui"}}
+        })}});
+
+    StudioWindow studio;
+    studio.openProject(project.manifest,"interactions");
+    studio.show();
+    require(QTest::qWaitFor([&]{ return studio.isActiveWindow(); },1000),"The Studio window must receive input");
+
+    auto* workspace=static_cast<Workspace*>(studio.findChild<QWidget*>("studioWorkspace"));
+    auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+    require(workspace && tree && !workspace->layout().groupWith("tiles"),
+            "The hierarchy must be available with the tile palette initially closed");
+    auto* map=hierarchyItem(*tree,"room");
+    require(map && hierarchyItem(*tree,"hud") && sceneCanvas(studio,"interactions")->world(),
+            "The scene must start with a map and a Canvas");
+    QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,tree->visualItemRect(map).center());
+    const auto* selected=hierarchyItem(*tree,"room");
+    require(workspace->layout().groupWith("tiles") && selected && selected->isSelected(),
+            "The first click must select the map and open the tile palette");
+
+    auto* focused=QApplication::focusWidget();
+    require(focused,"The workspace must retain a keyboard target");
+    QTest::keyClick(focused,Qt::Key_Delete);
+    require(!hierarchyItem(*tree,"room") && hierarchyItem(*tree,"hud"),
+            "Delete after the first click must remove Map 2D and keep Canvas");
+
+    auto* save=studio.findChild<QAction*>("saveScene");
+    require(save && save->isEnabled(),"Deleting Map 2D must mark the scene as modified");
+    save->trigger();
+    const auto saved=cn::readJson(path);
+    require(saved.at("objects").size()==1 && saved.at("objects").front().at("id")=="hud",
+            "Saving must keep Canvas as the only object");
+}
+
 QMenu* openHierarchyMenu(QTreeWidget& tree,const std::string& target) {
     auto* item=hierarchyItem(tree,target);
     require(item,"The context menu target must be present in its hierarchy");
@@ -1217,6 +1383,178 @@ void hierarchyAction(QTreeWidget& tree,const std::string& target,const char* com
     QTest::qWait(10);
 }
 
+void deleteMapWithReferences(const fs::path& starter) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Temporary project directory must be available");
+    const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Linked Map Deletion",starter);
+    const auto sourcePath=project.scenePath("interactions");
+    const auto dependentPath=project.scenePath("mansion");
+    const std::string mapFile="Assets/Maps/referenced.map";
+    auto mapAsset=cn::studio::newEditableMapAsset("room");
+    mapAsset["object"]["tileGrid"]["layers"]=Json::array({
+        {{"name","spawns"},{"type","objectgroup"},{"objects",Json::array({
+            {{"id",1},{"name","dock"},{"x",48},{"y",64}}
+        })}}
+    });
+    cn::writeJson(project.asset(mapFile),mapAsset);
+    auto mechanic=cn::studio::makeTopDownMechanic("top-down",{{"id","room"},{"name","Room"},{"type","Map2D"},{"mapFile",mapFile}},16);
+    mechanic.at("children").at(0).at("camera")["width"]=640;
+    mechanic.at("children").at(0).at("camera")["height"]=360;
+    const Json source={{"schema",1},{"id","interactions"},{"name","Map and Canvas"},{"defaultMap","room"},
+        {"objects",Json::array({
+            mechanic,
+            {{"id","hud"},{"name","HUD"},{"type","Interface"},{"asset","Assets/UI/hud.ui"}}
+        })}};
+    auto withoutMap=source;
+    withoutMap.erase("defaultMap");
+    auto& members=withoutMap.at("objects").front().at("children");
+    for (auto member=members.begin();member!=members.end();++member)
+        if (member->at("id")=="room") { members.erase(member); break; }
+    const Json unrelated={{"type","set_variable"},{"variable",{{"scope","game"},{"name","medical_door_open"}}},{"value",true}};
+    Json dependent={{"schema",1},{"id","mansion"},{"name","Dependent"},{"backgroundScene","interactions"},
+        {"backgroundMap","room"},{"backgroundSpawn","dock"},{"objects",Json::array({
+            {{"id","arrival"},{"name","Arrival"},{"type","Trigger"},{"on_enter",Json::array({
+                unrelated,{{"type","load_scene"},{"target","interactions"},{"map","room"},{"spawn","dock"}}
+            })}}
+        })}};
+    cn::writeJson(sourcePath,source);
+    cn::writeJson(dependentPath,dependent);
+
+    StudioWindow studio;
+    studio.openProject(project.manifest,"interactions");
+    studio.show();
+    require(QTest::qWaitFor([&]{ return studio.isActiveWindow(); },1000),"The Studio window must receive input");
+    auto* workspace=static_cast<Workspace*>(studio.findChild<QWidget*>("studioWorkspace"));
+    auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+    auto* undo=studio.findChild<QAction*>("undoScene");
+    require(workspace && tree && undo && !workspace->layout().groupWith("scene:mansion"),
+            "The referring scene must start closed");
+
+    int sequence=0;
+    const auto agent=[&](const Json& payload) {
+        const auto root=project.root()/".cnovels/QtAgent";
+        const auto name="delete-test-"+std::to_string(++sequence)+".json";
+        const auto reply=root/"Responses"/name;
+        cn::writeJson(root/"Requests"/name,payload);
+        require(QTest::qWaitFor([&]{ return fs::is_regular_file(reply); },2000),"Studio must answer the Agent request");
+        return cn::readJson(reply);
+    };
+    const auto preview=[&]{ return agent({{"action","delete"},{"scene","interactions"},{"node","room"}}); };
+    const auto apply=[&](const Json& plan){
+        return agent({{"action","delete"},{"scene","interactions"},{"node","room"},{"confirm",plan.at("confirmation")}});
+    };
+    const auto document=[&](const char* id){ return agent({{"action","document"},{"scene",id}}).at("document"); };
+    const auto plan=preview();
+    require(plan.at("ok")==true && plan.at("applied")==false &&
+            plan.at("affectedScenes")==Json::array({"interactions","mansion"}) &&
+            plan.at("references").size()==5 && hierarchyItem(*tree,"room"),
+            "Agent preview must report the default map, the background fields and the transition in the closed scene");
+    dependent["name"]="Changed on disk";
+    cn::writeJson(dependentPath,dependent);
+    const auto stale=apply(plan);
+    require(stale.at("ok")==false && stale.at("applied")==false && hierarchyItem(*tree,"room"),
+            "The token must expire when a referring document changes");
+
+    const auto review=[&](const char* dialogName,QMessageBox::StandardButton answer,const auto& command) {
+        QString shown;
+        QTimer prompt;
+        prompt.setSingleShot(true);
+        QObject::connect(&prompt,&QTimer::timeout,&studio,[&]{
+            auto* dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            if (dialog->objectName()==dialogName) shown=dialog->informativeText();
+            if (auto* button=dialog->button(answer)) button->click();
+            else dialog->reject();
+        });
+        prompt.start(0);
+        command();
+        return shown;
+    };
+    const auto deletionReview=review("deleteSceneReferences",QMessageBox::No,[&]{ hierarchyAction(*tree,"room","deleteSceneObjects"); });
+    require(deletionReview.contains("mansion") && deletionReview.contains("backgroundMap") && deletionReview.contains("on_enter[1]"),
+            "The deletion dialog must list the closed scene's background and transition");
+    require(hierarchyItem(*tree,"room") && !workspace->layout().groupWith("scene:mansion") &&
+            cn::readJson(dependentPath)==dependent,"Canceling from the menu must leave both scenes unchanged");
+    studio.activateWindow();
+    require(QTest::qWaitFor([&]{ return studio.isActiveWindow(); },1000),"Return input to Studio after the menu closes");
+    auto* map=hierarchyItem(*tree,"room");
+    QTest::mouseClick(tree->viewport(),Qt::LeftButton,Qt::NoModifier,tree->visualItemRect(map).center());
+    review("deleteSceneReferences",QMessageBox::Yes,[&]{
+        auto* focused=QApplication::focusWidget();
+        require(focused,"Delete must have a keyboard target");
+        QTest::keyClick(focused,Qt::Key_Delete);
+    });
+    require(!hierarchyItem(*tree,"room") && hierarchyItem(*tree,"hud") && cn::readJson(sourcePath)==source &&
+            cn::readJson(dependentPath)==dependent,"Delete must edit drafts, preserve Canvas and leave the files until save");
+    require(document("interactions")==withoutMap && !sceneCanvas(studio,"interactions")->world(),
+            "Deleting the mechanic's map must preserve its camera, player and map items as authored");
+
+    auto cleared=dependent;
+    for (const auto* field:{"backgroundScene","backgroundMap","backgroundSpawn"}) cleared.erase(field);
+    cleared.at("objects").front()["on_enter"]=Json::array({unrelated});
+    require(document("mansion")==cleared,"The referring scene must retain actions unrelated to the deleted map");
+    tree->setFocus();
+    undo->trigger();
+    require(document("mansion")==dependent,"One Studio Undo from the referring scene must restore every link");
+    const auto restored=document("interactions");
+    require(restored.at("defaultMap")=="room" && cn::findNode(restored.at("objects"),"room"),
+            "The same Undo must restore the map and its default binding");
+
+    const auto accepted=apply(preview());
+    require(accepted.at("ok")==true && accepted.at("applied")==true && !hierarchyItem(*tree,"room"),
+            "Confirmed Agent deletion must run the same operation");
+    require(agent({{"action","save"},{"scene","interactions"}}).at("ok")==true &&
+            cn::readJson(dependentPath)==cleared && cn::readJson(sourcePath)==withoutMap &&
+            cn::readJson(project.asset(mapFile))==mapAsset && project.validate().empty(),
+            "A mapless mechanic must save as a valid scene and leave the map asset intact");
+    require(agent({{"action","undo"},{"scene","interactions"}}).at("ok")==true &&
+            document("mansion")==dependent && document("interactions")==restored,
+            "One Agent Undo after saving must restore the map and all links in the drafts");
+    require(agent({{"action","redo"},{"scene","mansion"}}).at("ok")==true &&
+            document("mansion")==cleared && !hierarchyItem(*tree,"room"),
+            "One Agent Redo from the other scene must reapply the linked edit");
+    const auto finalSource=document("interactions");
+    require(finalSource==withoutMap,"Redo must remove the map and its bindings again");
+
+    const auto alternative="Assets/Maps/alternative.map";
+    cn::writeJson(project.asset(alternative),cn::studio::newEditableMapAsset("alternative"));
+    const auto setBinding=[&](const char* target){
+        tree->setCurrentItem(hierarchyItem(*tree,target));
+        auto* binding=studio.findChild<QScrollArea*>("studioInspector")->widget()->findChild<QLineEdit*>("inspector..mapFile");
+        require(binding,"A map or an empty mechanic must offer a map file binding");
+        binding->setText(QString::fromUtf8(alternative));
+        binding->setModified(true);
+        QMetaObject::invokeMethod(binding,"editingFinished");
+    };
+    setBinding("top-down");
+    const auto attached=document("interactions");
+    const auto* attachedMap=cn::findNode(attached.at("objects"),"top-down/map");
+    require(attachedMap && attachedMap->at("mapFile")==alternative && sceneCanvas(studio,"interactions")->world(),
+            "Choosing an asset on the empty mechanic must attach a map and restore the world view");
+    require(agent({{"action","undo"},{"scene","interactions"}}).at("ok")==true && document("interactions")==withoutMap,
+            "One Undo must detach the newly attached map");
+    require(agent({{"action","undo"},{"scene","interactions"}}).at("ok")==true && document("interactions")==restored,
+            "The deletion must still be undoable after undoing the attachment");
+
+    const auto replacementReview=review("replaceMapReferences",QMessageBox::Yes,[&]{ setBinding("room"); });
+    require(replacementReview.contains("backgroundSpawn") && replacementReview.contains("on_enter[1].spawn"),
+            "Replacement must report points that are missing in the new map");
+    auto rebound=document("interactions");
+    auto* replaced=cn::findNode(rebound.at("objects"),"room");
+    require(replaced && replaced->at("mapFile")==alternative && rebound.at("defaultMap")=="room",
+            "Replacing the source must preserve the instance identity and scene's default map");
+    *replaced=*cn::findNode(restored.at("objects"),"room");
+    require(rebound==restored,"The replacement must preserve the camera, player, map items and Canvas");
+    auto redirected=dependent;
+    redirected.erase("backgroundSpawn");
+    redirected.at("objects").front().at("on_enter").back().erase("spawn");
+    require(document("mansion")==redirected,"The background and transition must keep targeting the replaced map");
+    tree->setFocus();
+    undo->trigger();
+    require(document("mansion")==dependent && document("interactions")==restored,
+            "One Undo from a referring scene must restore the previous map and both spawn links");
+}
+
 void hierarchyWorkflow(const fs::path& starter) {
     QTemporaryDir directory;
     require(directory.isValid(),"Temporary directory must be available");
@@ -1239,6 +1577,7 @@ void hierarchyWorkflow(const fs::path& starter) {
     second["children"]=Json::array({{{"id","other-map-prop"},{"type","Object"},{"x",0},{"y",0}}});
     scene.at("objects").push_back(second);
     scene.at("objects").push_back({{"id","hud-copy"},{"name","HUD"},{"type","Interface"},{"asset","Assets/UI/hud.ui"}});
+    cn::normalizeMechanicObjects(scene.at("objects"));
     cn::writeJson(sceneFile,scene);
     cn::Document model(sceneFile);
     cn::studio::createEditorFolder(model,"living-room","map","Living Room",{"lamp-node","switch-node"});
@@ -1518,16 +1857,8 @@ void hierarchyWorkflow(const fs::path& starter) {
             "Scene Undo must restore the enabled UI instance");
     tree->setCurrentItem(tree->topLevelItem(0));
     refreshAdd();
-    require(addMenu->actions().size()==3&&menuAction("createSceneMap")&&menuAction("createSceneCanvas")&&menuAction("createSceneNovel"),
-            "The scene root should only offer Map 2D, Canvas and Visual Novel");
-    chooseFile("createSceneCanvas","Assets/UI/hud.ui");
-    result=saved();
-    require(std::ranges::any_of(result.at("objects"),[](const Json& node){
-        return node.value("type","")=="Interface" && node.value("name","")=="Canvas" &&
-               node.value("asset","")=="Assets/UI/hud.ui";
-    }),"Adding a HUD must store an Interface in the active scene");
-    tree->setCurrentItem(tree->topLevelItem(0));
-    refreshAdd();
+    require(addMenu->actions().size()==3&&menuAction("createTopDownMechanic")&&menuAction("createSceneCanvas")&&menuAction("createSceneNovel"),
+            "The scene root should offer Top Down Mechanic, Canvas and Visual Novel");
     chooseFile("createSceneNovel","Assets/Novels/prologue.novel");
     result=saved();
     require(std::ranges::any_of(result.at("objects"),[](const Json& node){
@@ -1570,6 +1901,73 @@ void hierarchyWorkflow(const fs::path& starter) {
     mansion->trigger();
     require(workspace.layout().groupWith("scene:mansion"),"Selecting a map must open its scene tab");
 
+}
+
+void novelDraftWorkflow(const fs::path& starter,const fs::path& font) {
+    using namespace cn::studio::qt;
+    QTemporaryDir directory;
+    require(directory.isValid(),"A temporary project directory must be available");
+    const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Novel Draft",starter);
+    fs::create_directories(project.asset("Assets/Fonts"));
+    fs::copy_file(font,project.asset("Assets/Fonts/Montserrat-Regular.ttf"));
+    const auto script=project.asset("Assets/Novels/medical.novel");
+    const auto original=cn::readText(script);
+    StudioWindow studio;
+    studio.openProject(project.manifest,"medical-ward");
+    studio.show();
+    auto* browser=studio.findChild<QTreeView*>("projectAssets");
+    require(browser,"Studio must expose the project asset browser");
+    const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
+    require(model,"The Assets view must use the project file model");
+    const auto folder=QString::fromStdU16String(script.parent_path().u16string());
+    require(QTest::qWaitFor([&]{ return model->index(folder).isValid(); },3000),"Studio must list the Novels folder");
+    browser->expand(model->index(folder));
+    auto* menu=assetMenu(*browser,script);
+    require(menu,"The novel must be present in Assets");
+    auto* open=menu->findChild<QAction*>("openProjectAsset");
+    require(open,"Opening a novel must show its text editor");
+    menu->close();
+    open->trigger();
+    auto* play=studio.findChild<QPushButton*>("playNovelFromLabel");
+    auto* editor=play?dynamic_cast<AssetEditor*>(play->parentWidget()):nullptr;
+    auto* source=editor?editor->findChild<QPlainTextEdit*>("assetSource"):nullptr;
+    require(source && play,"The novel editor must expose Play from label");
+    source->moveCursor(QTextCursor::End);
+    source->insertPlainText("\nlabel only_in_draft:\n    \"This line has not been saved.\"\n    return\n");
+    bool choseLabel=false;
+    QTimer chooser;
+    QObject::connect(&chooser,&QTimer::timeout,&studio,[&]{
+        auto* dialog=qobject_cast<QInputDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        if (auto* items=dialog->findChild<QComboBox*>()) {
+            const auto draft=items->findText("only_in_draft");
+            if (draft>=0) {
+                items->setCurrentIndex(draft);
+                choseLabel=true;
+            }
+        }
+        dialog->accept();
+    });
+    chooser.start(10);
+    play->click();
+    chooser.stop();
+    if (!choseLabel) {
+        const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
+        throw std::runtime_error("The entry picker must show labels added in the unsaved draft. "+
+                                 (console?console->toPlainText().toStdString():std::string{}));
+    }
+    const auto stateFile=project.root()/".cnovels/QtPlaytest/player.json";
+    require(QTest::qWaitFor([&]{
+        if (!fs::is_regular_file(stateFile)) return false;
+        const auto state=cn::readJson(stateFile);
+        return state.value("novelText","")=="This line has not been saved." && state.value("novelBlock","")=="only_in_draft";
+    },3500),"Studio must launch the actual Player at the selected unsaved label");
+    require(source->document()->isModified() && cn::readText(script)==original,
+            "Play must keep both the draft and the file on disk intact");
+    auto* stop=studio.findChild<QAction*>("stopPlayer");
+    require(stop,"Studio must expose Stop for the draft preview");
+    stop->trigger();
+    require(QTest::qWaitFor([&]{ return !stop->isEnabled(); },2000),"The draft preview must stop");
 }
 
 void assetsAndDrafts(const fs::path& starter,const fs::path& font) {
@@ -1791,15 +2189,131 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         const auto button=[&](const char* id){ return inspector->widget()->findChild<QPushButton*>(id); };
         const auto add=[&]{
             hierarchy->setCurrentItem(hierarchy->topLevelItem(0));
-            auto* create=button("addInspectorMap2D");
+            auto* create=button("addInspectorTopDownMechanic");
             require(create&&create->isEnabled(),"The scene inspector must offer direct creation of a map");
             create->click();
             require(!QApplication::activeModalWidget(),"Adding a map must not open a file selector");
+        };
+        const auto sizeField=[&](const char* name){
+            return inspector->widget()->findChild<QDoubleSpinBox*>(QStringLiteral("inspector..")+QString::fromLatin1(name));
+        };
+        const auto resizeMap=[&](const char* name,int value){
+            auto* field=sizeField(name);
+            require(field && field->isEnabled(),"Top Down Mechanic must expose editable map dimensions");
+            field->setValue(value);
+            QMetaObject::invokeMethod(field,"editingFinished");
         };
         require(!fs::exists(project.asset("Assets/Map")),"Start with no default map asset directory");
         add();
         QTest::qWait(25);
         const auto firstMap=cn::readJson(project.asset(first));
+        const auto firstMapId=firstMap.at("object").at("id").get<std::string>();
+        auto* mapRow=hierarchyItem(*hierarchy,firstMapId);
+        auto* mechanicRow=hierarchy->currentItem();
+        require(mapRow && mechanicRow && mapRow->parent()==mechanicRow &&
+                mechanicRow->text(0)=="Top Down Mechanic" && mechanicRow->childCount()==4 &&
+                mechanicRow->child(0)->text(0)=="Camera" && mechanicRow->child(1)->text(0)=="Player" &&
+                mechanicRow->child(3)->text(0)=="Map Items",
+                "Creating an RPG mechanic should select it and show exactly its four branches");
+        require(!canvas->world()->playerObjectId.empty(),"The new map world uses the mechanic's explicit player");
+        const auto cameraId=mechanicRow->child(0)->data(0,Qt::UserRole).toString().toStdString();
+        require(sizeField("mapWidth")->value()==32 && sizeField("mapHeight")->value()==24,
+                "The inspector starts at the actual size of the map source");
+        resizeMap("mapWidth",36);
+        resizeMap("mapHeight",28);
+        require(canvas->world()->columns==36 && canvas->world()->rows==28,
+                "Editing each dimension must resize the canvas world");
+        auto* undoSize=studio.findChild<QAction*>("undoScene");
+        undoSize->trigger();
+        undoSize->trigger();
+        require(canvas->world()->columns==32 && canvas->world()->rows==24,
+                "Both map dimension changes should be undoable");
+        canvas->frameMap();
+        const auto cameraHandle=canvas->mapToCanvas({240,0}).toPoint();
+        require(canvas->rect().contains(cameraHandle),"The camera handle should be visible at the top of its view");
+        QTest::mouseClick(canvas,Qt::LeftButton,Qt::NoModifier,cameraHandle);
+        auto* cameraIcon=inspector->widget()->findChild<QComboBox*>("inspector..editorIcon");
+        require(hierarchy->currentItem()==hierarchyItem(*hierarchy,cameraId) && cameraIcon &&
+                cameraIcon->currentText()==QStringLiteral("Камера") && !cameraIcon->itemIcon(cameraIcon->currentIndex()).isNull(),
+                "The camera gizmo must select its camera and the inspector must show its default icon");
+        require(inspector->widget()->findChild<QDoubleSpinBox*>("inspector.camera.width") &&
+                button("inspectorAddComponent"),"Camera settings belong to a component on a regular Object");
+        const auto followField=[&]{ return inspector->widget()->findChild<QLineEdit*>("inspector.followObject.target"); };
+        require(followField() && followField()->text()=="Player","The default camera follows its sibling Player");
+        auto* currentMechanic=hierarchyItem(*hierarchy,firstMapId)->parent();
+        const auto firstMechanicId=currentMechanic->data(0,Qt::UserRole).toString().toStdString();
+        hierarchy->setCurrentItem(currentMechanic->child(1));
+        require(button("inspectorSection.player") && button("inspectorSection.sprite") &&
+            inspector->widget()->findChild<QDoubleSpinBox*>("inspector.movement.speed"),
+            "The player must expose its Player, Sprite and Movement components");
+        currentMechanic=hierarchyItem(*hierarchy,firstMechanicId);
+        hierarchy->setCurrentItem(currentMechanic->child(3));
+        require(button("inspectorSection.mapItems"),"Map Items must be a component on an editable Object");
+        auto* cameraMenu=studio.findChild<QPushButton*>("hierarchyAdd")->menu();
+        QMetaObject::invokeMethod(cameraMenu,"aboutToShow");
+        auto* addCamera=cameraMenu->findChild<QAction*>("createMapCamera");
+        require(addCamera,"A mechanic can create another camera in Map Items");
+        addCamera->trigger();
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,firstMechanicId));
+        const auto cameraField=[&]{ return inspector->widget()->findChild<QLineEdit*>("inspector..mainCamera"); };
+        const auto lock=[&]{ return inspector->widget()->findChild<QToolButton*>("inspectorLock"); };
+        auto* picker=inspector->widget()->findChild<QToolButton*>("inspector..mainCamera.pick");
+        require(cameraField() && cameraField()->text()=="Camera" && picker &&
+                lock() && !lock()->isChecked(),"Main Camera must show the default and offer an object picker");
+        bool pickerWorked=false;
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=QApplication::activeModalWidget();
+            if (!dialog) return;
+            auto* search=dialog->findChild<QLineEdit*>("objectReferenceSearch");
+            auto* results=dialog->findChild<QListWidget*>("objectReferenceResults");
+            auto* confirm=dialog->findChild<QPushButton*>("objectReferenceAdd");
+            if (search && results && confirm) {
+                search->setText(QStringLiteral("Map Items / Камера"));
+                if (results->count()==1 && confirm->isEnabled()) {
+                    pickerWorked=true;
+                    confirm->click();
+                    return;
+                }
+            }
+            dialog->close();
+        });
+        picker->click();
+        require(pickerWorked && cameraField()->text()==QStringLiteral("Map Items / Камера"),
+                "Searching for a nested camera and confirming must update Main Camera");
+        lock()->click();
+        require(lock()->isChecked(),"The inspector lock should be set");
+        const auto dropReference=[&](QTreeWidgetItem* item){
+            hierarchy->setCurrentItem(item);
+            require(lock()->isChecked() && cameraField() && cameraField()->text()==QStringLiteral("Map Items / Камера"),
+                "Selecting a drag source must keep the original mechanic pinned");
+            std::unique_ptr<QMimeData> source(hierarchy->model()->mimeData({hierarchy->currentIndex()}));
+            require(bool(source),"The hierarchy must provide drag data for scene objects");
+            const auto actions=hierarchy->model()->supportedDragActions();
+            auto* field=cameraField()->parentWidget();
+            const auto point=field->rect().center();
+#if QT_VERSION >= QT_VERSION_CHECK(6,12,0)
+            QDragEnterEvent enter(QPointF(point),actions,source.get(),Qt::LeftButton,Qt::NoModifier);
+#else
+            QDragEnterEvent enter(point,actions,source.get(),Qt::LeftButton,Qt::NoModifier);
+#endif
+            QApplication::sendEvent(field,&enter);
+            if (!enter.isAccepted()) return false;
+            QDropEvent drop(point,actions,source.get(),Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(field,&drop);
+            return drop.isAccepted() && drop.dropAction()==Qt::CopyAction;
+        };
+        require(!dropReference(hierarchyItem(*hierarchy,firstMechanicId)->child(1)),
+                "The Main Camera field must reject objects without a Camera component");
+        require(dropReference(hierarchyItem(*hierarchy,cameraId)) && cameraField()->text()=="Camera" &&
+                hierarchyItem(*hierarchy,cameraId)->parent()==hierarchyItem(*hierarchy,firstMechanicId),
+                "Dropping a camera should set the reference without moving it in the hierarchy");
+        lock()->click();
+        require(!lock()->isChecked() && !cameraField() && followField(),
+                "Unlocking must switch the inspector to the currently selected camera");
+        undoSize->trigger();
+        undoSize->trigger();
+        undoSize->trigger();
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,firstMapId));
         auto legacy=firstMap;
         auto& legacyLayer=legacy["object"]["children"].front();
         legacyLayer["type"]="TileMap2D";
@@ -1811,26 +2325,31 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
                 cn::loadMap2D(project,compatible).front.front().name==legacyLayer.at("id"),
                 "Old map files must adopt the component and preserve foreground placement");
         auto* summary=inspector->widget()->findChild<QFrame*>("inspectorSummary");
-        require(summary && summary->findChild<QPushButton*>("openMapTools") &&
-                summary->findChild<QPushButton*>("openVisualMapEditor") && !button("storeComponentAs") &&
+        require(summary && !summary->findChild<QPushButton*>("openMapTools") &&
+                !summary->findChild<QPushButton*>("openVisualMapEditor") && !button("storeComponentAs") &&
                 !button("inspectorSection.tileMap") && !button("saveMapAsset") &&
                 !inspector->widget()->findChild<QLabel*>("mapAssetSaveStatus") &&
                 !inspector->widget()->findChild<QLineEdit*>("inspector..ambient"),
-                "The Map 2D main component offers both tools without a separate Map or save controls");
+                "The Map 2D main component should show map settings without editor shortcuts or save controls");
+        auto* autoEditor=button("inspectorSection.autoEditor");
+        auto* visualEditorButton=button("openVisualMapEditor");
+        require(autoEditor && visualEditorButton && !button("openMapTools") && !button("openTilePalette"),
+                "Auto Editor should have one entry point for the visual editor");
+        autoEditor->click();
+        require(visualEditorButton->parentWidget()->isHidden(),"The Auto Editor component can be collapsed");
+        autoEditor->click();
+        require(!visualEditorButton->parentWidget()->isHidden(),"The Auto Editor component can be expanded");
         require(canvas->world()->columns==32,"A new map must open immediately");
-        const auto spawn=canvas->world()->spawn;
-        const auto frame=canvas->grab().toImage();
-        const auto insidePlayer=canvas->mapToCanvas({spawn.x+2,spawn.y-6}).toPoint();
-        const auto nearbyFloor=canvas->mapToCanvas({spawn.x+8,spawn.y-6}).toPoint();
-        require(frame.valid(insidePlayer) && frame.valid(nearbyFloor) &&
-                frame.pixelColor(insidePlayer)==frame.pixelColor(nearbyFloor),
-                "A new map without a Player object must show only the floor at its default spawn");
         add();
         auto secondMap=cn::readJson(project.asset(second));
         mapId=secondMap.at("object").at("id");
         require(cn::readJson(project.asset(first))==firstMap&&hierarchyItem(*hierarchy,mapId),
                 "The suffix must advance and preserve the existing map");
-        button("openMapTools")->click();
+        const auto secondMechanicId=hierarchy->currentItem()->data(0,Qt::UserRole).toString().toStdString();
+        const auto itemsId=hierarchyItem(*hierarchy,mapId)->parent()->child(3)->data(0,Qt::UserRole).toString().toStdString();
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,mapId));
+        button("openVisualMapEditor")->click();
+        studio.findChild<QAction*>("visualOpenTilePalette")->trigger();
         auto* search=studio.findChild<QLineEdit*>("tilePaletteSearch");
         auto* sets=studio.findChild<QComboBox*>("projectTilesetPicker");
         auto* variants=studio.findChild<QListView*>("projectTileVariants");
@@ -1844,6 +2363,29 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
                 "Picking a tile should attach its project atlas");
         search->clear();
         auto* addMenu=studio.findChild<QPushButton*>("hierarchyAdd")->menu();
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,itemsId));
+        QMetaObject::invokeMethod(addMenu,"aboutToShow");
+        addMenu->findChild<QAction*>("createMapObject")->trigger();
+        const auto worldItemId=hierarchy->currentItem()->data(0,Qt::UserRole).toString().toStdString();
+        require(hierarchyItem(*hierarchy,worldItemId)->parent()==hierarchyItem(*hierarchy,itemsId),
+                "A regular object appears under Map Items");
+        selectInspectorMenuAction(*button("inspectorAddComponent"),QStringLiteral("Collider 2D"));
+        require(canvas->world()->furniture.contains(worldItemId),
+                "The map renderer and placement system load items from the sibling branch");
+        const auto itemAt=inspectorPosition(studio);
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
+        auto* mechanicGrid=inspector->widget()->findChild<QComboBox*>("inspector..tileSize");
+        require(mechanicGrid,"The mechanic exposes the shared grid");
+        mechanicGrid->setCurrentIndex(2);
+        QMetaObject::invokeMethod(mechanicGrid,"activated",Qt::DirectConnection,Q_ARG(int,2));
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,worldItemId));
+        require(canvas->world()->tileWidth==32 && inspectorPosition(studio)==itemAt*2,
+                "Map Items keep their cell positions when the parent grid changes");
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
+        mechanicGrid=inspector->widget()->findChild<QComboBox*>("inspector..tileSize");
+        mechanicGrid->setCurrentIndex(1);
+        QMetaObject::invokeMethod(mechanicGrid,"activated",Qt::DirectConnection,Q_ARG(int,1));
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,itemsId));
         QMetaObject::invokeMethod(addMenu,"aboutToShow");
         addMenu->findChild<QAction*>("createMapObject")->trigger();
         const auto objectId=hierarchy->currentItem()->data(0,Qt::UserRole).toString().toStdString();
@@ -1851,6 +2393,7 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         require(addComponent,"A regular map object must offer Add Component");
         selectInspectorMenuAction(*addComponent,"Tile Map 2D");
         require(hierarchyItem(*hierarchy,objectId)->isSelected() &&
+                hierarchyItem(*hierarchy,objectId)->parent()==hierarchyItem(*hierarchy,mapId) &&
                 inspector->widget()->findChild<QDoubleSpinBox*>("inspector.tileLayer.orderInLayers"),
                 "Attaching Tile Map 2D must preserve the existing object and expose the component order");
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,mapId));
@@ -1991,6 +2534,9 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         require(canvas->world()->back.at(canvas->world()->back.size()-2).displayedTile(33,0)==1,
                 "Undoing a neighbor stroke restores the base appearance");
         studio.findChild<QAction*>("redoScene")->trigger();
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
+        resizeMap("mapWidth",36);
+        resizeMap("mapHeight",28);
         studio.findChild<QAction*>("saveScene")->trigger();
         const auto saved=cn::readJson(sceneFile);
         const auto* map=cn::findMap2D(saved.at("objects"),mapId);
@@ -1998,6 +2544,12 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
                 cn::sceneMap(saved)->at("id")==cn::sceneMap(original)->at("id"),
                 "Scene save should store the map reference without duplicating its hierarchy");
         const auto stored=cn::readMapFile(project,second).at("object");
+        const auto resized=cn::loadMap2D(project,stored);
+        require(resized.columns==36 && resized.rows==28,"Saving stores the final map dimensions in its asset");
+        const auto* savedItems=cn::findNode(saved.at("objects"),itemsId);
+        require(savedItems && cn::findNode(savedItems->at("children"),worldItemId) &&
+                !cn::findNode(stored.at("children"),worldItemId),
+                "Map Items are persisted in the scene outside the tile map file");
         const auto* layer=cn::findNode(stored.at("children"),layerId);
         const auto* tile=cn::findNode(stored.at("children"),tileId);
         const auto* sampled=cn::findNode(stored.at("children"),layerId+"/2,1");
@@ -2006,10 +2558,17 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
                 layer && layer->at("type")=="Object" && layer->at("tileLayer").at("orderInLayers")==-5,
                 "The map stores tile components on regular objects and the eyedropper copies smart rules");
         const auto loaded=project.readScene("interactions");
-        const auto world=cn::loadMap2D(project,*cn::findSceneMap(loaded.at("objects"),mapId));
+        const auto world=cn::loadSceneMap2D(project,loaded.at("objects"),*cn::findSceneMap(loaded.at("objects"),mapId));
         const auto& loadedLayer=world.back.at(world.back.size()-2);
-        require(loadedLayer.cells[33]==1 && loadedLayer.displayedTile(33,0)==2,
-                "The runtime recomputes smart tile appearance from the saved map");
+        const auto tileSlot=world.columns+1;
+        require(loadedLayer.cells[tileSlot]==1 && loadedLayer.displayedTile(tileSlot,0)==2 && world.furniture.contains(worldItemId),
+                "Reloading composes saved tiles and the separate scene items into one playable world");
+        auto preview=loaded;
+        auto* previewMap=cn::findNode(preview.at("objects"),mapId);
+        (*previewMap)["backgroundColor"]="#FF123456";
+        cn::loadSceneMapFiles(project,preview);
+        require(cn::findNode(preview.at("objects"),mapId)->at("backgroundColor")=="#FF123456",
+                "Play can use an edited map snapshot inside the mechanic without reloading its saved map");
         require(studio.close(),"The saved map and scene should close cleanly");
     }
     StudioWindow reopened;
@@ -2017,7 +2576,8 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
     auto* tree=reopened.findChild<QTreeWidget*>("sceneHierarchy");
     tree->setCurrentItem(hierarchyItem(*tree,mapId));
     const auto& reopenedWorld=*sceneCanvas(reopened,"interactions")->world();
-    require(reopenedWorld.back.at(reopenedWorld.back.size()-2).cells[33]==1,
+    require(reopenedWorld.columns==36 && reopenedWorld.rows==28 &&
+        reopenedWorld.back.at(reopenedWorld.back.size()-2).cells[reopenedWorld.columns+1]==1,
             "Opening the saved scene should reload the native map contents");
 }
 
@@ -2037,21 +2597,23 @@ void componentFilesWorkflow(const fs::path& starter) {
     const auto base=[&]{ return inspector->widget()->findChild<QFrame*>("inspectorSummary"); };
     tree->setCurrentItem(tree->topLevelItem(0));
     auto* icons=base()->findChild<QComboBox*>("inspector..editorIcon");
-    require(icons && icons->count()==9 && base()->findChild<QLineEdit*>("inspector..name") &&
+    require(icons && icons->count()==10 && base()->findChild<QLineEdit*>("inspector..name") &&
             base()->findChild<QCheckBox*>("inspector..enabled"),"Scene places its common controls in the first component");
-    inspector->widget()->findChild<QPushButton*>("addInspectorMap2D")->click();
+    inspector->widget()->findChild<QPushButton*>("addInspectorTopDownMechanic")->click();
     const auto owner=cn::readMapFile(project,"Assets/Map/Map2D.map").at("object").at("id").get<std::string>();
     auto* grid=base()->findChild<QComboBox*>("inspector..tileSize");
-    require(grid && grid->count()==4,"Map exposes all four grid sizes");
+    require(grid && grid->count()==4,"Top Down Mechanic exposes all four grid sizes");
     grid->setCurrentIndex(3);
     QMetaObject::invokeMethod(grid,"activated",Qt::DirectConnection,Q_ARG(int,3));
     auto* world=sceneCanvas(studio,sceneId);
-    require(world->world() && world->world()->tileWidth==64,"Changing Map 2D's grid updates the scene");
+    require(world->world() && world->world()->tileWidth==64,"Changing the mechanic's grid updates the map");
     auto* color=base()->findChild<QLineEdit*>("inspector..gridColor");
     color->setText("#80224466");
     color->setModified(true);
     QMetaObject::invokeMethod(color,"editingFinished");
     require(world->world()->gridColor.a==128 && world->world()->gridColor.g==68,"Grid color preserves alpha");
+    tree->setCurrentItem(hierarchyItem(*tree,owner));
+    require(!base()->findChild<QComboBox*>("inspector..tileSize"),"Map 2D inherits the grid from the mechanic");
 
     auto* lighting=inspector->widget()->findChild<QCheckBox*>("inspector..lighting");
     if (lighting->isChecked()) lighting->click();
@@ -2201,6 +2763,9 @@ void componentFilesWorkflow(const fs::path& starter) {
     require(cn::Project::open(project.manifest).scenePath(sceneId)==sceneFile &&
             cn::findNode(cn::readJson(sceneFile).at("objects"),"transferred-canvas"),
             "Scene Save As binds the manifest to the file containing the hierarchy");
+    auto& workspace=*static_cast<Workspace*>(studio.findChild<QWidget*>("studioWorkspace"));
+    const auto [sceneTitle,sceneIcon]=workspaceTab(workspace,"scene:"+sceneId);
+    require(sceneTitle=="Renamed.scene" && sceneIcon.isNull(),"Save As updates the filename and clears the modified marker");
 }
 
 void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
@@ -2210,7 +2775,10 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     const auto root=fs::path(directory.path().toStdU16String());
     const auto project=cn::Project::create(root,"Catalog Project",starter);
     const auto catalog=assetCatalog(packages,{});
-    require(catalog.errors.empty() && catalog.packages.size()==4,"Studio should ship four readable resource packages");
+    const std::set<std::string> fontTitles{"Not Jam Novel 16","Not Jam Laika 14","Vyaz Pixel","Tiny5",
+                                           "Departure Mono","Press Start 2P","Bone Pixel"};
+    require(catalog.errors.empty() && catalog.packages.size()==4+fontTitles.size(),
+            "Studio should ship the four Locked packs and seven readable font packs");
     const auto before=cn::readText(project.manifest);
 
     {
@@ -2218,8 +2786,11 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         StudioWindow studio;
         studio.openProject(empty.manifest,"interactions");
         studio.show();
-        studio.findChild<QPushButton*>("addInspectorMap2D")->click();
-        studio.findChild<QPushButton*>("openMapTools")->click();
+        studio.findChild<QPushButton*>("addInspectorTopDownMechanic")->click();
+        auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+        tree->setCurrentItem(tree->currentItem()->child(2));
+        studio.findChild<QPushButton*>("openVisualMapEditor")->click();
+        studio.findChild<QAction*>("visualOpenTilePalette")->trigger();
         auto* sets=studio.findChild<QComboBox*>("projectTilesetPicker");
         auto* openStore=studio.findChild<QPushButton*>("tilePaletteAssetStore");
         require(sets && sets->count()==0 && openStore && openStore->isVisible(),
@@ -2232,7 +2803,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         const auto package=std::ranges::find(catalog.packages,std::string("Locked-Tiles"),&AssetPackage::id);
         require(package!=catalog.packages.end() && importAssetPackage(empty,*package),
                 "The bundled package must import into the empty project");
-        studio.findChild<QPushButton*>("openMapTools")->click();
+        studio.findChild<QAction*>("visualOpenTilePalette")->trigger();
         require(sets->count()>0 && sceneCanvas(studio,"interactions")->world()->atlases.empty(),
                 "Imported atlases should appear in the project palette without attaching them all to the map");
     }
@@ -2242,13 +2813,23 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     panel.show();
     auto* list=panel.findChild<QListWidget*>("assetStorePackages");
     auto* import=panel.findChild<QPushButton*>("assetStoreImport");
-    require(list && import && list->count()==4,"Qt must list all four supplied packages");
+    require(list && import && std::size_t(list->count())==catalog.packages.size(),
+            "Qt must list all supplied packages");
     const auto tiles=std::ranges::find(catalog.packages,std::string("Locked-Tiles"),&AssetPackage::id);
     panel.showTilesets();
     require(tiles!=catalog.packages.end() &&
-            list->findItems(QString::fromStdString(tiles->title),Qt::MatchExactly).size()==1 && list->count()<4,
+            list->findItems(QString::fromStdString(tiles->title),Qt::MatchExactly).size()==1 &&
+            list->findItems("Tiny5",Qt::MatchExactly).empty(),
             "The Store filter must show tile packages and exclude packages without atlases");
-    panel.findChild<QCheckBox*>("assetStoreTilesOnly")->setChecked(false);
+    auto* fontsOnly=panel.findChild<QCheckBox*>("assetStoreFontsOnly");
+    require(fontsOnly,"The native Store must have a font filter");
+    fontsOnly->setChecked(true);
+    require(!panel.findChild<QCheckBox*>("assetStoreTilesOnly")->isChecked() &&
+            std::size_t(list->count())==fontTitles.size(),"The font filter must show only font packages");
+    for (const auto& title : fontTitles)
+        require(list->findItems(QString::fromStdString(title),Qt::MatchExactly).size()==1,
+                "Each font must be listed as its own package");
+    fontsOnly->setChecked(false);
     for (int row=0; row<list->count(); ++row) {
         list->setCurrentRow(row);
         require(import->isEnabled(),"A package that is absent should be importable");
@@ -2258,6 +2839,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                 "The Asset Store must record an imported package in the project");
         const auto destination=project.asset(package.projectFolder());
         require(fs::is_regular_file(destination/"LICENSE.txt"),"Every imported pack must carry its license");
+        unsigned fonts=0;
         for (const auto& entry : fs::recursive_directory_iterator(destination)) {
             if (entry.path().extension()==".furniture") {
                 const auto furniture=cn::readJson(entry.path());
@@ -2268,7 +2850,18 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                 const auto tileset=cn::readJson(entry.path());
                 require(fs::is_regular_file(entry.path().parent_path()/tileset.at("image").get<std::string>()),
                         "An imported tileset must retain its atlas");
+            } else if (entry.path().extension()==".ttf" || entry.path().extension()==".otf") {
+                ++fonts;
+                const QRawFont face(QString::fromStdU16String(entry.path().u16string()),24);
+                require(face.isValid(),"An imported project font must be readable");
+                for (const auto ch : QStringLiteral("Пойдём домой. Let's go home."))
+                    require(face.supportsCharacter(ch),"The imported font must cover both specimen lines");
             }
+        }
+        if (fontTitles.contains(package.title)) {
+            require(fonts==1,"Each font package must import exactly one project font");
+            require(cn::readText(destination/"LICENSE.txt")==cn::readText(package.directory/"LICENSE.txt"),
+                    "The author license must accompany the imported font");
         }
         const auto userFile=destination/"My-Notes.txt";
         cn::writeText(userFile,"author edits");
@@ -2432,15 +3025,132 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
             "An import that fails after copying content must not expose a partial package");
 }
 
+void firstLaunchWorkflow(QApplication& app) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"A temporary directory is required for Studio settings");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,directory.path());
+    const auto settingsFile=directory.filePath("studio.ini");
+    QSettings settings(settingsFile,QSettings::IniFormat);
+    QLocale::setDefault(QLocale("fr_FR"));
+
+    const auto visibleLauncher=[] {
+        for (auto* window : QApplication::topLevelWidgets()) {
+            if (auto* launcher=window->findChild<QWidget*>("projectLauncher"); launcher && launcher->isVisible())
+                return launcher;
+        }
+        throw std::runtime_error("Studio should show the project launcher");
+    };
+    const auto schedule=[&](auto check) {
+        QTimer::singleShot(0,&app,[check=std::move(check),&app] {
+            try { check(); }
+            catch (const std::exception& error) {
+                std::cerr << error.what() << '\n';
+                app.exit(1);
+            }
+        });
+    };
+    schedule([&] {
+        auto* launcher=visibleLauncher();
+        auto* heading=launcher->findChild<QLabel*>("launcherWelcomeTitle");
+        auto* english=launcher->findChild<QPushButton*>("launcherLanguage_en");
+        auto* russian=launcher->findChild<QPushButton*>("launcherLanguage_ru");
+        auto* next=launcher->findChild<QPushButton*>("launcherContinue");
+        require(heading && english && russian && next,"First launch should show the greeting and language choices");
+        require(heading->text()=="Welcome to C-Novel-Studio!" && english->isChecked() && next->text()=="Continue",
+                "English should be selected regardless of the previous locale");
+        require(!english->icon().pixmap(32,24).isNull() && !russian->icon().pixmap(32,24).isNull(),
+                "Both flag icons must be available as app resources");
+        QTest::mouseClick(russian,Qt::LeftButton);
+        require(russian->isChecked() && next->text()==QStringLiteral("Продолжить"),
+                "Changing languages should update the welcome screen immediately");
+        QTest::mouseClick(english,Qt::LeftButton);
+        require(next->text()=="Continue","The welcome screen should switch back to English");
+        const std::pair<const char*,const char*> additionalLanguages[]={
+            {"es","Continuar"},{"fr","Continuer"},{"de","Weiter"},
+        };
+        for (const auto& [code,caption] : additionalLanguages) {
+            auto* button=launcher->findChild<QPushButton*>(QString("launcherLanguage_")+code);
+            require(button && !button->icon().pixmap(32,24).isNull(),
+                    "Every additional language needs a visible choice and a bundled flag");
+            QTest::mouseClick(button,Qt::LeftButton);
+            require(button->isChecked() && next->text()==caption && QLocale().name().startsWith(QString(code)+"_"),
+                    "Changing languages should update both the welcome text and the locale");
+        }
+        QTest::mouseClick(russian,Qt::LeftButton);
+        require(!settings.contains("studioLanguage"),"A tentative selection should only be saved after Continue");
+        QTest::mouseClick(next,Qt::LeftButton);
+        schedule([&] {
+            auto* launcher=visibleLauncher();
+            auto* create=launcher->findChild<QPushButton*>("launcherCreateProject");
+            require(create && create->accessibleName()==QStringLiteral("Создать проект"),
+                    "Continue should open the project chooser in the selected language");
+            require(settings.value("studioLanguage")=="ru","Continue should remember the selected language");
+            app.exit(0);
+        });
+    });
+    require(cn::studio::qt::runStudio(app,settings,{},{})==0,"First-launch flow should succeed");
+
+    QSettings reopened(settingsFile,QSettings::IniFormat);
+    schedule([&] {
+        auto* launcher=visibleLauncher();
+        auto* create=launcher->findChild<QPushButton*>("launcherCreateProject");
+        require(!launcher->findChild<QWidget*>("launcherWelcome") && create &&
+                create->accessibleName()==QStringLiteral("Создать проект"),
+                "The next launch should open directly on the Russian project chooser");
+        app.exit(0);
+    });
+    require(cn::studio::qt::runStudio(app,reopened,{},{})==0,"Studio should reopen using the saved language");
+
+    QSettings englishSettings(directory.filePath("english.ini"),QSettings::IniFormat);
+    schedule([&] {
+        auto* next=visibleLauncher()->findChild<QPushButton*>("launcherContinue");
+        require(next,"Fresh Studio settings should show the welcome screen");
+        QTest::mouseClick(next,Qt::LeftButton);
+        schedule([&] {
+            auto* launcher=visibleLauncher();
+            auto* create=launcher->findChild<QPushButton*>("launcherCreateProject");
+            require(create && create->accessibleName()=="Create Project" && englishSettings.value("studioLanguage")=="en",
+                    "Continuing with the default should open the English project chooser and persist English");
+            auto* french=launcher->window()->findChild<QAction*>("studioLanguage_fr");
+            require(french,"Returning users should be able to select a new language in the Edit menu");
+            french->trigger();
+            require(QSettings().value("studioLanguage")=="fr" && create->accessibleName()=="Create Project",
+                    "Selecting a language in the editor should save the preference for the next launch");
+            app.exit(0);
+        });
+    });
+    require(cn::studio::qt::runStudio(app,englishSettings,{},{})==0,"Studio should accept the default English");
+
+    QSettings preference;
+    schedule([&] {
+        auto* create=visibleLauncher()->findChild<QPushButton*>("launcherCreateProject");
+        require(create && create->accessibleName()==QStringLiteral("Créer un projet"),
+                "The next launch should use the language chosen in the editor");
+        app.exit(0);
+    });
+    require(cn::studio::qt::runStudio(app,preference,{},{})==0,"Studio should apply language changes after restart");
+}
+
 }
 
 int main(int argc,char** argv) {
-    if (argc!=4) return 1;
+    const bool novelOnly=argc==5 && std::string_view(argv[4])=="--novel-draft-only";
+    const bool firstLaunchOnly=argc==2 && std::string_view(argv[1])=="--first-launch-only";
+    const bool canvasCreationOnly=argc==2 && std::string_view(argv[1])=="--canvas-creation-only";
+    if (argc!=4 && !novelOnly && !firstLaunchOnly && !canvasCreationOnly) return 1;
     QApplication app(argc,argv);
     cn::studio::qt::applyStudioTheme(app);
     if (!SDL_Init(0)) return 1;
     int result=0;
-    try { assetFilesWorkflow(argv[1]); sceneOriginWorkflow(argv[1]); sceneUiWorkflow(argv[1],argv[2]); responsiveComponentsWorkflow(argv[1],argv[2]); workflow(argv[1],argv[2]); workspaceWorkflow(argv[1]); hierarchyWorkflow(argv[1]); assetsAndDrafts(argv[1],argv[2]); componentFilesWorkflow(argv[1]); assetStoreWorkflow(argv[1],argv[3]); }
+    try {
+        if (firstLaunchOnly) firstLaunchWorkflow(app);
+        else if (novelOnly) novelDraftWorkflow(argv[1],argv[2]);
+        else if (canvasCreationOnly) canvasCreationWorkflow();
+        else {
+            deleteMapAfterFirstClick(argv[1]); deleteMapWithReferences(argv[1]); assetFilesWorkflow(argv[1]); sceneOriginWorkflow(argv[1]); sceneUiWorkflow(argv[1],argv[2]); responsiveComponentsWorkflow(argv[1],argv[2]); workflow(argv[1],argv[2]); workspaceWorkflow(argv[1]); hierarchyWorkflow(argv[1]); assetsAndDrafts(argv[1],argv[2]); componentFilesWorkflow(argv[1]); assetStoreWorkflow(argv[1],argv[3]);
+        }
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; result=1; }
     SDL_Quit();
     return result;

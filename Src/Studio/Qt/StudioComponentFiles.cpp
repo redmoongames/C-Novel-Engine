@@ -1,6 +1,5 @@
 #include "Studio/Qt/StudioComponentFiles.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
-#include "Studio/Qt/Workspace.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Studio/HierarchyEditing.hpp"
 
@@ -181,10 +180,15 @@ void StudioWindow::storeComponentAs(std::string selection) {
         throw std::runtime_error("Выберите свободное имя файла");
     if (map) {
         saveMapAsset(*project_,*node);
-        writeJson(file,mapFileData(*node,document_->data));
+        const auto stored=fs::exists(file)?readMapFile(*project_,relative):Json{};
+        auto resource=mapFileData(*node,document_->data,stored.is_null()?nullptr:&stored);
+        if (stored.is_null()) resource["assetId"]=newMapAssetId();
+        writeJson(file,resource);
         document_->change([&](Json& data) {
             auto& target=*findNode(data.at("objects"),selection);
             target["mapFile"]=relative;
+            if (resource.contains("assetId")) target["mapAssetId"]=resource.at("assetId");
+            else target.erase("mapAssetId");
             normalizeMapSource(target);
             target.erase("storageAsset");
         });
@@ -197,12 +201,11 @@ void StudioWindow::storeComponentAs(std::string selection) {
         draftSave_.start();
     } else {
         auto data=document_->data;
-        saveSceneAssets(data);
+        saveSceneAssets(data,writeJson,&document_->savedData());
         writeJson(file,data);
         updateSceneFile(sceneId_,relative);
         document_->bindSavedFile(file);
         clearDraft(sceneId_);
-        workspace_->setTitle("scene:"+sceneId_,pathString(file.stem()));
         refreshInspector();
     }
     statusBar()->showMessage(tr("Сохранено в ассетах"),3500);
@@ -216,7 +219,7 @@ void StudioWindow::updateSceneFile(const std::string& id,const std::string& path
     rebuildSceneMenu();
 }
 
-void StudioWindow::saveComponentFiles(const Json& scene) {
+void StudioWindow::saveComponentFiles(const Json& scene,const JsonWriter& write) {
     const auto drafts=uiSourceOverrides();
     const auto save=[&](auto& self,const Json& nodes)->void {
         for (const auto& node:nodes) {
@@ -224,7 +227,7 @@ void StudioWindow::saveComponentFiles(const Json& scene) {
             if (sceneRoot(node) && !binding.empty()) {
                 const auto file=project_->asset(binding);
                 if (fs::is_regular_file(file) && descriptorType(file)==sceneObjectType(node))
-                    writeJson(file,portableObject(*project_,node,scene,drafts));
+                    write(file,portableObject(*project_,node,scene,drafts));
             }
             if (node.contains("children")) self(self,node.at("children"));
         }
@@ -253,25 +256,20 @@ void StudioWindow::importComponentFile(const fs::path& source) {
     if (!document_) throw std::runtime_error("Откройте сцену для добавления компонента");
     const auto type=descriptorType(source);
     Json node,folders=Json::object();
-    const auto mapData=source.extension()==".map"?readJson(source):Json::object();
+    auto mapData=source.extension()==".map"?readJson(source):Json::object();
     if (isMapFile(mapData)) {
-        node=mapData.at("object");
-        folders=mapData.value("editorFolders",Json::object());
-        auto file=importAssetFile(*project_,source,"Assets/Map",".map");
-        const auto binding=file.lexically_relative(project_->root()).generic_string();
-        const auto bound=[&](const Json& scene) {
-            return std::ranges::any_of(scene.at("objects"),[&](const auto& item){ return item.value("mapFile","")==binding; });
-        };
-        for (const auto& [id,asset]:project_->data.at("scenes").items()) {
-            const auto open=documents_.find(id);
-            if (!(open!=documents_.end()?bound(open->second.document.data):
-                    fs::is_regular_file(project_->asset(asset)) && bound(readJson(project_->asset(asset))))) continue;
-            const auto copy=uniqueFile(file.parent_path(),file.filename(),".map");
-            fs::copy_file(file,copy);
-            file=copy;
-            break;
+        auto file=source;
+        if (!insideAssets(*project_,source)) {
+            file=uniqueFile(project_->asset("Assets/Map"),source.filename(),".map");
+            mapData["assetId"]=newMapAssetId();
+            writeJson(file,mapData);
         }
-        node["mapFile"]=file.lexically_relative(project_->root()).generic_string();
+        const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        addMapInstance(*project_,*document_,id,file.lexically_relative(project_->root()).generic_string());
+        document_->selectObject(id);
+        refreshMap();
+        selectObject(id);
+        return;
     } else if (!type.empty()) {
         const auto data=readJson(source);
         if (data.value("schema",0)!=1 || data.value("component",std::string{})!=type || sceneObjectType(data.at("object"))!=type)
@@ -288,6 +286,8 @@ void StudioWindow::importComponentFile(const fs::path& source) {
         if (type=="Map2D") {
             normalizeMapSource(node);
             node.erase("storageAsset");
+            node.erase("mapAssetId");
+            node.erase("mapObjectScope");
             node["mapFile"]=nextMapFile(*project_,document_->data);
         } else {
             auto file=importAssetFile(*project_,source,"Assets/Components",canvasSuffix);

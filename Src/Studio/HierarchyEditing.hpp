@@ -2,6 +2,8 @@
 
 #include "Core/Project.hpp"
 
+#include <map>
+
 namespace cn::studio {
 
 std::string objectEditorName(const Json& object);
@@ -17,6 +19,17 @@ void createEditorFolder(Document& document,const std::string& id,const std::stri
                         const std::string& name,const std::vector<std::string>& members={});
 void moveSceneHierarchy(Document& document,const std::vector<std::string>& ids,const std::string& target,HierarchyDrop drop);
 void deleteEditorFolder(Document& document,const std::string& id);
-void deleteSceneObjects(Document& document, const std::vector<std::string>& ids);
+
+struct SceneObjectEdit {
+    std::map<std::string,Json,std::less<>> scenes;
+    Json references=Json::array();
+    bool changesMap=false;
+};
+
+using ReadScene = std::function<const Json&(const std::string&)>;
+SceneObjectEdit planSceneDeletion(const Project& project,const std::string& scene,const std::vector<std::string>& ids,
+                                  const ReadScene& readScene);
+SceneObjectEdit planMapFileEdit(const Project& project,const std::string& scene,const std::string& target,
+                                const std::string& path,const ReadScene& readScene);
 
 }

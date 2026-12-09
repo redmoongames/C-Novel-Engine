@@ -1,0 +1,11 @@
+{
+  "type": "tileset",
+  "name": "surfaces",
+  "image": "surfaces-32.png",
+  "imagewidth": 96,
+  "imageheight": 192,
+  "tilewidth": 32,
+  "tileheight": 32,
+  "columns": 3,
+  "tilecount": 18
+}

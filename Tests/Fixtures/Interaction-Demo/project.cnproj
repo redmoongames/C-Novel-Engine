@@ -10,7 +10,9 @@
     "start": "Assets/Scenes/start.scene",
     "mansion": "Assets/Scenes/mansion.scene",
     "prologue": "Assets/Scenes/prologue.scene",
-    "interactions": "Assets/Scenes/interactions.scene"
+    "interactions": "Assets/Scenes/interactions.scene",
+    "medical-prologue": "Assets/Scenes/medical-prologue.scene",
+    "medical-ward": "Assets/Scenes/medical-ward.scene"
   },
   "variables": {
     "medical_door_open": false,

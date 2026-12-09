@@ -1,17 +1,21 @@
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/Qt/MapCanvas.hpp"
+#include "Studio/Qt/RoomPanel.hpp"
 #include "Studio/Qt/Workspace.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/SceneEditing.hpp"
 
 #include <QAction>
 #include <QActionGroup>
+#include <QButtonGroup>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPushButton>
+#include <QScrollArea>
 #include <QStyle>
 #include <QToolBar>
 #include <QVBoxLayout>
@@ -154,7 +158,32 @@ void StudioWindow::setupVisualMapEditor() {
     body->setObjectName("visualMapEditor");
     auto* layout=new QVBoxLayout(body);
     layout->setContentsMargins(8,8,8,8);
-    auto* toolbar=new QToolBar(body);
+    auto* modes=new QHBoxLayout;
+    auto* group=new QButtonGroup(body);
+    const auto addMode=[&](const QString& name,const char* id) {
+        auto* button=new QPushButton(name,body);
+        button->setObjectName(id);
+        button->setCheckable(true);
+        group->addButton(button);
+        modes->addWidget(button);
+        return button;
+    };
+    visualPlanButton_=addMode(tr("Планировщик помещений"),"visualPlanMode");
+    visualPaintButton_=addMode(tr("Покрас тайлов"),"visualPaintMode");
+    visualPaintButton_->setChecked(true);
+    modes->addStretch();
+    layout->addLayout(modes);
+    const auto setMode=[this](bool planning){
+        visualPlanning_=planning;
+        visualCanvas_->setTileSelection({});
+        visualCanvas_->cancelInteraction();
+        refreshVisualMapTools();
+        visualCanvas_->setFocus();
+    };
+    connect(visualPlanButton_,&QPushButton::clicked,this,[setMode]{setMode(true);});
+    connect(visualPaintButton_,&QPushButton::clicked,this,[setMode]{setMode(false);});
+
+    auto* toolbar=visualToolbar_=new QToolBar(body);
     toolbar->setObjectName("visualMapToolbar");
     toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
     toolbar->setIconSize(QSize(toolbarIconSize,toolbarIconSize));
@@ -218,7 +247,36 @@ void StudioWindow::setupVisualMapEditor() {
     visualCanvas_=new MapCanvas(body);
     visualCanvas_->setObjectName("visualMapCanvas");
     visualCanvas_->showCombatGuides(false);
-    layout->addWidget(visualCanvas_,1);
+    auto* main=new QHBoxLayout;
+    main->addWidget(visualCanvas_,1);
+    auto* roomScroll=visualRoomTools_=new QScrollArea(body);
+    roomScroll->setObjectName("visualRoomsTools");
+    roomScroll->setWidgetResizable(true);
+    roomScroll->setMinimumWidth(220);
+    roomScroll->setMaximumWidth(280);
+    visualRoomPanel_=new RoomPanel(roomScroll,RoomPanel::Presentation::Visual);
+    for (const auto& [tool,icon]:{std::pair{RoomPanel::Rectangle,Icon::Rectangle},std::pair{RoomPanel::Brush,Icon::Brush},
+         std::pair{RoomPanel::Erase,Icon::Erase},std::pair{RoomPanel::Fill,Icon::Fill},std::pair{RoomPanel::Select,Icon::Select}})
+        visualRoomPanel_->setToolIcon(tool,toolbarIcon(icon,body->palette()));
+    roomScroll->setWidget(visualRoomPanel_);
+    roomScroll->hide();
+    main->addWidget(roomScroll);
+    layout->addLayout(main,1);
+    visualRoomPanel_->onNewRoom=[this]{run([this]{addRoomRoot({},true);});};
+    visualRoomPanel_->onNewZone=[this]{run([this]{
+        if (addRoomZone()) {
+            visualRoomPanel_->setTool(RoomPanel::ZoneRectangle);
+            visualCanvas_->setFocus();
+        }
+    });};
+    visualRoomPanel_->onEdit=[this](const std::string& key,const Json& value){
+        run([&]{roomSetting(key,value,visualRoomPanel_->zone());});
+    };
+    visualRoomPanel_->onTargetChanged=[this]{
+        roomWall_.reset();
+        roomZone_=visualRoomPanel_->zone();
+        refreshRoomPanel();
+    };
     connect(fit,&QAction::triggered,visualCanvas_,&MapCanvas::frameMap);
     connect(palette,&QAction::triggered,this,[this]{ openTilePalette(true); });
     connect(visualTools_,&QActionGroup::triggered,this,[this]{
@@ -253,7 +311,6 @@ void StudioWindow::syncVisualMapEditor() {
         visualCanvas_->setMap(std::nullopt,Json::array(),false);
         visualCanvas_->setTileSelection({});
         visualSelectionLayer_.clear();
-        visualMapId_.clear();
         refreshInspector();
     }
 }
@@ -263,18 +320,23 @@ void StudioWindow::refreshVisualMap() {
     const auto* node=document_&&!activeAsset_?editingMap(*document_):nullptr;
     const auto mapId=node?node->at("id").get<std::string>():std::string{};
     const bool switched=visualSceneId_!=sceneId_ || visualMapId_!=mapId;
+    const bool newGeometry=node && canvas_ && canvas_->world() && (!visualCanvas_->world() ||
+        bool(canvas_->world()->room)!=bool(visualCanvas_->world()->room));
     if (visualSceneId_!=sceneId_) bindMapCanvas(sceneId_,visualCanvas_);
     visualSceneId_=sceneId_;
     visualMapId_=mapId;
     if (switched) {
         visualSelectionLayer_.clear();
+        visualCanvas_->setTileSelection({});
         smartTileBrush_=nullptr;
+        visualPlanning_=node && mapTileSource(*node).contains("roomLayout");
     }
-    if (node && canvas_->world()) {
-        visualCanvas_->setMap(canvas_->world(),node->value("children",Json::array()),switched,
+    if (newGeometry) visualCanvas_->setTileSelection({});
+    if (node && canvas_ && canvas_->world()) {
+        visualCanvas_->setMap(canvas_->world(),sceneMapChildren(document_->data.at("objects"),*node),switched,
                             document_->editorHidden,document_->editorLocked);
         visualCanvas_->setRootGizmos(document_->data,node);
-        if (switched) QTimer::singleShot(0,visualCanvas_,&MapCanvas::frameMap);
+        if (switched || newGeometry) QTimer::singleShot(0,visualCanvas_,&MapCanvas::frameMap);
     } else visualCanvas_->setMap(std::nullopt,Json::array(),false);
     refreshVisualMapTools();
 }
@@ -301,9 +363,32 @@ bool StudioWindow::visualBrushAvailable() const {
 
 void StudioWindow::refreshVisualMapTools() {
     if (!visualMapActive_) return;
-    const auto* layer=visualPaintLayer();
+    const bool roomEditing=visualRoomEditing();
+    const bool showRoomPanel=visualPlanning_ || roomEditing;
+    visualPlanButton_->setChecked(visualPlanning_);
+    visualPaintButton_->setChecked(!visualPlanning_);
+
+    // Keep map navigation and history visible in both modes.
+    for (auto* action:visualToolbar_->actions()) {
+        if (!action->objectName().startsWith("visualTool") && action->objectName()!="visualOpenTilePalette") continue;
+        action->setVisible(!showRoomPanel);
+    }
+    visualRoomTools_->setVisible(showRoomPanel);
+    if (showRoomPanel) {
+        const auto* world=visualCanvas_->world()?&*visualCanvas_->world():nullptr;
+        const auto* map=document_&&!activeAsset_?editingMap(*document_):nullptr;
+        const auto* room=roomEditing?&*world->room:nullptr;
+        if (!room) visualRoomPanel_->setInitializeCurrentMap(canInitializeRoomPlan());
+        visualRoomPanel_->setMode(visualPlanning_?RoomPanel::Plan:RoomPanel::Finish);
+        visualRoomPanel_->showRoom(project_?&*project_:nullptr,room&&map?&mapTileSource(*map):nullptr,
+            roomWall_,roomZone_,room?room->conflicts.size():0,room?room->orphanedFinish:0,world?world->tileWidth:0);
+    }
+    visualCanvas_->setRoomHighlight(visualPlanning_ && roomEditing,visualPlanning_ && roomEditing,
+        std::nullopt,showRoomPanel?visualRoomPanel_->zone():std::string{});
+    visualMapInfo_->setVisible(!showRoomPanel);
+    const auto* layer=showRoomPanel?nullptr:visualPaintLayer();
     const auto layerId=layer?layer->name:std::string{};
-    if (visualSelectionLayer_!=layerId || layerId.empty()) {
+    if (visualSelectionLayer_!=layerId) {
         visualSelectionLayer_=layerId;
         visualCanvas_->setTileSelection({});
         visualCanvas_->cancelInteraction();
@@ -314,8 +399,9 @@ void StudioWindow::refreshVisualMapTools() {
         const bool usesBrush=mode==MapTool::Brush || mode==MapTool::Fill || mode==MapTool::Rectangle;
         action->setEnabled(mode==MapTool::Hand || (layer && (!usesBrush || brush)));
     }
-    visualCanvas_->setHandTool(visualTool()==MapTool::Hand);
-    visualMapWarning_->setVisible(!layer);
+    visualCanvas_->setHandTool(!showRoomPanel && visualTool()==MapTool::Hand);
+    visualMapWarning_->setVisible(!showRoomPanel && !layer);
+    if (showRoomPanel) return;
     if (!layer) {
         visualMapInfo_->setText(tr("Выберите в иерархии объект с компонентом Tile Map 2D, чтобы начать на нем рисовать"));
         visualMapInfo_->setToolTip({});
@@ -325,6 +411,11 @@ void StudioWindow::refreshVisualMapTools() {
     visualMapInfo_->setText(tr("Выбран слой: %1").arg(name));
     if (!brush) visualMapInfo_->setToolTip(tr("Выберите тайл в палитре"));
     else visualMapInfo_->setToolTip(smartTileBrush_.is_null()?QString{}:tr("Кисть Smart Tile 2D"));
+}
+
+bool StudioWindow::visualRoomEditing() const {
+    return visualMapActive_ && visualCanvas_->world() && visualCanvas_->world()->room &&
+        (visualPlanning_ || !selectedTileLayer());
 }
 
 void StudioWindow::paintVisualTiles(std::span<const RoomCell> cells,std::uint32_t gid) {

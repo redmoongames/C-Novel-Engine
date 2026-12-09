@@ -645,6 +645,12 @@ bool CombatWorld::strike(SDL_FPoint player,SDL_Point facing,int damage) {
     return true;
 }
 
+std::optional<SDL_FPoint> CombatWorld::actorPosition(std::string_view id) const {
+    const auto actor=std::ranges::find(world_->actors,id,&Actor::id);
+    if (actor==world_->actors.end()) return std::nullopt;
+    return actor->feet;
+}
+
 void CombatWorld::submitSprites(std::vector<MapSprite>& output) const {
     for (const auto& actor : world_->actors) {
         if (actor.opacity()<=0.f || actor.sprite.image.empty()) continue;

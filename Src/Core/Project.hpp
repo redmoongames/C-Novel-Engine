@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -13,19 +14,39 @@
 namespace cn {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
+struct Project;
 inline constexpr auto scriptAssetsDirectory = "Assets/Scripts";
 
 std::string readText(const fs::path& path);
 Json readJson(const fs::path& path);
 void writeText(const fs::path& path, std::string_view text);
+void writeDurableText(const fs::path& path, std::string_view text);
 void writeJson(const fs::path& path, const Json& value);
+using JsonWriter=std::function<void(const fs::path&,const Json&)>;
 bool containsPath(const fs::path& base, const fs::path& candidate);
 Json* findNode(Json& nodes, std::string_view id);
 const Json* findNode(const Json& nodes, std::string_view id);
 const Json* sceneOwner(const Json& nodes,std::string_view id);
+const Json* topDownMechanic(const Json& nodes,std::string_view id);
+const Json* mechanicMember(const Json& mechanic,std::string_view type);
+const Json* mechanicMainCamera(const Json& mechanic,bool activeOnly=false);
+bool hasCameraComponent(const Json& node);
+bool hasCameraTargetPosition(const Json& node);
+const Json& componentSettings(const Json& node,std::string_view component);
+bool canFollowObject(const Json& nodes,const Json& camera,const Json& target);
+const Json* cameraFollowTarget(const Json& nodes,const Json& camera);
+bool cameraFollowsLegacyPlayer(const Json& camera);
+void normalizeMechanicObjects(Json& nodes);
+const Json* maplessMechanicCamera(const Json& nodes);
+bool isMechanicMap(const Json& nodes,std::string_view id);
+const Json& mapItemRoot(const Json& nodes,const Json& map);
 const Json* findSceneMap(const Json& nodes,std::string_view id={});
 const Json& mapTileSource(const Json& map);
 Json& mapTileSource(Json& map);
+inline constexpr int maxMapCellsPerAxis=4096;
+struct MapGridSize { int columns, rows; };
+MapGridSize readMapGridSize(const Json& dimensions);
+MapGridSize mapGridSize(const Project& project,const Json& map);
 bool isTileLayerObject(const Json& node);
 bool isTileObject(const Json& node);
 inline constexpr int maxTileLayerOrder=100000;
@@ -58,9 +79,22 @@ struct Project {
 };
 
 Json readMapFile(const Project& project,const std::string& path);
+struct MapResource {
+    std::string path;
+    Json data;
+};
+MapResource readMapResource(const Project& project,const Json& instance);
+Json mapInstanceProperties(const Json& map);
 void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing=false);
 
 struct Document {
+    struct LinkedScenes {
+        std::vector<std::string> ids;
+        std::string origin;
+        bool applied=true;
+        bool saved=false;
+    };
+    using HistoryGroup = std::shared_ptr<LinkedScenes>;
     explicit Document(fs::path file,const std::function<void(Json&)>& loadAssets={});
     fs::path path;
     Json data;
@@ -74,17 +108,27 @@ struct Document {
     std::set<std::string> editorHidden, editorLocked;
     bool isEditorHidden(const std::string& id) const;
     const std::string& baseRevision() const { return disk_; }
+    const Json& savedData() const { return saved_; }
 
     bool dirty() const;
     void change(const std::function<void(Json&)>& edit);
+    void replace(Json updated,HistoryGroup group={});
+    HistoryGroup historyGroup(bool redo) const;
+    bool hasGroupedHistory() const;
+    void reserveHistoryStep(bool redo);
     bool undo();
     bool redo();
     void save(const std::function<void(Json&)>& saveAssets={});
+    void markSaved(std::string revision,Json snapshot);
     void bindSavedFile(fs::path file);
 
 private:
+    struct HistoryEntry {
+        Json data;
+        HistoryGroup group;
+    };
     std::string disk_;
     Json saved_;
-    std::vector<Json> undo_, redo_;
+    std::vector<HistoryEntry> undo_, redo_;
 };
 }

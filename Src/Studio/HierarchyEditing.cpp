@@ -1,3 +1,4 @@
+#include "Core/Gameplay.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "World/Map2D.hpp"
@@ -28,43 +29,6 @@ void visitObjects(Item& nodes, const Visit& visit) {
 
 void collectIds(const Json& nodes, ObjectIds& ids) {
     visitObjects(nodes,[&](const Json& node){ ids.insert(node.at("id").get<std::string>()); });
-}
-
-bool linksToObject(std::string_view action) {
-    return action=="start_novel" || action=="toggle_light" || action=="play_audio" ||
-           action=="stop_audio" || action=="set_audio_enabled";
-}
-
-template<class Rewrite>
-void rewriteObjectLinks(Json& node, const Rewrite& rewrite) {
-    for (const auto* field : {"on_interaction","on_enter"}) {
-        if (!node.contains(field)) continue;
-        auto& actions=node.at(field);
-        if (!actions.is_array()) continue;
-        for (auto action=actions.begin();action!=actions.end();) {
-            if (linksToObject(action->value("type",std::string{})) && action->contains("target")) {
-                const auto target=rewrite(action->at("target").get<std::string>());
-                if (target.empty()) {
-                    action=actions.erase(action);
-                    continue;
-                }
-                (*action)["target"]=target;
-            }
-            ++action;
-        }
-    }
-
-    if (node.contains("novel") && node.at("novel").is_string()) {
-        const auto target=rewrite(node.at("novel").get<std::string>());
-        if (target.empty()) node.erase("novel");
-        else node["novel"]=target;
-    }
-    const auto legacy=node.value("action",std::string{});
-    const auto space=legacy.find(' ');
-    if (space==std::string::npos || !linksToObject(legacy.substr(0,space))) return;
-    const auto target=rewrite(legacy.substr(space+1));
-    if (target.empty()) node.erase("action");
-    else node["action"]=legacy.substr(0,space+1)+target;
 }
 
 std::string nextId(ObjectIds& used,const std::string& original) {
@@ -104,7 +68,7 @@ std::vector<std::string> regenerateIds(Json& copies,const Json& destination,Obje
         if (!imported) node.erase("storageAsset");
     });
     visitObjects(copies,[&](Json& node){
-        rewriteObjectLinks(node,[&](const std::string& target) {
+        rewriteObjectLinks(node,[&](const std::string& target,const char*) {
             const auto mapped=replacements.find(target);
             return mapped==replacements.end()?target:mapped->second;
         });
@@ -165,7 +129,7 @@ void validatePastedActions(const Project& project,const Json& scene,const Json& 
                     const auto* map=sceneOwner(roots,node.at("id").get_ref<const std::string&>());
                     if (map && map->at("type")=="Map2D") {
                         const auto id=map->at("id").get<std::string>();
-                        if (!worlds.contains(id)) worlds.emplace(id,loadMap2D(project,*map));
+                        if (!worlds.contains(id)) worlds.emplace(id,loadSceneMap2D(project,roots,*map));
                         if (std::ranges::any_of(worlds.at(id).lights,[&](const auto& light){ return light.id==action.target; }))
                             continue;
                     }
@@ -190,10 +154,16 @@ void validateInsertion(const Json& roots,const std::string& parent,const Json& n
             throw std::runtime_error("Map 2D и Canvas добавляются в корень сцены");
         if (!sceneRoot(node) && parent=="scene" && sceneObjectType(node)!="VisualNovel")
             throw std::runtime_error("Выберите Map 2D для вставки объектов");
-        if (node.contains("children"))
-            visitObjects(node.at("children"),[](const Json& child){
-                if (sceneRoot(child)) throw std::runtime_error("Корни сцены нельзя вкладывать в объекты");
-            });
+        if (node.contains("children")) {
+            const auto allowsMap=sceneObjectType(node)=="TopDownMechanic";
+            for (const auto& child:node.at("children")) {
+                if (sceneRoot(child) && !(allowsMap && sceneObjectType(child)=="Map2D"))
+                    throw std::runtime_error("Корни сцены нельзя вкладывать в объекты");
+                if (child.contains("children")) visitObjects(child.at("children"),[](const Json& nested){
+                    if (sceneRoot(nested)) throw std::runtime_error("Корни сцены нельзя вкладывать в объекты");
+                });
+            }
+        }
     }
 }
 
@@ -206,8 +176,12 @@ Json* mutableFolder(Json& scene,std::string_view id) {
 
 std::string hierarchyOwnerId(const Json& scene,std::string_view id) {
     if (const auto* folder=editorFolder(scene,id)) return folder->at("owner");
-    if (const auto* owner=sceneOwner(scene.at("objects"),id);owner && owner->at("type")=="Map2D")
+    const auto& nodes=scene.at("objects");
+    if (const auto* owner=sceneOwner(nodes,id);owner && owner->at("type")=="Map2D") {
+        const auto& items=mapItemRoot(nodes,*owner);
+        if (items.at("id")==id || (items.contains("children") && findNode(items.at("children"),id))) return items.at("id");
         return owner->at("id");
+    }
     return {};
 }
 
@@ -265,6 +239,19 @@ void validateFolderProjection(const Json& scene) {
     }
 }
 
+void bindCopiedMaps(const Project& project,Json& scene,const std::vector<std::string>& inserted) {
+    const auto bind=[&](auto& self,Json& node)->void {
+        if (node.contains("mapFile")) {
+            node["mapFile"]=nextMapFile(project,scene);
+            node.erase("mapAssetId");
+            node.erase("mapObjectScope");
+        }
+        if (node.contains("children")) for (auto& child:node.at("children")) self(self,child);
+    };
+    for (const auto& id:inserted)
+        if (auto* object=findNode(scene.at("objects"),id)) bind(bind,*object);
+}
+
 }
 
 std::string objectEditorName(const Json& object) {
@@ -293,6 +280,9 @@ Json copySceneObjects(const Document& document,const std::vector<std::string>& i
 std::vector<std::string> duplicateSceneObjects(const Project& project,Document& document,const std::vector<std::string>& ids) {
     auto copies=copySceneObjects(document,ids);
     if (copies.empty()) return {};
+    for (const auto& copied:copies)
+        if (isMechanicMap(document.data.at("objects"),copied.at("id").get_ref<const std::string&>()))
+            throw std::runtime_error("Дублируйте Top Down Mechanic целиком");
     if (std::ranges::any_of(copies,[](const Json& node){ return sceneObjectType(node)=="TileMap2D" || isTileObject(node); }))
         throw std::runtime_error("Tile Map 2D копируется вместе с картой");
     std::vector<std::string> sources;
@@ -303,8 +293,7 @@ std::vector<std::string> duplicateSceneObjects(const Project& project,Document& 
         duplicates.emplace(sources[i],std::move(copies.at(i)));
     document.change([&](Json& scene){
         insertDuplicates(scene.at("objects"),duplicates);
-        for (const auto& id:inserted)
-            if (auto* node=findNode(scene.at("objects"),id);node && node->contains("mapFile")) (*node)["mapFile"]=nextMapFile(project,scene);
+        bindCopiedMaps(project,scene,inserted);
     });
     return inserted;
 }
@@ -313,20 +302,28 @@ std::vector<std::string> pasteSceneObjects(const Project& project, Document& doc
     if (!objects.is_array()) throw std::runtime_error("Некорректная копия объектов");
     if (objects.empty()) return {};
     normalizeTileObjects(objects);
-    validateInsertion(document.data.at("objects"),parent,objects);
+    normalizeMechanicObjects(objects);
+    const auto& nodes=document.data.at("objects");
+    auto parentId=parent;
+    if (parent!="scene" && std::ranges::none_of(objects,sceneRoot)) {
+        if (const auto* mechanic=topDownMechanic(nodes,parent)) {
+            if (const auto* items=mechanicMember(*mechanic,"MapItems");items && items->at("id")!=parent &&
+                (!items->contains("children") || !findNode(items->at("children"),parent))) parentId=items->at("id");
+        }
+    }
+    validateInsertion(nodes,parentId,objects);
     auto inserted=regenerateIds(objects,document.data.at("objects"));
     document.change([&](Json& scene){
         auto& roots=scene.at("objects");
         auto* destination=&roots;
-        if (parent!="scene") {
-            auto* node=findNode(roots,parent);
+        if (parentId!="scene") {
+            auto* node=findNode(roots,parentId);
             if (!node) throw std::runtime_error("Родительский объект отсутствует в сцене");
             if (!node->contains("children")) (*node)["children"]=Json::array();
             destination=&node->at("children");
         }
         destination->insert(destination->end(),objects.begin(),objects.end());
-        for (const auto& id:inserted)
-            if (auto* node=findNode(roots,id);node && node->contains("mapFile")) (*node)["mapFile"]=nextMapFile(project,scene);
+        bindCopiedMaps(project,scene,inserted);
         validatePastedActions(project,scene,objects);
     });
     return inserted;
@@ -336,6 +333,7 @@ std::string importSceneComponent(const Project& project,Document& document,Json 
     if (!sceneRoot(object)) throw std::runtime_error("Файл должен содержать Map 2D или Canvas");
     auto objects=Json::array({std::move(object)});
     normalizeTileObjects(objects);
+    normalizeMechanicObjects(objects);
     validateInsertion(document.data.at("objects"),"scene",objects);
     ObjectIdMap ids;
     const auto id=regenerateIds(objects,document.data.at("objects"),&ids).front();
@@ -383,7 +381,8 @@ void createEditorFolder(Document& document,const std::string& id,const std::stri
         ObjectIds moved;
         for (const auto& item : copies) {
             const auto member=item.at("id").get<std::string>();
-            if (member==parent || sceneRoot(item) || hierarchyOwnerId(scene,member)!=owner ||
+            if (member==parent || sceneRoot(item) ||
+                hierarchyOwnerId(scene,member)!=owner ||
                 (item.contains("children") && findNode(item.at("children"),parent)))
                 throw std::runtime_error("Папка и её содержимое должны принадлежать одной карте");
             memberIds.push_back(member);
@@ -504,37 +503,193 @@ void moveSceneHierarchy(Document& document,const std::vector<std::string>& ids,c
     });
 }
 
-void deleteSceneObjects(Document& document,const std::vector<std::string>& ids) {
-    const ObjectIds requested(ids.begin(),ids.end());
-    if (requested.empty()) return;
-    document.change([&](Json& scene){
-        ObjectIds removed;
-        auto& nodes=scene.at("objects");
-        visitObjects(nodes,[&](Json& node){
-            if (sceneObjectType(node)!="Map2D" || requested.contains(node.at("id").get_ref<const std::string&>())) return;
-            auto& source=mapTileSource(node);
-            if (&source!=&node && requested.contains(source.at("id").get_ref<const std::string&>()))
-                transferTileMapSource(source,node);
-        });
-        removeObjects(nodes,requested,removed);
-        if (removed.empty()) return;
-        if (removed.contains(scene.value("defaultMap",std::string{}))) scene.erase("defaultMap");
-        removeMembership(scene,removed);
-        if (scene.contains("editorFolders")) {
-            auto& folders=scene.at("editorFolders");
-            for (auto it=folders.begin();it!=folders.end();) {
-                if (removed.contains(it->at("owner").get<std::string>())) it=folders.erase(it);
-                else {
-                    if (removed.contains(it->at("parent").get<std::string>())) (*it)["parent"]=it->at("owner");
-                    ++it;
-                }
-            }
-            if (folders.empty()) scene.erase("editorFolders");
-        }
-        visitObjects(nodes,[&](Json& node){
-            rewriteObjectLinks(node,[&](const std::string& target){ return removed.contains(target)?std::string{}:target; });
+namespace {
+
+std::string defaultMapId(const Json& scene) {
+    const auto configured=scene.value("defaultMap",std::string{});
+    if (!configured.empty()) return configured;
+    const auto* map=findSceneMap(scene.at("objects"));
+    return map?map->at("id").get<std::string>():std::string{};
+}
+
+void removeObjectReferences(Json& scene,const std::string& sceneId,const ObjectIds& removed,Json* references) {
+    if (removed.empty()) return;
+    visitObjects(scene.at("objects"),[&](Json& node){
+        rewriteObjectLinks(node,[&](const std::string& target,const char* field){
+            if (!removed.contains(target)) return target;
+            if (references)
+                references->push_back({{"scene",sceneId},{"object",node.at("id")},{"field",field},{"target",target},
+                                       {"effect","remove_link"},{"replacement",""}});
+            return std::string{};
         });
     });
+}
+
+template<class Update>
+void updateReferencesAcrossScenes(const Project& project,const std::string& sceneId,Json& scene,
+                                  const ReadScene& readScene,SceneObjectEdit& plan,const Update& update) {
+    update(scene,sceneId);
+    for (const auto& [id,file]:project.data.at("scenes").items()) {
+        if (id==sceneId) continue;
+        const auto& source=readScene(id);
+        auto updated=source;
+        update(updated,id);
+        if (updated!=source) plan.scenes.emplace(id,std::move(updated));
+    }
+}
+
+void updateMapReferences(Json& scene,const std::string& sceneId,const std::string& targetScene,
+                         const ObjectIds& maps,const std::string& oldDefault,const std::string& newDefault,Json& references) {
+    const auto report=[&](const std::string& object,const std::string& field,const std::string& target,
+                          const char* effect,const std::string& replacement={}) {
+        references.push_back({{"scene",sceneId},{"object",object},{"field",field},{"target",target},
+                              {"effect",effect},{"replacement",replacement}});
+    };
+    if (scene.value("backgroundScene",std::string{})==targetScene) {
+        const auto configured=scene.value("backgroundMap",std::string{});
+        const auto& map=configured.empty()?oldDefault:configured;
+        if (maps.contains(map))
+            for (const auto* field:{"backgroundScene","backgroundMap","backgroundSpawn"})
+                if (scene.erase(field)) report("scene",field,map,"clear");
+    }
+
+    visitObjects(scene.at("objects"),[&](Json& node){
+        const auto id=node.at("id").get<std::string>();
+        for (const auto* field:{"on_interaction","on_enter"}) {
+            const auto list=node.find(field);
+            if (list==node.end() || !list->is_array()) continue;
+            std::size_t index=0;
+            for (auto action=list->begin();action!=list->end();++index) {
+                if (!action->is_object() || action->value("type","")!="load_scene" || action->value("target","")!=targetScene) {
+                    ++action;
+                    continue;
+                }
+                const auto map=action->value("map",std::string{});
+                const auto path=std::string(field)+"["+std::to_string(index)+"]";
+                if (maps.contains(map) || (map.empty() && maps.contains(oldDefault) && !action->value("spawn","").empty())) {
+                    report(id,path,map.empty()?oldDefault:map,"remove_transition");
+                    action=list->erase(action);
+                } else {
+                    if (map.empty() && maps.contains(oldDefault))
+                        report(id,path,oldDefault,"use_default_map",newDefault);
+                    ++action;
+                }
+            }
+        }
+    });
+}
+
+}
+
+SceneObjectEdit planSceneDeletion(const Project& project,const std::string& sceneId,const std::vector<std::string>& ids,
+                                  const ReadScene& readScene) {
+    SceneObjectEdit plan;
+    const ObjectIds requested(ids.begin(),ids.end());
+    if (requested.empty()) return plan;
+    const auto& original=readScene(sceneId);
+    auto scene=original;
+    auto& nodes=scene.at("objects");
+    visitObjects(nodes,[&](Json& node){
+        if (sceneObjectType(node)!="Map2D" || requested.contains(node.at("id").get_ref<const std::string&>())) return;
+        auto& source=mapTileSource(node);
+        if (&source!=&node && requested.contains(source.at("id").get_ref<const std::string&>()))
+            transferTileMapSource(source,node);
+    });
+    ObjectIds removed;
+    removeObjects(nodes,requested,removed);
+    if (removed.empty()) return plan;
+
+    ObjectIds maps;
+    visitObjects(original.at("objects"),[&](const Json& node){
+        const auto& id=node.at("id").get_ref<const std::string&>();
+        if (sceneObjectType(node)=="Map2D" && removed.contains(id)) maps.insert(id);
+    });
+    plan.changesMap=!maps.empty();
+    const auto oldDefault=defaultMapId(original);
+    const auto configured=scene.value("defaultMap",std::string{});
+    if (removed.contains(configured)) {
+        scene.erase("defaultMap");
+        plan.references.push_back({{"scene",sceneId},{"object","scene"},{"field","defaultMap"},{"target",configured},
+                                   {"effect","use_default_map"},{"replacement",defaultMapId(scene)}});
+    }
+    removeMembership(scene,removed);
+    if (scene.contains("editorFolders")) {
+        auto& folders=scene.at("editorFolders");
+        for (auto it=folders.begin();it!=folders.end();) {
+            if (removed.contains(it->at("owner").get<std::string>())) it=folders.erase(it);
+            else {
+                if (removed.contains(it->at("parent").get<std::string>())) (*it)["parent"]=it->at("owner");
+                ++it;
+            }
+        }
+        if (folders.empty()) scene.erase("editorFolders");
+    }
+    removeObjectReferences(scene,sceneId,removed,maps.empty()?nullptr:&plan.references);
+
+    if (!maps.empty()) {
+        const auto newDefault=defaultMapId(scene);
+        updateReferencesAcrossScenes(project,sceneId,scene,readScene,plan,[&](Json& source,const std::string& id){
+            updateMapReferences(source,id,sceneId,maps,oldDefault,newDefault,plan.references);
+        });
+    }
+    plan.scenes.emplace(sceneId,std::move(scene));
+    return plan;
+}
+
+SceneObjectEdit planMapFileEdit(const Project& project,const std::string& sceneId,const std::string& target,
+                                const std::string& path,const ReadScene& readScene) {
+    SceneObjectEdit plan;
+    const auto& original=readScene(sceneId);
+    auto scene=original;
+    const auto mapId=bindMapFile(project,scene,target,path);
+    if (mapId.empty()) return plan;
+    const auto& roots=scene.at("objects");
+    const auto& map=*findNode(roots,mapId);
+    const auto world=loadSceneMap2D(project,roots,map);
+    plan.changesMap=true;
+
+    if (const auto* oldMap=findNode(original.at("objects"),mapId)) {
+        ObjectIds removed;
+        if (oldMap->contains("children")) collectIds(oldMap->at("children"),removed);
+        if (map.contains("children"))
+            visitObjects(map.at("children"),[&](const Json& object){ removed.erase(object.at("id").get<std::string>()); });
+        removeObjectReferences(scene,sceneId,removed,&plan.references);
+        if (const auto* mechanic=topDownMechanic(roots,mapId);
+            mechanic && mechanic->contains("mainCamera") && mechanic->at("mainCamera")!="" && !mechanicMainCamera(*mechanic)) {
+            const auto& id=mechanic->at("id").get_ref<const std::string&>();
+            plan.references.push_back({{"scene",sceneId},{"object",id},{"field","mainCamera"},
+                {"target",mechanic->at("mainCamera")},{"effect","remove_link"},{"replacement",""}});
+            (*findNode(scene.at("objects"),id))["mainCamera"]="";
+        }
+
+        const auto defaultMap=defaultMapId(scene);
+        updateReferencesAcrossScenes(project,sceneId,scene,readScene,plan,[&](Json& source,const std::string& id){
+            const auto clearSpawn=[&](Json& link,const std::string& object,const std::string& path,const char* field){
+                const auto spawn=link.value(field,std::string{});
+                if (spawn.empty() || world.spawns.contains(spawn)) return;
+                plan.references.push_back({{"scene",id},{"object",object},{"field",path},{"target",spawn},
+                                           {"effect","use_map_spawn"},{"replacement",""}});
+                link.erase(field);
+            };
+            const auto usesMap=[&](const std::string& value){ return (value.empty()?defaultMap:value)==mapId; };
+            if (source.value("backgroundScene",std::string{})==sceneId && usesMap(source.value("backgroundMap",std::string{})))
+                clearSpawn(source,"scene","backgroundSpawn","backgroundSpawn");
+            visitObjects(source.at("objects"),[&](Json& object){
+                for (const auto* field:{"on_interaction","on_enter"}) {
+                    const auto list=object.find(field);
+                    if (list==object.end() || !list->is_array()) continue;
+                    for (std::size_t i=0;i<list->size();++i) {
+                        auto& action=list->at(i);
+                        if (action.is_object() && action.value("type","")=="load_scene" && action.value("target","")==sceneId &&
+                            usesMap(action.value("map",std::string{})))
+                            clearSpawn(action,object.at("id"),std::string(field)+"["+std::to_string(i)+"].spawn","spawn");
+                    }
+                }
+            });
+        });
+    }
+    plan.scenes.emplace(sceneId,std::move(scene));
+    return plan;
 }
 
 }

@@ -1,6 +1,17 @@
 #include "Studio/Qt/InspectorControls.hpp"
 
+#include <QDataStream>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDragEnterEvent>
+#include <QHBoxLayout>
+#include <QIODevice>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMimeData>
 #include <QPainter>
+#include <QToolButton>
+#include <QVBoxLayout>
 
 #include <algorithm>
 
@@ -9,6 +20,141 @@ namespace {
 const QColor accent("#7199D5");
 const QColor border("#565656");
 const QColor foreground("#DEDEDE");
+
+QIcon toolIcon(const std::function<void(QPainter&)>& draw) {
+    QPixmap image(32,32);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(foreground,1.35,Qt::SolidLine,Qt::RoundCap));
+    painter.setBrush(Qt::NoBrush);
+    draw(painter);
+    return QIcon(image);
+}
+
+class ObjectReferenceField final : public QWidget {
+public:
+    ObjectReferenceField(const QString& name,const QString& label,QString scene,QString current,
+                         std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent)
+        : QWidget(parent),scene_(std::move(scene)),current_(std::move(current)),choices_(std::move(choices)),change_(std::move(change)) {
+        setAcceptDrops(true);
+        auto* layout=new QHBoxLayout(this);
+        layout->setContentsMargins(0,0,0,0);
+        layout->setSpacing(4);
+        auto* field=new QLineEdit(this);
+        field->setObjectName(name);
+        field->setAccessibleName(label);
+        field->setReadOnly(true);
+        field->setAcceptDrops(false);
+        field->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        field->setPlaceholderText(tr("Не выбран"));
+        if (const auto* selected=choice(current_)) field->setText(selected->name);
+        else if (!current_.isEmpty()) field->setText(current_);
+        field->setToolTip(field->text().isEmpty()?tr("Перетащите объект из Иерархии"):field->text());
+        layout->addWidget(field,1);
+        auto* pick=new QToolButton(this);
+        pick->setObjectName(name+QStringLiteral(".pick"));
+        pick->setToolTip(tr("Выбрать объект"));
+        pick->setAccessibleName(pick->toolTip());
+        pick->setFixedWidth(27);
+        pick->setIcon(toolIcon([](QPainter& painter){
+            painter.drawEllipse(QPointF(8,8),5,5);
+            painter.setBrush(foreground);
+            painter.drawEllipse(QPointF(8,8),1.25,1.25);
+        }));
+        layout->addWidget(pick);
+        connect(pick,&QToolButton::clicked,this,[this]{pickObject();});
+    }
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override { acceptReference(*event); }
+    void dragMoveEvent(QDragMoveEvent* event) override { acceptReference(*event); }
+    void dropEvent(QDropEvent* event) override {
+        const auto id=dropId(*event);
+        if (id.isEmpty()) { event->ignore(); return; }
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        if (id!=current_) change_(id);
+    }
+
+private:
+    const ObjectReferenceChoice* choice(const QString& id) const {
+        const auto found=std::ranges::find(choices_,id,&ObjectReferenceChoice::id);
+        return found==choices_.end()?nullptr:&*found;
+    }
+
+    QString dropId(const QDropEvent& event) const {
+        if (!event.possibleActions().testFlag(Qt::CopyAction) || !event.mimeData()->hasFormat(sceneObjectMime)) return {};
+        auto bytes=event.mimeData()->data(sceneObjectMime);
+        QDataStream stream(bytes);
+        QString scene,id;
+        stream >> scene >> id;
+        return stream.status()==QDataStream::Ok && scene==scene_ && choice(id)?id:QString{};
+    }
+
+    void acceptReference(QDropEvent& event) const {
+        if (dropId(event).isEmpty()) { event.ignore(); return; }
+        event.setDropAction(Qt::CopyAction);
+        event.accept();
+    }
+
+    void pickObject() {
+        QDialog dialog(window());
+        dialog.setObjectName("objectReferenceDialog");
+        dialog.setWindowTitle(tr("Выбрать объект"));
+        dialog.resize(400,370);
+        styleInspector(dialog);
+        auto* layout=new QVBoxLayout(&dialog);
+        auto* search=new QLineEdit(&dialog);
+        search->setObjectName("objectReferenceSearch");
+        search->setPlaceholderText(tr("Поиск по объектам"));
+        search->setClearButtonEnabled(true);
+        auto* list=new QListWidget(&dialog);
+        list->setObjectName("objectReferenceResults");
+        auto* buttons=new QDialogButtonBox(&dialog);
+        auto* add=buttons->addButton(tr("Добавить"),QDialogButtonBox::AcceptRole);
+        add->setObjectName("objectReferenceAdd");
+        buttons->addButton(tr("Отмена"),QDialogButtonBox::RejectRole);
+        layout->addWidget(search);
+        layout->addWidget(list,1);
+        layout->addWidget(buttons);
+        const auto fill=[&]{
+            const auto prior=list->currentItem()?list->currentItem()->data(Qt::UserRole).toString():current_;
+            const auto filter=search->text().trimmed();
+            list->clear();
+            for (const auto& candidate:choices_) {
+                if (!candidate.name.contains(filter,Qt::CaseInsensitive) && !candidate.id.contains(filter,Qt::CaseInsensitive)) continue;
+                auto* item=new QListWidgetItem(candidate.name,list);
+                item->setData(Qt::UserRole,candidate.id);
+                if (candidate.id==prior) list->setCurrentItem(item);
+            }
+            if (!list->currentItem() && list->count()==1) list->setCurrentRow(0);
+            add->setEnabled(list->currentItem()!=nullptr);
+        };
+        QString selected;
+        connect(search,&QLineEdit::textChanged,&dialog,fill);
+        connect(list,&QListWidget::currentItemChanged,&dialog,[add](QListWidgetItem* item){add->setEnabled(item!=nullptr);});
+        const auto choose=[&]{
+            if (const auto* item=list->currentItem()) {
+                selected=item->data(Qt::UserRole).toString();
+                dialog.accept();
+            }
+        };
+        connect(add,&QPushButton::clicked,&dialog,choose);
+        connect(list,&QListWidget::itemDoubleClicked,&dialog,choose);
+        connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        if (!current_.isEmpty())
+            connect(buttons->addButton(tr("Очистить"),QDialogButtonBox::ResetRole),&QPushButton::clicked,&dialog,&QDialog::accept);
+        fill();
+        search->setFocus();
+        if (dialog.exec()==QDialog::Accepted && selected!=current_) change_(selected);
+    }
+
+    QString scene_,current_;
+    std::vector<ObjectReferenceChoice> choices_;
+    std::function<void(const QString&)> change_;
+};
 
 void chevron(QPainter& painter, const QPointF& center, bool down, const QColor& color) {
     painter.setPen(QPen(color,1.4,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
@@ -39,6 +185,29 @@ void sectionIcon(QPainter& painter, const QString& section) {
         painter.drawRoundedRect(QRectF(1.5,1.5,9,9),2,2);
     }
 }
+}
+
+void setSceneObjectDrag(QMimeData& data,const QString& scene,const QString& id) {
+    QByteArray bytes;
+    QDataStream stream(&bytes,QIODevice::WriteOnly);
+    stream << scene << id;
+    data.setData(sceneObjectMime,bytes);
+}
+
+QWidget* objectReferenceField(const QString& name,const QString& label,const QString& scene,const QString& current,
+    std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent) {
+    return new ObjectReferenceField(name,label,scene,current,std::move(choices),std::move(change),parent);
+}
+
+QIcon inspectorLockIcon(bool locked) {
+    return toolIcon([locked](QPainter& painter){
+        if (locked) painter.setPen(QPen(accent,1.5,Qt::SolidLine,Qt::RoundCap));
+        painter.drawRoundedRect(QRectF(3,7,10,7),1.25,1.25);
+        painter.drawArc(QRectF(5,2,6,9),locked?0:30*16,locked?180*16:150*16);
+        painter.drawLine(QPointF(5,6),QPointF(5,7));
+        if (locked) painter.drawLine(QPointF(11,6),QPointF(11,7));
+        painter.drawLine(QPointF(8,10),QPointF(8,11));
+    });
 }
 
 void styleInspector(QWidget& widget) {

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "publisher": "GGBotNet",
+  "id": "Vyaz-Pixel",
+  "version": "1.0.0",
+  "title": "Vyaz Pixel",
+  "description": "Декоративный пиксельный шрифт в стилистике славянской вязи. Кириллица и латиница.",
+  "license": "CC0-1.0",
+  "itemCount": 1,
+  "preview": "preview.png"
+}

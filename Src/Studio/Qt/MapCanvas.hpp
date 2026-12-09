@@ -105,13 +105,15 @@ private:
         const MapLight* light = nullptr;
     };
 
-    void collectMarkers(const Json& nodes,const std::set<std::string>& locked,bool suppressed=false);
+    void collectMarkers(const Json& nodes,const Json& roots,const std::set<std::string>& locked,bool suppressed=false);
     void renderMap();
     void drawCombatGuides(QPainter& painter);
     void drawLightMarkers(QPainter& painter);
     void drawSelection(QPainter& painter);
     void drawGrid(QPainter& painter,QRectF bounds);
     void drawGizmos(QPainter& painter);
+    void addCameraGuide(const Json& node,const Json& roots);
+    bool selectCameraGizmo(QPointF point,Qt::KeyboardModifiers modifiers);
     void drawSceneOrigin(QPainter& painter);
     void updateMove(QPointF pointer);
     void drawOverlay(QPainter& painter, QRectF footprint, const QColor& tint, bool invalid);
@@ -129,6 +131,8 @@ private:
     std::vector<Marker> markers_;
     struct Gizmo { QPointF anchor; QIcon icon; };
     std::vector<Gizmo> gizmos_,rootGizmos_;
+    struct CameraGuide { std::string id; QRectF view; QIcon icon; };
+    std::vector<CameraGuide> cameraGuides_;
     std::vector<ActorRoute> actorRoutes_;
     bool combatGuidesVisible_=true;
     std::vector<std::string> selection_;

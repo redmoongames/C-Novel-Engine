@@ -24,6 +24,7 @@ Json variableDefaults(const Json& document);
 VariableRef readVariableRef(const Json& item);
 const Json& variable(const VariableRef& ref, const Json& game, const Json& scene);
 void setVariable(const VariableRef& ref, Json& game, Json& scene, const Json& value);
+void rewriteObjectLinks(Json& node,const std::function<std::string(const std::string&,const char*)>& rewrite);
 struct AudioSource {
     std::string asset;
     bool enabled = true, playOnAwake = false, loop = false;

@@ -120,6 +120,17 @@ int main(int argc,char** argv) {
         frame(960,540);
         require(!ui.bounds("next"),"Choices must replace Continue at the end of a block");
         ui.clear();
+        state.novelFullscreen=true;
+        state.novelBackground="/Assets/Art/Medical/room.png";
+        state.novelLeft="/Assets/Art/Medical/alpina.png";
+        ui.setState(state);
+        ui.open("medical",cn::textNovelView(project/"Assets/UI/medical-view.ui"));
+        frame(960,540);
+        const auto sprite=ui.bounds("sprite-left","medical"), background=ui.bounds("background","medical");
+        require(sprite && sprite->h>200 && background && background->w==960,"The Canvas must place the active staging images");
+        const auto room=pixel(surface.get(),30,100);
+        require(room.r<245 || room.g<245 || room.b<245,"The Canvas must draw the project image instead of a missing texture");
+        ui.clear();
         const auto pack=cn::readJson(font/"fonts.json");
         require(pack.at("fallbacks").size()>=20,"The packaged typeface needs the multilingual fallbacks");
         for (const auto& entry : pack.at("sources"))

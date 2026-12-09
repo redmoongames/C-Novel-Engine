@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "publisher": "Mastuff",
+  "id": "Bone-Pixel",
+  "version": "1.0.0",
+  "title": "Bone Pixel",
+  "description": "Жирный пиксельный шрифт для кнопок, счётчиков и коротких подписей. Русская кириллица и латиница.",
+  "license": "OFL-1.1",
+  "itemCount": 1,
+  "preview": "preview.png"
+}

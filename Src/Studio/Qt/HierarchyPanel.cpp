@@ -1,4 +1,5 @@
 #include "Studio/Qt/HierarchyPanel.hpp"
+#include "Studio/Qt/InspectorControls.hpp"
 #include "Studio/Qt/StudioComponentFiles.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 #include "Studio/Qt/TreeNameEditor.hpp"
@@ -46,7 +47,20 @@ public:
     std::function<void(QTreeWidgetItem*,QTreeWidgetItem*,bool,bool)> moveElement;
     std::function<void(const fs::path&)> importFile;
     std::function<void(QTreeWidgetItem*,bool)> changeVisibility;
+    QString scenePath;
 protected:
+    QMimeData* mimeData(const QList<QTreeWidgetItem*>& items) const override {
+        auto* data=QTreeWidget::mimeData(items);
+        if (data && items.size()==1 && !scenePath.isEmpty()) {
+            const auto* item=items.front();
+            const auto id=item->data(0,idRole).toString();
+            if (!id.isEmpty() && id!="scene" && !item->data(0,folderRole).toBool() &&
+                !item->data(0,elementPathRole).isValid())
+                setSceneObjectDrag(*data,scenePath,id);
+        }
+        return data;
+    }
+
     void drawRow(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& row) const override {
         QTreeWidget::drawRow(painter,option,row);
         const auto state=visibility(row);
@@ -289,6 +303,8 @@ void HierarchyPanel::setDocument(const Document* document,const QString& sceneNa
     if (preserve) for (const auto& [id,item] : items_)
         if (item->childCount() && !item->isExpanded()) collapsed.insert(id);
     document_=document;
+    static_cast<HierarchyTree*>(tree_)->scenePath=document?
+        QString::fromStdU16String(document->path.u16string()):QString{};
     canvases_=std::move(canvases);
     items_.clear();
     tree_->clear();
@@ -380,7 +396,8 @@ void HierarchyPanel::appendObjects(QTreeWidgetItem* parent,const Json& nodes,boo
                 }
             }
             const auto* owner=sceneOwner(document_->data.at("objects"),id);
-            if (!owner || owner->at("type")!="Map2D" || own==ui)
+            if (!owner || owner->at("type")!="Map2D" || own==ui || type=="TopDownMechanic" ||
+                isMechanicMap(document_->data.at("objects"),id))
                 branch->setFlags(branch->flags() & ~Qt::ItemIsDragEnabled);
             items_.emplace(id,branch);
             setVisibility(*branch,hidden,parentHidden);
@@ -572,8 +589,9 @@ void HierarchyPanel::showMenu(const QPoint& point) {
         menu->popup(tree_->viewport()->mapToGlobal(point));
         return;
     }
+    const auto& nodes=document_->data.at("objects");
     if (item && kind_==HierarchyKind::RPG) {
-        const auto* owner=sceneOwner(document_->data.at("objects"),target);
+        const auto* owner=sceneOwner(nodes,target);
         if (owner && owner->at("type")=="Map2D") {
             if (target==owner->at("id")) {
                 auto* save=menu->addAction(tr("Сохранить Map 2D как…"),this,[this,target]{
@@ -581,10 +599,12 @@ void HierarchyPanel::showMenu(const QPoint& point) {
                 });
                 save->setObjectName("saveMapAs");
             }
-            menu->addAction(tr("Создать папку"),this,[this,target]{ onCommand(HierarchyCommand::CreateFolder,{},target); });
-            if (!ids.empty() && target!=owner->at("id")) {
-                const auto map=owner->at("id").get<std::string>();
-                menu->addAction(tr("Сгруппировать в папку"),this,[this,ids,map]{ onCommand(HierarchyCommand::Group,ids,map); });
+            const auto& items=mapItemRoot(nodes,*owner);
+            const auto itemsId=items.at("id").get<std::string>();
+            if (&items==owner || itemsId==target || (items.contains("children") && findNode(items.at("children"),target))) {
+                menu->addAction(tr("Создать папку"),this,[this,target]{ onCommand(HierarchyCommand::CreateFolder,{},target); });
+                if (!ids.empty() && target!=itemsId)
+                    menu->addAction(tr("Сгруппировать в папку"),this,[this,ids,itemsId]{ onCommand(HierarchyCommand::Group,ids,itemsId); });
             }
         }
     }
@@ -603,7 +623,8 @@ void HierarchyPanel::showMenu(const QPoint& point) {
     add(tr("Копировать"),"copySceneObjects",HierarchyCommand::Copy,!ids.empty());
     const bool pasteTarget=!item || !item->data(0,folderRole).toBool();
     add(tr("Вставить внутрь"),"pasteSceneObjects",HierarchyCommand::Paste,pasteTarget && canPaste && canPaste());
-    add(tr("Дублировать"),"duplicateSceneObjects",HierarchyCommand::Duplicate,!ids.empty());
+    const bool structural=std::ranges::any_of(ids,[&](const auto& id){ return isMechanicMap(nodes,id); });
+    add(tr("Дублировать"),"duplicateSceneObjects",HierarchyCommand::Duplicate,!ids.empty() && !structural);
     menu->addSeparator();
     add(tr("Удалить"),"deleteSceneObjects",HierarchyCommand::Delete,!ids.empty());
     menu->popup(tree_->viewport()->mapToGlobal(point));

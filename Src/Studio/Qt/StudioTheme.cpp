@@ -26,6 +26,24 @@ public:
         return rect;
     }
 
+    void drawControl(ControlElement element,const QStyleOption* option,QPainter* painter,
+                     const QWidget* widget=nullptr) const override {
+        const auto* tab=qstyleoption_cast<const QStyleOptionTab*>(option);
+        if (element!=CE_TabBarTabLabel || !widget || widget->objectName()!="workspaceTabs" ||
+            !tab || tab->icon.isNull()) {
+            QProxyStyle::drawControl(element,option,painter,widget);
+            return;
+        }
+        auto bold=painter->font();
+        bold.setBold(true);
+        auto styled=*tab;
+        styled.fontMetrics=QFontMetrics(bold,painter->device());
+        painter->save();
+        painter->setFont(bold);
+        QProxyStyle::drawControl(element,&styled,painter,widget);
+        painter->restore();
+    }
+
     void drawPrimitive(PrimitiveElement element,const QStyleOption* option,QPainter* painter,
                        const QWidget* widget=nullptr) const override {
         if (element!=PE_IndicatorTabClose) {

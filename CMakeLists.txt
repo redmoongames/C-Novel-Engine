@@ -60,7 +60,15 @@ set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp"
 target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp")
 configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/RmlUi-LICENSE.txt" COPYONLY)
 
-add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
+add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/MapInstance.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
+target_sources(cne_core PRIVATE Src/Core/Novel.cpp)
+set(cne_novel_view "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Studio/novel-view.ui")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cne_novel_view}")
+file(READ "${cne_novel_view}" cne_novel_view_source)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NovelView.inc" CONTENT [=[
+R"NovelView(@cne_novel_view_source@)NovelView"
+]=] @ONLY)
+target_include_directories(cne_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(cne_core PUBLIC LibXml2::LibXml2)
 target_include_directories(cne_core PUBLIC Src Third-Party)
 if(APPLE)
@@ -127,7 +135,7 @@ add_custom_command(TARGET cnovels_player POST_BUILD
   VERBATIM)
 
 if(BUILD_TESTING OR CNE_STUDIO)
-  add_library(cne_studio_core STATIC Src/Studio/AssetStore.cpp Src/Studio/HierarchyEditing.cpp Src/Studio/InspectorEditing.cpp Src/Studio/MapPlacement.cpp Src/Studio/SceneEditing.cpp)
+  add_library(cne_studio_core STATIC Src/Studio/AssetStore.cpp Src/Studio/HierarchyEditing.cpp Src/Studio/InspectorEditing.cpp Src/Studio/MapPlacement.cpp Src/Studio/SceneEditing.cpp Src/Studio/SceneSave.cpp)
   target_link_libraries(cne_studio_core PUBLIC cne_world)
 endif()
 
@@ -192,6 +200,11 @@ if(BUILD_TESTING)
   set_tests_properties(cne_player_start cne_player_new_game cne_player_interactions PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software" TIMEOUT 20)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME cne_novel_workflow COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/NovelWorkflow.py" "$<TARGET_FILE:cnovels_player>"
+      "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+    set_tests_properties(cne_novel_workflow PROPERTIES
+      ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 25)
     add_test(NAME cne_scene_validation COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SceneValidation.py"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels" "$<TARGET_FILE:cnovels_player>"

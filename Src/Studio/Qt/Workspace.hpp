@@ -24,7 +24,7 @@ public:
     void setWindowActions(QList<QAction*> actions);
     bool isPanel(std::string_view id) const;
     void forgetTab(const std::string& id);
-    void setTitle(const std::string& id, const QString& title);
+    void setTitle(const std::string& id, const QString& title, bool modified=false);
     void restore(WorkspaceLayout layout);
     void open(const std::string& id, int group);
     void activate(const std::string& id);
@@ -42,6 +42,7 @@ private:
         QString title;
         QWidget* content;
         TabType type;
+        bool modified=false;
     };
 
     QWidget* build(WorkspacePane& pane);

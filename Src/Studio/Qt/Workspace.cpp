@@ -6,6 +6,8 @@
 #include <QMenu>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPointer>
 #include <QRubberBand>
 #include <QScopedValueRollback>
 #include <QScreen>
@@ -18,6 +20,24 @@
 
 namespace cn::studio::qt {
 namespace {
+
+constexpr int modifiedIconSize=8;
+
+const QIcon& modifiedIcon() {
+    static const auto icon=[]{
+        QPixmap pixels(2*modifiedIconSize,2*modifiedIconSize);
+        pixels.setDevicePixelRatio(2);
+        pixels.fill(Qt::transparent);
+        QPainter painter(&pixels);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(Qt::white);
+        painter.drawEllipse(QRectF(1,1,6,6));
+        painter.end();
+        return QIcon(pixels);
+    }();
+    return icon;
+}
 
 class TabBar final : public QTabBar {
 public:
@@ -33,6 +53,12 @@ public:
 protected:
     QSize tabSizeHint(int index) const override {
         auto size=QTabBar::tabSizeHint(index);
+        if (!tabIcon(index).isNull()) {
+            auto bold=font();
+            bold.setBold(true);
+            const auto title=tabText(index);
+            size.rwidth()+=QFontMetrics(bold).horizontalAdvance(title)-fontMetrics().horizontalAdvance(title);
+        }
         const auto previousHeight=std::max(size.height(),fontMetrics().height()+10);
         const auto compactHeight=std::max(qRound(previousHeight/1.5),fontMetrics().height()+2);
         size.setHeight(compactHeight+2);
@@ -132,6 +158,7 @@ public:
         bar->setExpanding(false);
         bar->setElideMode(Qt::ElideRight);
         bar->setTabsClosable(true);
+        bar->setIconSize(QSize(modifiedIconSize,modifiedIconSize));
         auto* box=new QVBoxLayout(this);
         box->setContentsMargins(0,0,0,0);
         box->setSpacing(0);
@@ -318,15 +345,21 @@ void Workspace::forgetTab(const std::string& id) {
     tabs_.erase(tab);
 }
 
-void Workspace::setTitle(const std::string& id, const QString& title) {
-    if (auto tab=tabs_.find(id);tab!=tabs_.end()) tab->second.title=title;
+void Workspace::setTitle(const std::string& id,const QString& title,bool modified) {
+    const auto tab=tabs_.find(id);
+    if (tab==tabs_.end() || (tab->second.title==title && tab->second.modified==modified)) return;
+    tab->second.title=title;
+    tab->second.modified=modified;
     const auto windowId=layout_.windowWith(layout_.groupWith(id));
     const auto* surface=windowId?floating_.at(windowId).body:body_;
     if (!surface) return;
     for (auto* bar : surface->findChildren<QTabBar*>("workspaceTabs"))
         for (int index=0;index<bar->count();++index)
-            if (bar->tabData(index).toString().toStdString()==id && bar->tabText(index)!=title)
-                bar->setTabText(index,title);
+            if (bar->tabData(index).toString().toStdString()==id) {
+                if (bar->tabText(index)!=title) bar->setTabText(index,title);
+                if (bar->tabIcon(index).isNull()==modified)
+                    bar->setTabIcon(index,modified?modifiedIcon():QIcon{});
+            }
     if (windowId) updateWindowTitle(windowId);
 }
 
@@ -418,7 +451,8 @@ QWidget* Workspace::build(WorkspacePane& pane) {
     for (const auto& id : pane.tabs) {
         const auto record=tabs_.find(id);
         if (record==tabs_.end()) continue;
-        const auto index=group->bar->addTab(record->second.title);
+        const auto& tab=record->second;
+        const auto index=group->bar->addTab(tab.modified?modifiedIcon():QIcon{},tab.title);
         group->bar->setTabData(index,QString::fromStdString(id));
         group->pages->addWidget(record->second.content);
         if (id==pane.selected) {
@@ -518,6 +552,8 @@ void Workspace::updateWindowTitle(int id) {
 
 void Workspace::rebuild() {
     const QScopedValueRollback rebuilding(rebuilding_,true);
+    const QPointer<QWidget> focus=QApplication::focusWidget();
+    const auto* focusWindow=focus?focus->window():nullptr;
     const auto block=[](QWidget* widget){
         if (!widget) return;
         widget->blockSignals(true);
@@ -587,6 +623,10 @@ void Workspace::rebuild() {
         updateWindowTitle(id);
         if (isVisible()) view.window->show();
     }
+    // Reparenting tabs can clear focus even when their content stays visible.
+    if (focus && focusWindow==QApplication::activeWindow() && focus->window()==focusWindow &&
+        focus->isVisible() && focus->isEnabled())
+        focus->setFocus(Qt::OtherFocusReason);
 }
 
 }

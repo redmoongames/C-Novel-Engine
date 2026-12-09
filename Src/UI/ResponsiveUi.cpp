@@ -486,6 +486,12 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("speaker",&state.speaker);
         data.Bind("text",&state.text);
         data.Bind("portrait",&state.portrait);
+        data.Bind("novel_background",&state.novelBackground);
+        data.Bind("novel_left",&state.novelLeft);
+        data.Bind("novel_center",&state.novelCenter);
+        data.Bind("novel_right",&state.novelRight);
+        data.Bind("novel_fullscreen",&state.novelFullscreen);
+        data.Bind("novel_radio",&state.novelRadio);
         data.Bind("choices",&state.choices);
         data.Bind("can_continue",&state.canContinue);
         data.Bind("can_resume",&state.canResume);
@@ -693,6 +699,12 @@ void ResponsiveUi::setState(const UiState& state) {
     set("speaker",ui.state.speaker,state.speaker);
     set("text",ui.state.text,state.text);
     set("portrait",ui.state.portrait,state.portrait);
+    set("novel_background",ui.state.novelBackground,state.novelBackground);
+    set("novel_left",ui.state.novelLeft,state.novelLeft);
+    set("novel_center",ui.state.novelCenter,state.novelCenter);
+    set("novel_right",ui.state.novelRight,state.novelRight);
+    set("novel_fullscreen",ui.state.novelFullscreen,state.novelFullscreen);
+    set("novel_radio",ui.state.novelRadio,state.novelRadio);
     set("choices",ui.state.choices,state.choices);
     set("rows",ui.state.rows,state.rows);
     set("can_continue",ui.state.canContinue,state.canContinue);

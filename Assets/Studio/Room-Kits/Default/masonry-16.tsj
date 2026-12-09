@@ -1,0 +1,11 @@
+{
+  "type": "tileset",
+  "name": "masonry",
+  "image": "masonry-16.png",
+  "imagewidth": 16,
+  "imageheight": 16,
+  "tilewidth": 16,
+  "tileheight": 16,
+  "columns": 1,
+  "tilecount": 1
+}

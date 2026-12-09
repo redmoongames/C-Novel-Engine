@@ -18,6 +18,47 @@ bool sameType(const Json& a, const Json& b) {
            (a.is_string() && b.is_string());
 }
 
+bool linksToObject(std::string_view action) {
+    return action=="start_novel" || action=="toggle_light" || action=="play_audio" ||
+           action=="stop_audio" || action=="set_audio_enabled";
+}
+
+}
+
+void rewriteObjectLinks(Json& node,const std::function<std::string(const std::string&,const char*)>& rewrite) {
+    for (const auto* field:{"on_interaction","on_enter"}) {
+        const auto actions=node.find(field);
+        if (actions==node.end() || !actions->is_array()) continue;
+        for (auto action=actions->begin();action!=actions->end();) {
+            if (action->is_object() && linksToObject(action->value("type","")) && action->contains("target")) {
+                const auto target=rewrite(action->at("target").get_ref<const std::string&>(),field);
+                if (target.empty()) {
+                    action=actions->erase(action);
+                    continue;
+                }
+                (*action)["target"]=target;
+            }
+            ++action;
+        }
+    }
+    if (node.contains("novel") && node.at("novel").is_string()) {
+        const auto target=rewrite(node.at("novel").get_ref<const std::string&>(),"novel");
+        if (target.empty()) node.erase("novel");
+        else node["novel"]=target;
+    }
+    if (node.contains("mainCamera") && node.at("mainCamera").is_string() && node.at("mainCamera")!="")
+        node["mainCamera"]=rewrite(node.at("mainCamera").get_ref<const std::string&>(),"mainCamera");
+    if (const auto follow=node.find("followObject");follow!=node.end() && follow->is_object()) {
+        const auto target=follow->find("target");
+        if (target!=follow->end() && target->is_string() && *target!="")
+            *target=rewrite(target->get_ref<const std::string&>(),"followObject.target");
+    }
+    const auto legacy=node.value("action",std::string{});
+    const auto space=legacy.find(' ');
+    if (space==std::string::npos || !linksToObject(legacy.substr(0,space))) return;
+    const auto target=rewrite(legacy.substr(space+1),"action");
+    if (target.empty()) node.erase("action");
+    else node["action"]=legacy.substr(0,space+1)+target;
 }
 
 Json variableDefaults(const Json& document) {

@@ -42,6 +42,8 @@ struct UiState {
     std::string encounter;
     bool hasStars=false, inNovel=false;
     std::string title, speaker, text, portrait;
+    std::string novelBackground, novelLeft, novelCenter, novelRight;
+    bool novelFullscreen=false, novelRadio=false;
     bool canContinue=false, canResume=false, hasLives=false, hasOrbs=false;
     std::vector<UiChoice> choices;
     std::vector<UiListRow> rows;

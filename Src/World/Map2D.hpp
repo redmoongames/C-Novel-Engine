@@ -151,6 +151,9 @@ const Json* editingMap(const Document& document);
 std::optional<bool> wallFace(const Map2D& map,int column,int row);
 Map2D loadMap2D(const Project& project,const Json& mapNode,std::string_view omittedObject={},
                 const std::set<std::string>& hidden={});
+Json sceneMapChildren(const Json& nodes,const Json& map);
+Map2D loadSceneMap2D(const Project& project,const Json& nodes,const Json& map,std::string_view omittedObject={},
+                     const std::set<std::string>& hidden={});
 MapLight readMapLight(const Json& node);
 MapLight readObjectLight(const Json& object);
 void applyLightConditions(Map2D& map, const Json& game, const Json& scene);
@@ -159,6 +162,7 @@ SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
 MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);
 bool canWalk(const Map2D& map, SDL_FRect body);
 float cameraOffset(float center, float frame, float world);
+SDL_FPoint cameraTargetPosition(const Map2D& map,const Json& object);
 
 struct MapViewport {
     SDL_FPoint origin;

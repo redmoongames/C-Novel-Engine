@@ -10,6 +10,8 @@ namespace cn {
 inline constexpr int roomTopPadding = 25;
 inline constexpr int roomSidePadding = 1;
 inline constexpr int roomPlanLimit = 64;
+inline constexpr int maxRoomWallHeight = roomTopPadding-1;
+inline constexpr int defaultRoomClearance = 1;
 
 struct RoomCell {
     int x, y;
@@ -19,7 +21,7 @@ struct RoomCell {
 struct RoomConflict {
     RoomCell lower;
     int gap;
-    bool blockedFrame=false;
+    std::optional<RoomCell> blocker;
 };
 
 struct RoomFace {
@@ -28,7 +30,7 @@ struct RoomFace {
 };
 
 struct RoomPlan {
-    int columns, rows, cellSize, wallHeight;
+    int columns, rows, cellSize, wallHeight, clearanceAboveWall;
     std::vector<std::string> floor;
     std::map<std::string,Json,std::less<>> zones;
     std::set<RoomCell> openings;
@@ -37,6 +39,7 @@ struct RoomPlan {
     bool contains(RoomCell cell) const;
     std::string_view zone(RoomCell cell) const;
     bool walkable(RoomCell cell) const { return !zone(cell).empty(); }
+    int requiredClearance() const { return wallHeight+clearanceAboveWall; }
 };
 
 struct RoomAtlas {
@@ -53,7 +56,8 @@ struct RoomKit {
 };
 
 std::string roomKey(RoomCell cell);
-Json newRoomPlan(int cellSize, int wallHeight, int columns=32, int rows=24);
+Json newRoomPlan(int cellSize, int wallHeight, int columns=32, int rows=24,
+                 int clearanceAboveWall=defaultRoomClearance);
 RoomPlan readRoomPlan(const Json& data);
 std::vector<RoomConflict> roomConflicts(const RoomPlan& plan);
 std::vector<RoomFace> roomFaces(const RoomPlan& plan, const std::vector<RoomConflict>& conflicts);

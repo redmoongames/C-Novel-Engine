@@ -3,10 +3,20 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QPushButton>
+#include <functional>
+#include <vector>
+
+class QMimeData;
 
 namespace cn::studio::qt {
 
 void styleInspector(QWidget& widget);
+inline constexpr auto sceneObjectMime="application/x-cnovel-scene-object";
+struct ObjectReferenceChoice { QString id, name; };
+void setSceneObjectDrag(QMimeData& data,const QString& scene,const QString& id);
+QWidget* objectReferenceField(const QString& name,const QString& label,const QString& scene,const QString& current,
+    std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent);
+QIcon inspectorLockIcon(bool locked);
 
 class InspectorCheckBox final : public QCheckBox {
 public:

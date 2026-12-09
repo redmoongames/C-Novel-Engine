@@ -178,7 +178,9 @@ MoveObject movingObject(const Map2D& map, const Json& node, bool includeSprites)
     MoveObject result;
     const auto id = node.at("id").get<std::string>();
     const auto type = sceneObjectType(node);
-    const auto x = node.at("x").get<float>(), y = node.at("y").get<float>();
+    const bool autoSpawn=type=="Player" && node.value("useMapSpawn",false);
+    const auto x=autoSpawn?map.spawn.x:node.at("x").get<float>();
+    const auto y=autoSpawn?map.spawn.y:node.at("y").get<float>();
     result.origin = {x, y};
     result.footprint = {x, y, node.value("width", 12.f), node.value("height", 12.f)};
     if (includeSprites)
@@ -247,16 +249,16 @@ SceneObjectMove prepareSceneObjectMove(const Project& project, const Document& d
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     const auto* map=sceneOwner(document.data.at("objects"),id);
     if (map && map->at("type")!="Map2D") map=nullptr;
-    const auto* node=map && map->contains("children")?findNode(map->at("children"),id):nullptr;
+    const auto* node=map?findNode(document.data.at("objects"),id):nullptr;
     if (!node || !node->contains("x") || !node->contains("y"))
         throw std::runtime_error("Укажите объект на карте");
     if (document.editorLocked.contains(id) || !node->value("enabled",true))
         throw std::runtime_error("Объект заблокирован или отключён");
-    SceneObjectMove move{movingObject(visible,*node),loadMap2D(project,*map,id),{}};
+    SceneObjectMove move{movingObject(visible,*node),loadSceneMap2D(project,document.data.at("objects"),*map,id),{}};
     const auto game=variableDefaults(project.data),scene=variableDefaults(document.data);
     applyPlacementVariables(move.backdrop,game,scene);
     if (previewVisibility && !document.editorHidden.empty()) {
-        move.editorPreview=loadMap2D(project,*map,id,document.editorHidden);
+        move.editorPreview=loadSceneMap2D(project,document.data.at("objects"),*map,id,document.editorHidden);
         applyPlacementVariables(*move.editorPreview,game,scene);
     }
     return move;
@@ -266,7 +268,7 @@ bool moveSceneObject(const Project& project, Document& document, const std::stri
     const auto* map=sceneOwner(document.data.at("objects"),idName);
     if (map && map->at("type")!="Map2D") map=nullptr;
     if (!map) throw std::runtime_error("Откройте редактируемую 2D-карту");
-    auto world=loadMap2D(project,*map);
+    auto world=loadSceneMap2D(project,document.data.at("objects"),*map);
     applyPlacementVariables(world,variableDefaults(project.data),variableDefaults(document.data));
     const auto prepared=prepareSceneObjectMove(project,document,world,idName);
     const auto& object=prepared.object;
@@ -279,13 +281,14 @@ bool moveSceneObject(const Project& project, Document& document, const std::stri
         cn::studio::setObjectPosition(current,target.position.x,target.position.y);
         if (current.contains("wall")) {
             const auto* owner=sceneOwner(data.at("objects"),idName);
-            loadMap2D(project,*owner);
+            loadSceneMap2D(project,data.at("objects"),*owner);
         }
     });
     return true;
 }
 
 void setObjectPosition(Json& node,std::optional<double> x,std::optional<double> y) {
+    if (x || y) node.erase("useMapSpawn");
     if (x) node["x"]=*x;
     if (y) {
         const auto type=node.value("type",std::string{});

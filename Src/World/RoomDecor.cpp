@@ -117,10 +117,12 @@ struct Decor {
         const auto& zone=room.plan.zones.at(std::string(room.plan.zone(cell)));
         const auto& surface=section(section(layout,"surfaces"),roomKey(cell));
         const auto& decor=section(layout,"decor");
+        const auto enabled=decor.find(std::string(key)+"Enabled");
+        if (enabled!=decor.end() && !enabled->get<bool>()) return 0.f;
         const auto& defaults=kit.data.at("defaults");
         const auto& selected=surface.contains(key)?surface.at(key):zone.contains(key)?zone.at(key):
             decor.contains(key)?decor.at(key):defaults.at(key);
-        if (selected.is_null()) return 0.f;
+        if (selected.is_null()) return enabled==decor.end()?0.f:1.f;
         const auto& profile=kit.data.at("trim").at(kind);
         if (selected==profile.at("id")) return 1.f;
         const auto& styles=section(profile,"styles");
@@ -129,7 +131,7 @@ struct Decor {
         return styles.at(id).value("brightness",1.f);
     }
 
-    void shadows(bool frame) {
+    void shadows() {
         const auto& rule=kit.data.at("shadows");
         const auto& rgb=rule.at("color");
         const auto& dither=rule.at("dither");
@@ -171,7 +173,7 @@ struct Decor {
                     if (x==0 || x==width-1) shade(xx,yy,158);
                     if (!shadowsEnabled) continue;
                     const int fromTop=y-start;
-                    if ((frame||crown) && fromTop>=0 && fromTop<reach) {
+                    if (fromTop>=0 && fromTop<reach) {
                         const int row=fromTop*int(topAlpha.size())/reach;
                         const int ripple=row<int(topOffset.size())?topOffset[row].get<int>():0;
                         const int column=face.start.x*16+x;
@@ -186,7 +188,7 @@ struct Decor {
                         shade(xx,yy,bottomAlpha[fromBottom].get<int>()+(x&1?-ripple:ripple));
                     }
                     const int distance=std::min(x,width-1-x);
-                    if (frame && distance<sideReach) {
+                    if (distance<sideReach) {
                         const float fade=1.f-float(distance)/sideReach;
                         const int alpha=std::max(1,int(std::lround(sideOpacity*fade*fade)));
                         shade(xx,yy,x<width/2?alpha:pixelAlpha(alpha,distance,y));
@@ -356,7 +358,7 @@ void decorateRoomMap(Map2D& map,const RoomKit& kit,const Json& layout) {
     Decor decor(map,kit,layout);
     const bool frame=decor.flag("frame",kit.data.at("defaults").value("frameEnabled",true));
     decor.surfaces();
-    decor.shadows(frame);
+    decor.shadows();
     decor.trim();
     decor.ceiling();
     if (frame) decor.frame();

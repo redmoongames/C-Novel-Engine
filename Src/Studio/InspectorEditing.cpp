@@ -3,8 +3,10 @@
 #include "Core/SmartTile.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/MapInstance.hpp"
 
 #include "Core/Interface.hpp"
+#include "Core/Novel.hpp"
 #include "Studio/MapPlacement.hpp"
 #include "Studio/SceneEditing.hpp"
 
@@ -24,9 +26,9 @@ void checkAsset(const Project& project,const Json& value) {
 }
 
 void applyPosition(Json& node,const Map2D* map,const InspectorEdit& edit) {
-    const auto type=sceneObjectType(node);
-    const auto oldX=node.value("x",type=="Camera"?node.value("width",480.)/2.:0.);
-    const auto oldY=node.value("y",type=="Camera"?node.value("height",270.)/2.:0.);
+    const auto& camera=componentSettings(node,"camera");
+    const auto oldX=node.value("x",hasCameraComponent(node)?camera.value("width",480.)/2.:0.);
+    const auto oldY=node.value("y",hasCameraComponent(node)?camera.value("height",270.)/2.:0.);
     const auto x=edit.field=="x"?std::optional<double>{edit.value.get<double>()}:std::nullopt;
     const auto y=edit.field=="y"?std::optional<double>{edit.value.get<double>()}:std::nullopt;
     if ((x && !std::isfinite(*x)) || (y && !std::isfinite(*y))) throw std::runtime_error("Некорректная позиция");
@@ -51,10 +53,10 @@ void validateSpritePlacement(const Project& project,Json& node,const Json& scene
     if (!kind || !node.contains("x") || !node.contains("y")) return;
     const auto id=node.at("id").get<std::string>();
     const auto* map=sceneOwner(scene.at("objects"),id);
-    if (!map || map->at("type")!="Map2D" || !map->contains("children") || !findNode(map->at("children"),id)) return;
-    const auto visible=loadMap2D(project,*map);
+    if (!map || map->at("type")!="Map2D") return;
+    const auto visible=loadSceneMap2D(project,scene.at("objects"),*map);
     const auto object=movingObject(visible,node);
-    auto backdrop=loadMap2D(project,*map,id);
+    auto backdrop=loadSceneMap2D(project,scene.at("objects"),*map,id);
     applyPlacementVariables(backdrop,variableDefaults(project.data),variableDefaults(scene));
     const auto candidate=movePosition(backdrop,object,object.origin.x,object.origin.y);
     if (candidate.problem.empty()) {
@@ -75,6 +77,39 @@ void setProperty(Json& node,const InspectorEdit& edit) {
     if (edit.value.is_null() && (edit.field=="enabledWhen" || edit.field=="openWhen"))
         node.erase(edit.field);
     else node[edit.field]=edit.value;
+}
+
+void resizeMechanicMap(const Project& project,Json& roots,const Json& mechanic,const InspectorEdit& edit) {
+    const auto* child=mechanicMember(mechanic,"Map2D");
+    if (!child) throw std::runtime_error("Сначала подключите карту");
+    auto& map=*findNode(roots,child->at("id").get_ref<const std::string&>());
+    auto current=mapGridSize(project,map);
+    const double cells=edit.value.get<double>();
+    auto& source=mapTileSource(map);
+    const int limit=source.contains("roomLayout")?roomPlanLimit:maxMapCellsPerAxis;
+    if (!std::isfinite(cells) || cells!=std::trunc(cells) || cells<1 || cells>limit)
+        throw std::runtime_error("Размер карты должен быть целым числом клеток");
+    auto& axis=edit.field=="mapWidth"?current.columns:current.rows;
+    if (axis==int(cells)) return;
+    axis=int(cells);
+    if (source.contains("roomLayout")) {
+        auto& layout=source.at("roomLayout");
+        const auto plan=readRoomPlan(layout);
+        const auto fits=[&](RoomCell cell){ return cell.x<current.columns && cell.y<current.rows; };
+        if (!std::ranges::all_of(plan.masonry,fits) || !std::ranges::all_of(plan.openings,fits))
+            throw std::runtime_error("Новые границы карты обрезают проём или преграду");
+        std::vector<std::string> floor(std::size_t(current.columns)*current.rows);
+        for (int y=0;y<plan.rows;++y) for (int x=0;x<plan.columns;++x) {
+            const auto zone=plan.zone({x,y});
+            if (zone.empty()) continue;
+            if (!fits({x,y})) throw std::runtime_error("Новые границы карты обрезают пол комнаты");
+            floor[y*current.columns+x]=zone;
+        }
+        layout["columns"]=current.columns;
+        layout["rows"]=current.rows;
+        layout["floor"]=std::move(floor);
+    } else map["mapSize"]={{"width",current.columns},{"height",current.rows}};
+    loadSceneMap2D(project,roots,map);
 }
 }
 
@@ -121,7 +156,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 applyPosition(*node,map,edit);
                 validateSpritePlacement(project,*node,data,false);
                 if (node->contains("wall"))
-                    if (const auto* owner=sceneOwner(data.at("objects"),id)) loadMap2D(project,*owner);
+                    if (const auto* owner=sceneOwner(data.at("objects"),id)) loadSceneMap2D(project,data.at("objects"),*owner);
                 continue;
             }
             if (edit.section=="actions") {
@@ -139,6 +174,47 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 continue;
             }
             const auto type=sceneObjectType(*node);
+            if (type=="Map2D" && edit.section.empty() && edit.field=="spawnPoints")
+                validateMapSpawnPoints(edit.value);
+            if (type=="TopDownMechanic" && edit.section.empty() && edit.field=="mainCamera") {
+                const auto& cameraId=edit.value.get_ref<const std::string&>();
+                const auto* camera=cameraId.empty()?nullptr:findNode(node->at("children"),cameraId);
+                if (!cameraId.empty() && (!camera || !hasCameraComponent(*camera)))
+                    throw std::runtime_error("Выберите объект с компонентом Camera внутри Top Down Mechanic");
+                (*node)["mainCamera"]=cameraId;
+                continue;
+            }
+            if (edit.section=="followObject" && edit.field=="target") {
+                const auto& id=edit.value.get_ref<const std::string&>();
+                const auto& roots=data.at("objects");
+                const auto* target=findNode(roots,id);
+                if (!hasCameraComponent(*node) || (!id.empty() && (!target || !canFollowObject(roots,*node,*target))))
+                    throw std::runtime_error("Выберите объект в области этой камеры");
+            }
+            if (type=="TopDownMechanic" && edit.section.empty() && (edit.field=="mapWidth" || edit.field=="mapHeight")) {
+                resizeMechanicMap(project,data.at("objects"),*node,edit);
+                continue;
+            }
+            if (type=="TopDownMechanic" && edit.section.empty() && edit.field=="tileSize") {
+                if (!edit.value.is_number_integer() ||
+                    (edit.value!=8 && edit.value!=16 && edit.value!=32 && edit.value!=64))
+                    throw std::runtime_error("Выберите размер сетки 8, 16, 32 или 64 px");
+                const auto previous=node->at("tileSize").get<double>();
+                const auto next=edit.value.get<double>();
+                if (previous==next) continue;
+                const auto scale=next/previous;
+                const auto resizePositions=[scale](auto& self,Json& object)->void {
+                    if (sceneObjectType(object)=="Map2D") return;
+                    for (const auto* axis:{"x","y","shadow_origin_y"})
+                        if (object.contains(axis)) object[axis]=object.at(axis).get<double>()*scale;
+                    if (object.contains("children"))
+                        for (auto& child:object.at("children")) self(self,child);
+                };
+                for (auto& child:node->at("children")) resizePositions(resizePositions,child);
+                (*node)["tileSize"]=edit.value;
+                if (const auto* child=mechanicMember(*node,"Map2D")) loadSceneMap2D(project,data.at("objects"),*child);
+                continue;
+            }
             const bool mapSource=edit.section.empty() && edit.field=="asset" && (type=="Map2D" || type=="TileMap2D");
             if (mapSource) {
                 if (edit.value.get<std::string>().empty()) throw std::runtime_error("Выберите файл карты");
@@ -150,10 +226,19 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 source["asset"]=edit.value;
                 source.erase(mapAssetDraftField);
                 loadMapAssetDraft(project,map);
-                loadMap2D(project,map);
+                loadSceneMap2D(project,data.at("objects"),map);
                 continue;
             }
             auto& target=edit.section.empty()?*node:node->at(edit.section);
+            if (edit.section=="movement" && edit.field=="speed") {
+                const auto speed=edit.value.get<double>();
+                if (!(speed>=1. && speed<=500.)) throw std::runtime_error("Скорость движения должна быть от 1 до 500 px/с");
+            }
+            if (edit.section=="camera" && (edit.field=="width" || edit.field=="height")) {
+                const auto size=edit.value.get<double>();
+                if (!(size>=64. && size<=4096.) || size!=std::trunc(size))
+                    throw std::runtime_error("Размер камеры должен быть целым числом от 64 до 4096 px");
+            }
             if (edit.section=="tile" && edit.field=="gid") {
                 const auto gid=readTileGid(edit.value);
                 if (!isTileObject(*node) || !map || std::ranges::none_of(map->atlases,[gid](const auto& atlas){
@@ -174,9 +259,13 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
             }
             if (sceneObjectType(*node)=="Map2D" && edit.field=="enabled" && edit.value==false &&
                 data.value("defaultMap",std::string{})==id) data.erase("defaultMap");
+            if (type=="TopDownMechanic" && edit.section.empty() && edit.field=="enabled" && edit.value==false) {
+                const auto* child=mechanicMember(*node,"Map2D");
+                if (child && child->at("id")==data.value("defaultMap",std::string{})) data.erase("defaultMap");
+            }
             if (edit.section=="wall") {
                 readWallComponent(*node);
-                if (const auto* owner=sceneOwner(data.at("objects"),id)) loadMap2D(project,*owner);
+                if (const auto* owner=sceneOwner(data.at("objects"),id)) loadSceneMap2D(project,data.at("objects"),*owner);
             }
             if (edit.section=="itemPickup") readItemPickup(*node,readItemCatalog(project));
             if (isCombatComponent(edit.section)) {
@@ -189,11 +278,19 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                     interfaceElements(project.asset(edit.value),UiRole::Rpg);
                 if (type=="VisualNovel" && (edit.field=="layout" || edit.field=="mode")) {
                     const auto layout=node->value("layout",std::string{});
-                    if (!layout.empty()) interfaceElements(project.asset(layout),novelUiRole(node->value("mode",std::string{"modal"})));
+                    const auto mode=node->value("mode",std::string{"modal"});
+                    novelMode(mode);
+                    if (!layout.empty()) {
+                        const auto asset=node->value("asset",std::string{});
+                        if (!asset.empty() && isTextNovel(readText(project.asset(asset)))) textNovelView(project.asset(layout));
+                        else interfaceElements(project.asset(layout),novelUiRole(mode));
+                    }
                 }
             }
             if (edit.field=="asset" && (edit.section=="sprite" || sceneObjectType(*node)=="Furniture")) {
                 const auto asset=edit.value.get<std::string>();
+                if (edit.section=="sprite" && type=="Player" && !asset.empty() && fs::path(asset).extension()!=".png" &&
+                    fs::path(asset).extension()!=".PNG") throw std::runtime_error("Для спрайта игрока выберите PNG");
                 if (!asset.empty() && fs::path(asset).extension()==".furniture")
                     target["orientation"]=furnitureOrientation(project,readJson(project.asset(asset)));
             }

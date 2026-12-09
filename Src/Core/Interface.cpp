@@ -361,6 +361,19 @@ UiRole novelUiRole(std::string_view mode) {
     return mode=="overlay"?UiRole::Radio:UiRole::VisualNovel;
 }
 
+UiDocument defaultNovelView(const std::filesystem::path& path) {
+    return uiDocument(path,
+#include "NovelView.inc"
+    );
+}
+
+UiDocument textNovelView(const std::filesystem::path& file,const std::string* draft) {
+    if (file.extension()!=".ui") throw std::runtime_error("Visual Novel View requires a version 2 .ui asset: "+file.string());
+    auto view=draft?uiDocument(file,*draft):uiDocument(file);
+    if (view.version!=2) throw std::runtime_error("Visual Novel View requires a version 2 .ui asset: "+file.string());
+    return view;
+}
+
 UiDocument uiDocument(const fs::path& file,std::optional<UiRole> role) {
     return uiDocument(file,readText(file),role);
 }

@@ -1,8 +1,11 @@
 #include "Studio/Qt/ProjectLauncher.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 
 #include <QApplication>
+#include <QButtonGroup>
 #include <QDateTime>
 #include <QDir>
+#include <QGridLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -195,7 +198,7 @@ QString editedDate(const ProjectSummary& project) {
 
 }
 
-ProjectLauncher::ProjectLauncher(QWidget* parent):QWidget(parent) {
+ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(parent) {
     setObjectName("projectLauncher");
     setStyleSheet(QStringLiteral(R"QSS(
         QScrollArea#launcherScroll { border: none; }
@@ -233,6 +236,23 @@ ProjectLauncher::ProjectLauncher(QWidget* parent):QWidget(parent) {
         QLabel#launcherCommandIcon { background: #25282D; border-radius: 6px; }
         QLabel#launcherCommandTitle { color: #F1F1F2; font-weight: 650; }
         QLabel#launcherCommandArrow { color: #B0B4BA; font-size: 19px; }
+        QFrame#launcherWelcome { background: #2D3036; border: 1px solid #494E58; border-radius: 12px; }
+        QLabel#launcherWelcomeTitle { color: #F3F4F7; font-weight: 700; font-size: 28px; }
+        QLabel#launcherWelcomeDetail { color: #C4C9D1; font-size: 15px; }
+        QLabel#launcherLanguageLabel { color: #EFF0F3; font-weight: 650; font-size: 14px; }
+        QPushButton[launcherLanguage="true"] {
+            background: #353940; color: #F3F4F7; border: 1px solid #555B66; border-radius: 7px;
+            padding: 10px 14px; text-align: left; font-size: 14px;
+        }
+        QPushButton[launcherLanguage="true"]:hover { background: #3D424D; }
+        QPushButton[launcherLanguage="true"]:checked { background: #31455E; border-color: #80A5D7; }
+        QPushButton[launcherLanguage="true"]:focus { border-color: #C0D8FA; }
+        QPushButton#launcherContinue {
+            background: #42638D; color: #FFFFFF; border: 1px solid #6F91BE; border-radius: 7px;
+            padding: 9px 20px; font-weight: 650;
+        }
+        QPushButton#launcherContinue:hover { background: #4C719F; }
+        QPushButton#launcherContinue:focus { border-color: #C0D8FA; }
         QScrollBar:vertical { width: 10px; background: #282828; margin: 0; }
         QScrollBar::handle:vertical { background: #575757; min-height: 24px; border-radius: 4px; }
         QScrollBar::handle:vertical:hover { background: #777777; }
@@ -271,12 +291,18 @@ ProjectLauncher::ProjectLauncher(QWidget* parent):QWidget(parent) {
     masthead->addWidget(label(tr("C-Novel-Studio"),"launcherTitle",content));
     masthead->addStretch();
     const auto version=QApplication::applicationVersion();
-    if (!version.isEmpty()) masthead->addWidget(label(tr("Версия %1").arg(version),"launcherVersion",content));
+    auto* versionLabel=label(version.isEmpty()?QString{}:tr("Версия %1").arg(version),"launcherVersion",content);
+    masthead->addWidget(versionLabel);
     layout->addLayout(masthead);
     auto* rule=new QFrame(content);
     rule->setObjectName("launcherRule");
     rule->setFixedHeight(1);
     layout->addWidget(rule);
+
+    if (firstLaunch) {
+        addWelcome(layout,content,versionLabel);
+        return;
+    }
 
     columns_=new QBoxLayout(QBoxLayout::LeftToRight);
     columns_->setSpacing(24);
@@ -376,9 +402,92 @@ ProjectLauncher::ProjectLauncher(QWidget* parent):QWidget(parent) {
     setFocusProxy(search_);
 }
 
+void ProjectLauncher::addWelcome(QVBoxLayout* layout,QWidget* content,QLabel* version) {
+    auto* card=new QFrame(content);
+    card->setObjectName("launcherWelcome");
+    card->setMaximumWidth(640);
+    card->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
+    layout->addSpacing(26);
+    auto* row=new QHBoxLayout;
+    row->addStretch(1);
+    row->addWidget(card,8);
+    row->addStretch(1);
+    layout->addLayout(row);
+
+    auto* body=new QVBoxLayout(card);
+    body->setContentsMargins(34,30,34,32);
+    body->setSpacing(10);
+    auto* heading=label({},"launcherWelcomeTitle",card);
+    auto* detail=label({},"launcherWelcomeDetail",card);
+    auto* caption=label({},"launcherLanguageLabel",card);
+    heading->setWordWrap(true);
+    detail->setWordWrap(true);
+    body->addWidget(heading);
+    body->addWidget(detail);
+    body->addSpacing(15);
+    body->addWidget(caption);
+
+    auto* choices=new QGridLayout;
+    choices->setSpacing(10);
+    choices->setColumnStretch(0,1);
+    choices->setColumnStretch(1,1);
+    body->addLayout(choices);
+    auto* group=new QButtonGroup(card);
+    QPushButton* first=nullptr;
+    QPushButton* last=nullptr;
+    int index=0;
+    for (const auto& language : studioLanguages) {
+        const auto code=QString::fromLatin1(language.code);
+        const QIcon flag(QString(":/studio/Flags/%1.png").arg(language.flag));
+        auto* option=new QPushButton(flag,QString::fromUtf8(language.name),card);
+        option->setObjectName("launcherLanguage_"+code);
+        option->setProperty("launcherLanguage",true);
+        option->setCheckable(true);
+        option->setCursor(Qt::PointingHandCursor);
+        option->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
+        option->setIconSize(QSize(32,24));
+        group->addButton(option,index);
+        choices->addWidget(option,index/2,index%2);
+        if (last) setTabOrder(last,option);
+        else first=option;
+        last=option;
+        ++index;
+    }
+    first->setChecked(true);
+
+    auto* next=new QPushButton(card);
+    next->setObjectName("launcherContinue");
+    next->setCursor(Qt::PointingHandCursor);
+    body->addSpacing(12);
+    body->addWidget(next,0,Qt::AlignRight);
+
+    const auto retranslate=[this,heading,detail,caption,next,version] {
+        heading->setText(tr("Добро пожаловать в C-Novel-Studio!"));
+        detail->setText(tr("Спасибо, что скачали движок."));
+        caption->setText(tr("Выберите язык интерфейса"));
+        next->setText(tr("Продолжить"));
+        const auto number=QApplication::applicationVersion();
+        if (!number.isEmpty()) version->setText(tr("Версия %1").arg(number));
+    };
+    retranslate();
+    connect(group,&QButtonGroup::idToggled,this,[this,retranslate](int selected,bool checked){
+        if (!checked) return;
+        if (onLanguageSelected) onLanguageSelected(studioLanguages[selected].code);
+        retranslate();
+    });
+    connect(next,&QPushButton::clicked,this,[this,next]{
+        if (!onFirstLaunchFinished) return;
+        next->setEnabled(false);
+        onFirstLaunchFinished();
+    });
+    setTabOrder(last,next);
+    setFocusProxy(first);
+    first->setFocus();
+}
+
 void ProjectLauncher::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    columns_->setDirection(width()<770?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight);
+    if (columns_) columns_->setDirection(width()<770?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight);
 }
 
 fs::path ProjectLauncher::selection() const {

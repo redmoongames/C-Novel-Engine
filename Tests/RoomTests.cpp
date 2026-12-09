@@ -1,4 +1,5 @@
 #include "Studio/Qt/MapCanvas.hpp"
+#include "Studio/Qt/RoomPanel.hpp"
 #include "Studio/Qt/StudioTheme.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/Qt/Workspace.hpp"
@@ -6,10 +7,14 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QDoubleSpinBox>
+#include <QInputDialog>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QTimer>
 #include <QToolButton>
@@ -77,7 +82,7 @@ std::string writeKit(const cn::Project& project) {
     cn::writeJson(root/"trim.json",{{"sprites",trimPieces}});
     const Json stamp={{"id","paint"},{"name","Paint"},{"atlasRect16",{0,0,16,16}}};
     const Json second={{"id","paper"},{"name","Paper"},{"atlasRect16",{16,0,16,16}}};
-    const Json floor={{"name","Boards"},{"repeatCells",{2,2}},{"variants",variants}};
+    const Json floor={{"name","Boards"},{"repeatCells",{3,3}},{"variants",variants}};
     const Json shadow={{"color",{31,19,12}},{"sideOpacity",104},{"topReachCells",2},{"sideReachCells",2},
         {"narrow",{{"topReach16",12},{"sideReach16",5}}},{"topAlpha",std::vector<int>(32,120)},
         {"wallTrimAlpha",{58,32,4}},{"topOffset",Json::array()},{"wallTrimOffset",{0,0,0}},{"topGrain",Json::array()},
@@ -119,6 +124,12 @@ void world(const cn::Project& project,const std::string& kitPath,int size) {
     auto map=cn::loadMap2D(project,node);
     const auto px=[&](int x,int y){return SDL_FRect{float((x+1)*size+2),float((y+cn::roomTopPadding)*size+2),4,4};};
     require(map.room&&map.room->conflicts.empty()&&map.tileWidth==size,"Room plan should load on both grids");
+    const auto floorTile=[&](int x,int y){
+        return map.back.front().cells[(y+cn::roomTopPadding)*map.columns+x+cn::roomSidePadding];
+    };
+    require(floorTile(2,0)==floorTile(5,0) && floorTile(2,0)==floorTile(2,3) &&
+        floorTile(2,0)!=floorTile(3,0) && floorTile(2,0)!=floorTile(2,1),
+        "Floor stamps should repeat every three cells horizontally and vertically");
     require(map.room->faces.size()>=4&&map.room->decor,"Room geometry and decor should be generated");
     require(cn::canWalk(map,px(0,7))&&cn::canWalk(map,px(8,10))&&!cn::canWalk(map,px(8,7)),
         "Hall and room floors should be walkable, while projected/empty cells stay closed");
@@ -129,7 +140,17 @@ void world(const cn::Project& project,const std::string& kitPath,int size) {
     require(cn::roomConflicts(cn::readRoomPlan(invalid)).size()==2,"Both short intervals should be reported");
     invalid=data;
     invalid["masonry"]={{4,5}};
-    require(cn::roomConflicts(cn::readRoomPlan(invalid)).front().blockedFrame,"Stone should block a reserved frame row");
+    require(cn::roomConflicts(cn::readRoomPlan(invalid)).front().blocker==cn::RoomCell{4,5},
+        "Stone should block a reserved frame row");
+    auto clearance=data;
+    clearance.erase("clearanceAboveWall");
+    require(cn::readRoomPlan(clearance).clearanceAboveWall==1,"Old plans should keep the one-cell clearance");
+    clearance["clearanceAboveWall"]=2;
+    require(cn::readRoomPlan(clearance).requiredClearance()==5 && !cn::roomConflicts(cn::readRoomPlan(clearance)).empty(),
+        "Four empty rows cannot fit a three-cell wall and two clearance rows");
+    clearance["clearanceAboveWall"]=0;
+    clearance["floor"][5*12+4]="room";
+    require(cn::roomConflicts(cn::readRoomPlan(clearance)).empty(),"Zero clearance lets the wall fill the whole gap");
 
     auto edited=node;
     edited["roomLayout"]["surfaces"]["7,9"]={{"wall","paper"},{"ceilingTrim","dark"}};
@@ -204,7 +225,7 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     QTest::qWait(50);
     const auto* panel=window.findChild<QWidget*>("roomsPanel");
     auto* workspace=static_cast<cn::studio::qt::Workspace*>(window.findChild<QWidget*>("studioWorkspace"));
-    auto* mode=window.findChild<QComboBox*>("roomMode");
+    auto* mode=panel->findChild<QComboBox*>("roomMode");
     auto* undo=window.findChild<QAction*>("undoScene");
     auto* save=window.findChild<QAction*>("saveScene");
     auto* canvas=static_cast<cn::studio::qt::MapCanvas*>(window.findChild<QWidget*>("mapCanvas"));
@@ -214,7 +235,7 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     hierarchy->setCurrentItem(roomItem);
     QTest::qWait(30);
     const auto* group=workspace->layout().group(workspace->layout().groupWith("rooms"));
-    require(group&&group->selected=="rooms"&&window.findChild<QPushButton*>("openMapTools"),
+    require(group&&group->selected=="rooms"&&window.findChild<QPushButton*>("openVisualMapEditor"),
         "Selecting a room map should expose its room editing tools");
     const auto worldPoint=QPointF(size*3.5,(cn::roomTopPadding+5.5)*size);
     const auto screen=canvas->mapToCanvas(worldPoint).toPoint();
@@ -230,28 +251,71 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     require(visualButton&&editor&&visual,"The map inspector must offer the visual editor");
     visualButton->click();
     QTest::qWait(50);
-    require(editor->isVisible()&&editor->window()==&window&&!editor->isAncestorOf(panel)&&visual->world()->room,
-        "The visual editor can show the generated room while procedural tools stay in Rooms");
-    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,
-        visual->mapToCanvas({size*11.5,(cn::roomTopPadding+5.5)*size}).toPoint());
-    require(!visual->world()->room->plan.walkable({10,5}),
-        "The visual tile editor must not paint the room plan when Map 2D is selected");
-    workspace->activate("scene:"+project.startupScene());
-    workspace->activate("rooms");
-    canvas->frameMap();
-    auto* tool=window.findChild<QComboBox*>("roomTool");
-    tool->setCurrentIndex(1);
-    const auto first=canvas->mapToCanvas({size*11.5,(cn::roomTopPadding+5.5)*size}).toPoint();
-    const auto last=canvas->mapToCanvas({size*12.5,(cn::roomTopPadding+5.5)*size}).toPoint();
-    require(canvas->rect().contains(first)&&canvas->rect().contains(last),"Frame the room plan on the scene canvas");
+    auto* planMode=editor->findChild<QPushButton*>("visualPlanMode");
+    auto* paintMode=editor->findChild<QPushButton*>("visualPaintMode");
+    auto* roomTools=editor->findChild<QWidget*>("visualRoomsPanel");
+    require(editor->isVisible()&&editor->window()==&window&&!editor->isAncestorOf(panel)&&visual->world()->room &&
+        planMode && planMode->isChecked() && paintMode && roomTools && roomTools->isVisible(),
+        "Procedural maps should open in the visual planner");
+    const auto position=[&](int x,int y){
+        return visual->mapToCanvas({size*(x+cn::roomSidePadding+.5),(cn::roomTopPadding+y+.5)*size}).toPoint();
+    };
+    const auto drag=[&](QPoint first,QPoint last){
+        require(visual->rect().contains(first)&&visual->rect().contains(last),"Frame the plan on the visual canvas");
+        QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,first);
+        QTest::mouseMove(visual,last);
+        QTest::mouseRelease(visual,Qt::LeftButton,Qt::NoModifier,last);
+    };
+    auto* planTools=roomTools->findChild<QComboBox*>("roomTool");
+    const auto setTool=[&](cn::studio::qt::RoomPanel::Tool tool) {
+        planTools->setCurrentIndex(planTools->findData(int(tool)));
+    };
+    setTool(cn::studio::qt::RoomPanel::Rectangle);
     const auto decor=canvas->world()->room->decor;
-    QTest::mousePress(canvas,Qt::LeftButton,Qt::NoModifier,first);
-    QTest::mouseMove(canvas,last);
-    QTest::mouseRelease(canvas,Qt::LeftButton,Qt::NoModifier,last);
-    workspace->activate("visual-map");
+    drag(position(10,5),position(11,5));
     require(visual->world()->room->plan.walkable({10,5})&&canvas->world()->room->plan.walkable({11,5})&&
             visual->world()->room->wallAt(11,cn::roomTopPadding+4,visual->world()->columns)&&
             visual->world()->room->decor!=decor,"The new floor must regenerate both walls and decoration on both canvases");
+    QTimer::singleShot(0,&window,[&]{
+        if (auto* dialog=qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
+            dialog->setTextValue("Kitchen");
+            dialog->accept();
+        }
+    });
+    roomTools->findChild<QPushButton*>("roomAddZone")->click();
+    drag(position(10,5),position(10,6));
+    const auto& plan=visual->world()->room->plan;
+    const auto zone=std::string(plan.zone({10,5}));
+    require(plan.zones.at(zone).at("name")=="Kitchen" && !plan.walkable({10,6}) && plan.zone({11,5})!=zone,
+        "The room rectangle should assign existing floor only");
+    paintMode->click();
+    QTest::qWait(10);
+    auto* floorMaterial=roomTools->findChild<QComboBox*>("roomFloorMaterial");
+    floorMaterial->setCurrentIndex(floorMaterial->findData(QString("stone")));
+    require(!floorMaterial->itemIcon(floorMaterial->currentIndex()).isNull(),"Floor material should show a stamp preview");
+    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,position(10,5));
+    require(visual->world()->room->plan.zones.at(zone).value("floor","")=="stone",
+        "Clicking floor applies the selected stamp to its zone");
+    auto* wallMaterial=roomTools->findChild<QComboBox*>("roomWallMaterial");
+    wallMaterial->setCurrentIndex(wallMaterial->findData(QString("paper")));
+    const auto beforeWall=visual->world()->back[1].cells;
+    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,position(10,4));
+    require(visual->world()->back[1].cells!=beforeWall && wallMaterial->currentData()==QString("paper"),
+        "Clicking a wall changes its facade and keeps the selected material");
+    for (const auto* key:{"roomShadows","floorTrimEnabled","wallTrimEnabled","ceilingTrimEnabled"}) {
+        auto* toggle=roomTools->findChild<QCheckBox*>(key);
+        require(toggle && toggle->isVisible(),"Generated decoration should have independent controls");
+        const auto before=visual->world()->room->decor;
+        toggle->setChecked(!toggle->isChecked());
+        require(visual->world()->room->decor->pixels!=before->pixels &&
+            visual->world()->room->plan.walkable({10,5}),"Decoration changes only the rendered map");
+        undo->trigger();
+        require(visual->world()->room->decor->pixels==before->pixels,"Undo restores the generated decoration");
+    }
+    undo->trigger(); // Wall material
+    undo->trigger(); // Floor material
+    undo->trigger(); // Assign area
+    undo->trigger(); // Create zone
     const auto assets=workspace->layout().groupWith("assets");
     workspace->move("visual-map",assets,cn::studio::DropZone::Tabs,0);
     QTest::qWait(30);
@@ -264,11 +328,16 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     QTest::qWait(30);
     require(editor->isHidden()&&!editor->isAncestorOf(panel),"Closing the tab must return the original room tools");
 
+    workspace->activate("scene:"+project.startupScene());
     workspace->activate("rooms");
+    QTest::qWait(10);
+    canvas->frameMap();
     mode->setCurrentIndex(1);
     const auto region=canvas->mapToCanvas({size*3.5,(cn::roomTopPadding+1.5)*size}).toPoint();
     QTest::mouseClick(canvas,Qt::LeftButton,Qt::NoModifier,region);
-    auto* floor=window.findChild<QComboBox*>("roomFloorMaterial");
+    require(panel->findChild<QComboBox*>("roomZone")->currentData()==QString("room"),
+        "The standalone panel should select the clicked floor zone");
+    auto* floor=panel->findChild<QComboBox*>("roomFloorMaterial");
     const auto stone=floor->findData(QString("stone"));
     floor->setCurrentIndex(stone);
     QMetaObject::invokeMethod(floor,"activated",Qt::DirectConnection,Q_ARG(int,stone));
@@ -278,13 +347,13 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     require(ghost && ghost->problem.empty(),"The furniture placement preview should accept a free floor cell");
     canvas->onRoomFurnitureDrop(project.asset(bed),drop);
     require(canvas->world()->furniture.size()==2,"Placing from the library should create a scene object");
-    auto* styles=window.findChild<QComboBox*>("roomFurnitureStyle");
+    auto* styles=panel->findChild<QComboBox*>("roomFurnitureStyle");
     styles->setCurrentIndex(1);
-    window.findChild<QPushButton*>("roomReplaceFurniture")->click();
+    panel->findChild<QPushButton*>("roomReplaceFurniture")->click();
     save->trigger();
     const auto savedNode=cn::readJson(file).at("objects")[0];
     const auto& saved=savedNode.at("roomLayout");
-    require(saved.at("zones").at("room").at("floor")=="stone" && saved.at("floorTiles").contains("5,3"),
+    require(saved.at("zones").at("room").value("floor","")=="stone" && saved.at("floorTiles").contains("5,3"),
         "Changing a zone material must preserve the hand-painted floor tile");
     const auto& placed=savedNode.at("children").back();
     require(placed.at("sprite").at("asset").get<std::string>().ends_with("alt-bed-"+std::to_string(size)+".furniture") &&
@@ -298,14 +367,14 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
     require(canvas->world()->room->plan.wallHeight==3&&canvas->world()->furniture.size()==2,
         "Nesting the room plan must preserve its geometry and furniture");
     mode->setCurrentIndex(0);
-    window.findChild<QSpinBox*>("roomWallHeight")->setValue(2);
+    panel->findChild<QSpinBox*>("roomWallHeight")->setValue(2);
     save->trigger();
     const auto nestedRoom=project.readScene(project.startupScene()).at("objects")[0];
     require(cn::mapTileSource(nestedRoom).at("roomLayout").at("wallHeight")==2&&
             cn::loadMap2D(project,nestedRoom).room->plan.floor==canvas->world()->room->plan.floor,
         "The nested room plan must remain editable and readable by the world loader");
 
-    auto* create=window.findChild<QPushButton*>("roomCreate");
+    auto* create=panel->findChild<QPushButton*>("roomCreate");
     require(create,"Studio must expose the room creation command");
     bool configured=false;
     QTimer::singleShot(0,&window,[&] {
@@ -325,6 +394,73 @@ void studio(const cn::Project& project,const std::string& kitPath,int size) {
         "Room creation must honor grid, plan size and wall height");
     save->trigger();
     require(cn::readJson(file).at("defaultMap")=="room","Adding a room map must preserve the startup map");
+
+    hierarchy->setCurrentItem(hierarchy->topLevelItem(0));
+    window.findChild<QPushButton*>("addInspectorTopDownMechanic")->click();
+    auto* mechanic=hierarchy->currentItem();
+    auto* emptyMap=mechanic->child(2);
+    require(emptyMap && !canvas->world()->room,"A new empty map starts in manual tile mode");
+    const auto emptyId=emptyMap->data(0,Qt::UserRole).toString().toStdString();
+    const auto sceneCount=hierarchy->topLevelItem(0)->childCount();
+    hierarchy->setCurrentItem(emptyMap);
+    window.findChild<QPushButton*>("openVisualMapEditor")->click();
+    planMode->click();
+    QTimer::singleShot(0,&window,[&]{
+        if (auto* dialog=window.findChild<QDialog*>("roomCreateDialog")) {
+            auto* grid=dialog->findChild<QComboBox*>("roomCreateGrid");
+            grid->setCurrentIndex(grid->findData(size));
+            dialog->accept();
+        }
+    });
+    roomTools->findChild<QPushButton*>("roomCreate")->click();
+    require(visual->world()->room && visual->world()->tileWidth==size &&
+        hierarchy->currentItem()->data(0,Qt::UserRole).toString().toStdString()==emptyId &&
+        hierarchy->topLevelItem(0)->childCount()==sceneCount,
+        "Setting up rooms on a blank map should preserve its identity and update the inherited grid");
+    QTest::qWait(10);
+    visual->frameMap();
+    using Tool=cn::studio::qt::RoomPanel;
+    setTool(Tool::Brush);
+    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,position(2,2));
+    require(visual->world()->room->plan.walkable({2,2}) &&
+        visual->world()->room->wallAt(2+cn::roomSidePadding,1+cn::roomTopPadding,visual->world()->columns),
+        "Brushing the floor should generate the wall above it");
+    setTool(Tool::Select);
+    drag(position(2,2),position(4,3));
+    require(visual->tileSelection().size()==QSize(3,2),"The planner must select a rectangular area");
+    setTool(Tool::Fill);
+    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,position(4,3));
+    require(visual->world()->room->plan.walkable({4,3}) && !visual->world()->room->plan.walkable({5,3}),
+        "The fill tool must respect the current selection");
+    QTest::keyClick(visual,Qt::Key_Delete);
+    require(!visual->world()->room->plan.walkable({2,2}) && !visual->world()->room->plan.walkable({4,3}),
+        "Delete must clear floor inside the selection");
+    undo->trigger();
+    QTest::keyClick(visual,Qt::Key_Escape);
+    setTool(Tool::Erase);
+    QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,position(4,3));
+    require(visual->world()->room->plan.walkable({2,2}) && !visual->world()->room->plan.walkable({4,3}),
+        "The eraser must clear the targeted floor cell only");
+    roomTools->findChild<QSpinBox*>("roomWallClearance")->setValue(3);
+    require(visual->world()->room->plan.clearanceAboveWall==3,"The planner should apply the new clearance in cells");
+    hierarchy->setCurrentItem(hierarchy->currentItem()->parent());
+    auto* inspector=window.findChild<QScrollArea*>("studioInspector");
+    auto* roomWidth=inspector->widget()->findChild<QDoubleSpinBox*>("inspector..mapWidth");
+    require(roomWidth && roomWidth->value()==32,"The mechanic exposes the plan width without renderer padding");
+    roomWidth->setValue(38);
+    QMetaObject::invokeMethod(roomWidth,"editingFinished");
+    require(visual->world()->room->plan.columns==38 && visual->world()->room->plan.walkable({2,2}),
+        "Resizing a room plan preserves floor coordinates");
+    save->trigger();
+    const auto persisted=project.readScene(project.startupScene());
+    const auto* persistedMap=cn::findNode(persisted.at("objects"),emptyId);
+    require(persistedMap && persistedMap->contains("mapFile") &&
+        persistedMap->at("asset")=="Assets/Room-Kits/Default/default.room-kit.json",
+        "A procedural map should reference the built-in materials by default");
+    const auto savedWorld=cn::loadSceneMap2D(project,persisted.at("objects"),*persistedMap);
+    require(savedWorld.room && savedWorld.room->decor && savedWorld.room->plan.clearanceAboveWall==3 &&
+        savedWorld.room->plan.columns==38 &&
+        savedWorld.room->plan.walkable({2,2}),"The map file should restore geometry and built-in finishes");
 }
 }
 

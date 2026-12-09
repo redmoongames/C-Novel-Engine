@@ -54,18 +54,23 @@ std::string_view RoomPlan::zone(RoomCell cell) const {
 
 std::string roomKey(RoomCell cell) { return std::to_string(cell.x)+","+std::to_string(cell.y); }
 
-Json newRoomPlan(int cellSize,int wallHeight,int columns,int rows) {
+Json newRoomPlan(int cellSize,int wallHeight,int columns,int rows,int clearanceAboveWall) {
     if (cellSize!=16 && cellSize!=32) throw std::runtime_error("Room grid must be 16 or 32 px");
-    if (wallHeight<1 || wallHeight>24 || columns<1 || rows<1 || columns>roomPlanLimit || rows>roomPlanLimit)
+    if (wallHeight<1 || wallHeight>maxRoomWallHeight || clearanceAboveWall<0 ||
+        clearanceAboveWall>roomTopPadding-wallHeight ||
+        columns<1 || rows<1 || columns>roomPlanLimit || rows>roomPlanLimit)
         throw std::runtime_error("Invalid room plan dimensions");
-    return {{"schema",1},{"cellSize",cellSize},{"wallHeight",wallHeight},{"columns",columns},{"rows",rows},
+    return {{"schema",1},{"cellSize",cellSize},{"wallHeight",wallHeight},{"clearanceAboveWall",clearanceAboveWall},
+        {"columns",columns},{"rows",rows},
         {"floor",std::vector<std::string>(columns*rows)},{"zones",{{"room",{{"name","Комната"}}}}}};
 }
 
 RoomPlan readRoomPlan(const Json& data) {
     if (data.value("schema",0)!=1) throw std::runtime_error("Unsupported room plan schema");
     RoomPlan plan{integer(data.at("columns"),1,roomPlanLimit,"columns"),integer(data.at("rows"),1,roomPlanLimit,"rows"),
-        integer(data.at("cellSize"),16,32,"grid"),integer(data.at("wallHeight"),1,24,"wall height")};
+        integer(data.at("cellSize"),16,32,"grid"),integer(data.at("wallHeight"),1,maxRoomWallHeight,"wall height"),
+        integer(data.value("clearanceAboveWall",Json(defaultRoomClearance)),0,roomTopPadding-1,"clearance above wall")};
+    if (plan.requiredClearance()>roomTopPadding) throw std::runtime_error("Wall and clearance exceed the room plan margin");
     if (plan.cellSize!=16 && plan.cellSize!=32) throw std::runtime_error("Room grid must be 16 or 32 px");
     if (!data.at("zones").is_object() || data.at("zones").empty()) throw std::runtime_error("Room plan requires zones");
     for (const auto& [id,zone]:data.at("zones").items()) {
@@ -103,9 +108,13 @@ std::vector<RoomConflict> roomConflicts(const RoomPlan& plan) {
         for (int y=0;y<plan.rows;++y) {
             if (!plan.walkable({x,y})) continue;
             const int gap=y-upper-1;
-            if (!plan.openings.contains({x,y})) {
-                if (upper>=0 && gap>0 && gap<=plan.wallHeight) result.push_back({{x,y},gap});
-                else if (gap>0 && plan.masonry.contains({x,y-plan.wallHeight-1})) result.push_back({{x,y},gap,true});
+            if (gap>0 && !plan.openings.contains({x,y})) {
+                if (upper>=0 && gap<plan.requiredClearance()) result.push_back({{x,y},gap});
+                else for (int row=y-plan.requiredClearance();row<y-plan.wallHeight;++row) {
+                    if (!plan.masonry.contains({x,row})) continue;
+                    result.push_back({{x,y},gap,RoomCell{x,row}});
+                    break;
+                }
             }
             upper=y;
         }

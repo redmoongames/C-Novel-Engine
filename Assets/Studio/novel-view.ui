@@ -1,0 +1,35 @@
+<rml version="2" role="visual-novel" order="100">
+  <head>
+    <title>Visual Novel View</title>
+    <style>
+      body { width: 100%; height: 100%; margin: 0; color: #fff4e8; font-size: 19dp; pointer-events: none; }
+      body.fullscreen { background-color: #111a23; }
+      .backdrop { position: absolute; width: 100%; height: 100%; }
+      .sprite { position: absolute; bottom: 17%; height: 70%; }
+      .left { left: 7%; }
+      .center { left: 38%; }
+      .right { right: 7%; }
+      .dialogue { position: absolute; left: 6%; right: 6%; bottom: 6%; padding: 18dp 22dp; background-color: #172331f5; border: 1dp #526879; }
+      .speaker { display: block; margin: 0 0 7dp; color: #a9ddd8; font-weight: bold; }
+      .line { display: block; margin: 0 0 6dp; }
+      .portrait { float: left; width: 58dp; height: 58dp; margin-right: 14dp; }
+      button { display: block; margin-top: 8dp; padding: 6dp 12dp; background-color: #304d5b; color: #fff4e8; pointer-events: auto; }
+      button:hover, button:focus { background-color: #487483; }
+      body.radio .dialogue { top: 5%; right: 4%; left: auto; bottom: auto; width: 41%; font-size: 16dp; }
+      @media (max-width: 600dp) { body.radio .dialogue { width: 67%; } }
+    </style>
+  </head>
+  <body data-model="ui" data-class-fullscreen="novel_fullscreen" data-class-radio="novel_radio">
+    <img id="background" class="backdrop" data-if="novel_background != ''" data-attr-src="novel_background" />
+    <img id="sprite-left" class="sprite left" data-if="novel_left != ''" data-attr-src="novel_left" />
+    <img id="sprite-center" class="sprite center" data-if="novel_center != ''" data-attr-src="novel_center" />
+    <img id="sprite-right" class="sprite right" data-if="novel_right != ''" data-attr-src="novel_right" />
+    <div id="dialogue" class="dialogue">
+      <img id="portrait" class="portrait" data-if="portrait != ''" data-attr-src="portrait" />
+      <p id="speaker" class="speaker" data-if="speaker != ''">{{ speaker }}</p>
+      <p id="line" class="line" data-if="text != ''">{{ text }}</p>
+      <button id="next" data-if="can_continue" data-action="ui.continue" data-loc="Continue">Continue</button>
+      <button class="choice" data-for="choice : choices" data-event-click="choose(choice.index)">{{ choice.text }}</button>
+    </div>
+  </body>
+</rml>

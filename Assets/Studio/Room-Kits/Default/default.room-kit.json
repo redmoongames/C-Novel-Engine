@@ -1,0 +1,343 @@
+{
+  "schema": 1,
+  "referenceCellPx": 16,
+  "cellSizes": [
+    16,
+    32
+  ],
+  "id": "default-room",
+  "geometry": {
+    "defaultWallHeightCells": 5
+  },
+  "floors": {
+    "boards": {
+      "name": "Деревянные доски",
+      "repeatCells": [
+        3,
+        3
+      ],
+      "variants": {
+        "16": {
+          "image": "surfaces-16.png",
+          "tileset": "surfaces-16.tsj"
+        },
+        "32": {
+          "image": "surfaces-32.png",
+          "tileset": "surfaces-32.tsj"
+        }
+      }
+    }
+  },
+  "walls": {
+    "variants": {
+      "16": {
+        "image": "surfaces-16.png",
+        "tileset": "surfaces-16.tsj"
+      },
+      "32": {
+        "image": "surfaces-32.png",
+        "tileset": "surfaces-32.tsj"
+      }
+    },
+    "masonry": {
+      "16": {
+        "image": "masonry-16.png",
+        "tileset": "masonry-16.tsj"
+      },
+      "32": {
+        "image": "masonry-32.png",
+        "tileset": "masonry-32.tsj"
+      }
+    },
+    "stamps": [
+      {
+        "id": "plaster",
+        "name": "Светлая штукатурка",
+        "atlasRect16": [
+          0,
+          48,
+          16,
+          16
+        ]
+      }
+    ]
+  },
+  "defaults": {
+    "floor": "boards",
+    "wall": "plaster",
+    "floorTrim": "wood",
+    "wallTrim": "wood",
+    "ceilingTrim": "wood",
+    "frameEnabled": true
+  },
+  "trim": {
+    "atlases": {
+      "16": {
+        "image": "surfaces-16.png",
+        "tileset": "surfaces-16.tsj"
+      },
+      "32": {
+        "image": "surfaces-32.png",
+        "tileset": "surfaces-32.tsj"
+      }
+    },
+    "index16": "trim.json",
+    "floor": {
+      "id": "wood"
+    },
+    "wall": {
+      "id": "wood",
+      "rise16": 5
+    },
+    "ceiling": {
+      "id": "wood",
+      "height16": 6,
+      "pieces": {
+        "straight": [
+          {
+            "phase": 0,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 1,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 2,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          }
+        ],
+        "left-end": [
+          {
+            "phase": 0,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 1,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 2,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          }
+        ],
+        "right-end": [
+          {
+            "phase": 0,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 1,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 2,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          }
+        ],
+        "both-ends": [
+          {
+            "phase": 0,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 1,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          },
+          {
+            "phase": 2,
+            "offset16": [
+              0,
+              0
+            ],
+            "variants": {
+              "16": "crown-16.png",
+              "32": "crown-32.png"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "frame": {
+    "width16": 5,
+    "sideOverhang16": 0,
+    "shade": 0.92,
+    "textureSheetSampleScale": 1,
+    "textureSheets": {
+      "north": "frame.png",
+      "east": "frame.png",
+      "south": "frame.png",
+      "west": "frame.png"
+    }
+  },
+  "shadows": {
+    "color": [
+      45,
+      32,
+      28
+    ],
+    "sideOpacity": 92,
+    "topReachCells": 2,
+    "sideReachCells": 2,
+    "narrow": {
+      "topReach16": 14,
+      "sideReach16": 5
+    },
+    "topAlpha": [
+      128,
+      123,
+      118,
+      113,
+      108,
+      103,
+      98,
+      93,
+      88,
+      83,
+      78,
+      73,
+      68,
+      63,
+      58,
+      53,
+      48,
+      43,
+      38,
+      33,
+      28,
+      23,
+      18,
+      13,
+      8,
+      3,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "wallTrimAlpha": [
+      42,
+      30,
+      18,
+      8
+    ],
+    "topOffset": [],
+    "wallTrimOffset": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "topGrain": [],
+    "dither": {
+      "alphaStep": 16,
+      "thresholds": [
+        [
+          0,
+          8,
+          2,
+          10
+        ],
+        [
+          12,
+          4,
+          14,
+          6
+        ],
+        [
+          3,
+          11,
+          1,
+          9
+        ],
+        [
+          15,
+          7,
+          13,
+          5
+        ]
+      ]
+    }
+  },
+  "furniture": []
+}

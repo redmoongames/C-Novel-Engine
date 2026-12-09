@@ -17,6 +17,10 @@
 namespace cn::studio::qt {
 namespace {
 QRectF rectangle(SDL_FRect area) { return {area.x, area.y, area.w, area.h}; }
+constexpr int gizmoSize=20;
+QRect gizmoBounds(QPointF center) {
+    return {center.toPoint()-QPoint(gizmoSize/2,gizmoSize/2),QSize(gizmoSize,gizmoSize)};
+}
 }
 
 MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
@@ -45,6 +49,7 @@ void MapCanvas::setMap(std::optional<Map2D> map,const Json& nodes,bool recenter,
     markers_.clear();
     gizmos_.clear();
     rootGizmos_.clear();
+    cameraGuides_.clear();
     hidden_=hidden;
     if (map_) {
         if (recenter) {
@@ -53,7 +58,7 @@ void MapCanvas::setMap(std::optional<Map2D> map,const Json& nodes,bool recenter,
         }
         for (const auto& sprite : map_->sprites)
             if (!sprite.objectId.empty()) objectSprites_[sprite.objectId].push_back(&sprite);
-        collectMarkers(nodes,locked);
+        collectMarkers(nodes,nodes,locked);
         std::erase_if(map_->lights,[this](const auto& light){ return hidden_.contains(light.id); });
     }
     frameDirty_ = true;
@@ -69,6 +74,7 @@ void MapCanvas::setColorPreview(std::optional<ColorPreview> preview) {
 
 void MapCanvas::setRootGizmos(const Json& scene,const Json* map) {
     rootGizmos_.clear();
+    if (!map_) cameraGuides_.clear();
     if (scene.value("enabled",true) && !hidden_.contains("scene")) {
         const auto add=[&](const Json& node,QPointF anchor){
             if (!node.value("enabled",true)) return;
@@ -76,14 +82,26 @@ void MapCanvas::setRootGizmos(const Json& scene,const Json* map) {
             if (!icon.isNull()) rootGizmos_.push_back({anchor,std::move(icon)});
         };
         const auto left=map_?map_->tileWidth*1.5:0.;
-        const auto top=map_&&map_->room?(roomTopPadding-map_->room->plan.wallHeight-1)*map_->tileHeight:0.;
+        const auto top=map_&&map_->room?(roomTopPadding-map_->room->plan.requiredClearance())*map_->tileHeight:0.;
         add(scene,{left,top});
         if (map && map_) add(*map,{left*2,top});
+        if (!map_) {
+            const auto collect=[&](auto& self,const Json& nodes)->void {
+                for (const auto& node:nodes) {
+                    if (!node.value("enabled",true) || hidden_.contains(node.at("id").get<std::string>())) continue;
+                    const auto type=sceneObjectType(node);
+                    if (hasCameraComponent(node)) addCameraGuide(node,scene.at("objects"));
+                    if (type=="Map2D" || (type=="TopDownMechanic" && mechanicMember(node,"Map2D"))) continue;
+                    if (node.contains("children")) self(self,node.at("children"));
+                }
+            };
+            if (scene.contains("objects")) collect(collect,scene.at("objects"));
+        }
     }
     update();
 }
 
-void MapCanvas::collectMarkers(const Json& nodes,const std::set<std::string>& locked,bool suppressed) {
+void MapCanvas::collectMarkers(const Json& nodes,const Json& roots,const std::set<std::string>& locked,bool suppressed) {
     for (const auto& node : nodes) {
         const auto id=node.at("id").get<std::string>();
         const auto type=sceneObjectType(node);
@@ -99,12 +117,14 @@ void MapCanvas::collectMarkers(const Json& nodes,const std::set<std::string>& lo
             if (!icon.isNull()) gizmos_.push_back({area.center(),std::move(icon)});
             continue;
         }
-        if (!hide) {
-            auto icon=gizmoIcon(node.value("editorIcon",std::string{}));
+        if (!hide && hasCameraComponent(node)) addCameraGuide(node,roots);
+        else if (!hide) {
+            auto icon=gizmoIcon(objectGizmo(node));
             if (!icon.isNull()) gizmos_.push_back({{node.value("x",double(map_->spawn.x)),node.value("y",double(map_->spawn.y))},std::move(icon)});
         }
-        if (!hide && node.contains("x") && node.contains("y")) {
-            const QPointF origin{node.at("x").get<double>(),node.at("y").get<double>()};
+        if (!hide && type!="Camera" && node.contains("x") && node.contains("y")) {
+            const QPointF origin=type=="Player" && node.value("useMapSpawn",false)?
+                QPointF(map_->spawn.x,map_->spawn.y):QPointF(node.at("x").get<double>(),node.at("y").get<double>());
             QRectF artwork{origin,QSizeF{node.value("width",12.),node.value("height",12.)}};
             std::optional<QRectF> footprint;
             std::optional<MapSprite> auxiliarySprite;
@@ -137,10 +157,10 @@ void MapCanvas::collectMarkers(const Json& nodes,const std::set<std::string>& lo
                 const auto light=std::ranges::find(map_->lights,id,&MapLight::id);
                 if (light!=map_->lights.end()) lightMarker=LightMarker{{light->position.x,light->position.y},light->active()};
             }
-            markers_.push_back({id,origin,artwork,footprint,type!="Camera" && !locked.contains(id),radius,
+            markers_.push_back({id,origin,artwork,footprint,!locked.contains(id),radius,
                                 std::move(auxiliarySprite),lightMarker});
         }
-        if (node.contains("children")) collectMarkers(node.at("children"),locked,hide);
+        if (node.contains("children")) collectMarkers(node.at("children"),roots,locked,hide);
     }
 }
 
@@ -194,7 +214,7 @@ void MapCanvas::frameSelection() {
 
 void MapCanvas::frameMap() {
     if (!map_ || map_->columns<=0 || map_->rows<=0) return;
-    const auto top=map_->room?(roomTopPadding-map_->room->plan.wallHeight-1)*map_->tileHeight:0;
+    const auto top=map_->room?(roomTopPadding-map_->room->plan.requiredClearance())*map_->tileHeight:0;
     const auto bounds=QRectF(0,top,map_->columns*map_->tileWidth,map_->rows*map_->tileHeight-top);
     center_=bounds.center();
     zoom_=std::clamp(std::min(std::max(width()-32,1)/bounds.width(),std::max(height()-32,1)/bounds.height()),.05,4.);
@@ -338,10 +358,50 @@ void MapCanvas::drawGrid(QPainter& painter,QRectF bounds) {
 }
 
 void MapCanvas::drawGizmos(QPainter& painter) {
-    for (const auto* icons:{&rootGizmos_,&gizmos_}) for (const auto& item:*icons) {
-        const auto point=map_?mapToCanvas(item.anchor).toPoint():QPoint(26,26);
-        item.icon.paint(&painter,QRect(point-QPoint(10,10),QSize(20,20)));
+    for (const auto& camera:cameraGuides_) {
+        const auto bounds=QRectF(mapToCanvas(camera.view.topLeft()),mapToCanvas(camera.view.bottomRight()));
+        const bool selected=std::ranges::find(selection_,camera.id)!=selection_.end();
+        painter.save();
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(QColor(19,38,53,210),selected?4:3));
+        painter.drawRect(bounds);
+        painter.setPen(QPen(selected?QColor("#B0E4FF"):QColor("#77B4D6"),selected?2:1));
+        painter.drawRect(bounds);
+        painter.restore();
+        if (!camera.icon.isNull()) camera.icon.paint(&painter,gizmoBounds({bounds.center().x(),bounds.top()}));
     }
+    for (const auto* icons:{&rootGizmos_,&gizmos_}) for (const auto& item:*icons) {
+        const auto point=map_?mapToCanvas(item.anchor):QPointF(26,26);
+        item.icon.paint(&painter,gizmoBounds(point));
+    }
+}
+
+void MapCanvas::addCameraGuide(const Json& node,const Json& roots) {
+    const auto& camera=componentSettings(node,"camera");
+    const float width=std::clamp(camera.value("width",480),64,4096);
+    const float height=std::clamp(camera.value("height",270),64,4096);
+    auto center=SDL_FPoint{node.value("x",width/2),node.value("y",height/2)};
+    if (map_ && cameraFollowsLegacyPlayer(node)) center=map_->spawn;
+    else if (map_)
+        if (const auto* target=cameraFollowTarget(roots,node)) center=cameraTargetPosition(*map_,*target);
+    const QPointF origin=map_?QPointF(
+        cameraOffset(center.x,width,map_->columns*map_->tileWidth),
+        cameraOffset(center.y,height,map_->rows*map_->tileHeight)):
+        QPointF(center.x-width/2,center.y-height/2);
+    cameraGuides_.push_back({node.at("id"),QRectF(origin,QSizeF(width,height)),gizmoIcon(objectGizmo(node))});
+}
+
+bool MapCanvas::selectCameraGizmo(QPointF point,Qt::KeyboardModifiers modifiers) {
+    const auto item=std::find_if(cameraGuides_.rbegin(),cameraGuides_.rend(),[&](const auto& camera){
+        const auto anchor=mapToCanvas({camera.view.center().x(),camera.view.top()});
+        return !camera.icon.isNull() && gizmoBounds(anchor).contains(point.toPoint());
+    });
+    if (item==cameraGuides_.rend()) return false;
+    const auto id=item->id;
+    setFocus();
+    if (modifiers.testFlag(Qt::ShiftModifier)) { if (onToggleSelect) onToggleSelect(id); }
+    else if (onSelect) onSelect(id);
+    return true;
 }
 
 void MapCanvas::setRoomHighlight(bool plan,bool visible,std::optional<RoomCell> wall,std::string zone) {
@@ -379,8 +439,8 @@ void MapCanvas::drawRoomGuides(QPainter& painter) {
         }
     }
     for (const auto& issue:room.conflicts) {
-        const auto bounds=issue.blockedFrame?
-            cellRect({issue.lower.x+roomSidePadding,issue.lower.y+roomTopPadding-room.plan.wallHeight-1}):
+        const auto bounds=issue.blocker?
+            cellRect({issue.blocker->x+roomSidePadding,issue.blocker->y+roomTopPadding}):
             cellRect({issue.lower.x+roomSidePadding,issue.lower.y+roomTopPadding-issue.gap},1,issue.gap);
         drawOverlay(painter,bounds,QColor(252,103,109),true);
     }
@@ -635,7 +695,8 @@ void MapCanvas::mousePressEvent(QMouseEvent* event) {
         if (handTool_) setCursor(Qt::ClosedHandCursor);
         return;
     }
-    if (!map_ || event->button()!=Qt::LeftButton) return;
+    if (event->button()!=Qt::LeftButton) return;
+    if (!map_) { selectCameraGizmo(event->position(),event->modifiers()); return; }
     const auto point=canvasToMap(event->position());
     if (const auto mode=onGridStart?onGridStart(event->modifiers()):GridGesture::None;mode!=GridGesture::None) {
         setFocus();
@@ -651,6 +712,7 @@ void MapCanvas::mousePressEvent(QMouseEvent* event) {
         setFocus();
         return;
     }
+    if (selectCameraGizmo(event->position(),event->modifiers())) return;
     const auto hitsLight=[&](const auto& entry) {
         if (!entry.light) return false;
         const auto delta=event->position()-mapToCanvas(entry.light->position);

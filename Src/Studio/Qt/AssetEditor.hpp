@@ -26,6 +26,7 @@ public:
     void refreshUi();
     UiEditor* createUiView(const Project& project,const fs::path& fallbackFont,QWidget* parent);
     std::function<void()> changed;
+    std::function<void()> playNovel;
     std::function<UiSources()> sourceOverrides;
     std::function<void(const fs::path&)> openStyle;
 

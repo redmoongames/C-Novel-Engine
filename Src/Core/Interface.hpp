@@ -24,6 +24,8 @@ struct UiDocument {
 
 UiDocument uiDocument(const std::filesystem::path& file,std::optional<UiRole> role={});
 UiDocument uiDocument(const std::filesystem::path& file,std::string source,std::optional<UiRole> role={});
+UiDocument defaultNovelView(const std::filesystem::path& path);
+UiDocument textNovelView(const std::filesystem::path& file,const std::string* draft=nullptr);
 
 std::string renderableUiMarkup(const UiDocument& document);
 

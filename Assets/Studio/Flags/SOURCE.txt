@@ -1,0 +1,7 @@
+These public-domain flags are from Flagpedia.
+https://flagpedia.net/download/images
+https://flagcdn.com/w80/gb.png
+https://flagcdn.com/w80/ru.png
+https://flagcdn.com/w80/es.png
+https://flagcdn.com/w80/fr.png
+https://flagcdn.com/w80/de.png

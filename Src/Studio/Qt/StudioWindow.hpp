@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Studio/HierarchyEditing.hpp"
 #include "UI/ResponsiveUi.hpp"
 
 #include "World/Map2D.hpp"
@@ -22,6 +23,7 @@ class QPlainTextEdit;
 class QMenu;
 class QListView;
 class QPushButton;
+class QScrollArea;
 class QSpinBox;
 class QStackedWidget;
 class QToolBar;
@@ -85,15 +87,20 @@ private:
     void openAsset(const std::string& id);
     void loadAssetTab(const std::string& tab);
     void createUiAsset();
+    void createNovelAsset();
     void createLuaScript(const std::string& target={});
     void saveObjectPrefab(const std::string& target);
     void addObjectPrefab(const std::string& asset);
     void refreshUiEditors();
     UiSources uiSourceOverrides() const;
     struct SceneTab;
+    Document readSceneDocument(const std::string& id,bool reportRecovery=false);
     void loadSceneTab(const std::string& id);
+    void addSceneTab(const std::string& id,Document document);
     void bindMapCanvas(const std::string& id, MapCanvas* canvas);
-    void refreshSceneUi(SceneTab& entry);
+    void paintRoomPlan(MapCanvas* canvas,const std::vector<RoomCell>& cells,Qt::KeyboardModifiers modifiers,
+                       bool eraseSelection=false);
+    void refreshSceneUi(SceneTab& entry,bool refreshPreview=false);
     AssetEditor* editingAsset() const;
     std::vector<std::string> tabsClosingWithUiAssets(const std::vector<std::string>& tabs) const;
     void activateTab(const std::string& tab);
@@ -111,9 +118,9 @@ private:
     void updateSceneFile(const std::string& id,const std::string& path);
     void storeComponentAs(std::string selection);
     void importComponentFile(const fs::path& source);
-    void saveComponentFiles(const Json& scene);
+    void saveComponentFiles(const Json& scene,const JsonWriter& write);
     void syncAssetWarnings();
-    void saveSceneAssets(Json& scene);
+    void saveSceneAssets(Json& scene,const JsonWriter& write=writeJson,const Json* savedScene=nullptr);
     void openPanel(const std::string& id);
     void revealAsset(const std::string& path);
     void browseAssets(const fs::path& directory);
@@ -136,6 +143,7 @@ private:
     void syncVisualMapEditor();
     void refreshVisualMap();
     void refreshVisualMapTools();
+    bool visualRoomEditing() const;
     const Json* selectedTileLayer() const;
     const TileLayer* visualPaintLayer() const;
     bool visualBrushAvailable() const;
@@ -155,35 +163,52 @@ private:
                              bool underSelection=false);
     void selectFromHierarchy(const std::vector<std::string>& ids);
     void showSelectedSceneView(bool resetUiSelection=true);
-    void addMapRoot();
+    void addTopDownMechanic();
+    void addCanvas();
     void addTileMap(std::string target);
     void addVisualNovel();
     void populateHierarchyAddMenu(QMenu& menu,const std::string& id,const QString& element={});
-    void addRoomRoot(const std::string& suppliedKit={});
+    bool canInitializeRoomPlan() const;
+    void addRoomRoot(const std::string& suppliedKit={},bool inVisualEditor=false);
     void refreshRoomPanel();
     void changeRoom(const std::function<void(Json&)>& edit);
-    void roomSetting(const std::string& key,const Json& value);
+    void roomSetting(const std::string& key,const Json& value,const std::string& zone,
+                     bool replaceTiles=false);
+    bool addRoomZone();
+    void paintRoomMaterial(RoomCell point);
     void renameSceneObject(const std::string& id,const QString& name);
     void editHierarchy(HierarchyCommand command,const std::vector<std::string>& ids,const std::string& parent);
+    Json deleteObjects(const std::vector<std::string>& ids,const std::string* agentConfirmation=nullptr);
+    bool editMapFile(const std::string& target,const std::string& path);
+    Json applySceneObjectEdit(const std::function<SceneObjectEdit(const ReadScene&)>& planEdit,
+                              bool mapFileEdit,const std::string* agentConfirmation=nullptr);
     bool hasObjectClipboard() const;
-    void selectInterfaceLayout(bool createInterface,const std::string& novelMode={});
-    void refreshMap();
+    void selectNovelLayout(const std::string& novelMode={});
+    bool reloadSceneView(SceneTab& entry,bool refreshPreview);
+    void refreshMap(bool refreshPreview=false);
+    void refreshLinkedScenes(const std::vector<std::string>& ids,const std::string& origin);
     void previewInspectorColor(const std::vector<std::string>& ids,const std::string& field,const QColor& color);
     void selectObject(const std::string& id);
     void toggleObjectSelection(const std::string& id);
     void refreshInspector();
+    bool refreshSceneTabTitle(const std::string& id);
     bool assetsHaveFocus() const;
     void refreshHistoryActions();
     void editHistory(bool redo);
+    void editSceneHistory(bool redo);
+    void trackLinkedHistory(const Document::HistoryGroup& group);
+    std::set<std::string,std::less<>> scenesToSave(const std::string& id) const;
+    void saveLinkedScenes(const std::string& id);
+    void finishPendingSceneSave();
     void saveCurrent();
     bool sceneNeedsSave(const Document& document) const;
-    void saveDocument(Document& document);
     void saveScene();
     void saveAll();
     void closeFocusedTab();
-    void launchPreview(const std::string& scene,const std::string& novel={},bool editing=false);
+    void launchPreview(const std::string& scene,const std::string& novel={},bool editing=false,
+                       const std::string& novelEntry={},const std::string& detachedNovel={});
     void playScene(const std::string& novel={});
-    void playNovel();
+    void playNovel(bool chooseEntry=false,AssetEditor* editor=nullptr);
     void setupPreviewControls();
     void refreshPreviewControls();
     void setPreviewPaused(bool paused);
@@ -209,6 +234,16 @@ private:
         std::map<std::string,std::string,std::less<>> canvasAssets;
     };
     std::map<std::string,SceneTab> documents_;
+    struct PendingSceneSave {
+        struct Revision {
+            std::string disk;
+            Json snapshot;
+        };
+        std::map<std::string,Revision,std::less<>> scenes;
+        std::vector<std::pair<Document::HistoryGroup,bool>> groups;
+    };
+    std::optional<PendingSceneSave> pendingSceneSave_;
+    std::set<Document::HistoryGroup> unsavedSceneGroups_;
     std::map<std::string,AssetEditor*> assetEditors_;
     AssetEditor* activeAsset_=nullptr;
     Document* document_=nullptr;
@@ -244,6 +279,8 @@ private:
     Json smartTileBrush_;
     std::uint32_t brushTileIndex_=0,brushFlags_=0;
     RoomPanel* roomPanel_;
+    RoomPanel* visualRoomPanel_;
+    QScrollArea* visualRoomTools_;
     static constexpr auto visualMapTab="visual-map";
     QWidget* visualEditor_=nullptr;
     bool visualMapActive_=false;
@@ -251,6 +288,9 @@ private:
     QLabel* visualMapInfo_;
     QLabel* visualMapWarning_;
     QActionGroup* visualTools_;
+    QToolBar* visualToolbar_;
+    QPushButton *visualPlanButton_, *visualPaintButton_;
+    bool visualPlanning_=false;
     std::string visualSelectionLayer_;
     std::string visualSceneId_, visualMapId_;
     std::optional<RoomCell> roomWall_;

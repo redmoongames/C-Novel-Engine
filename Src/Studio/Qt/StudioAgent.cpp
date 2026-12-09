@@ -11,16 +11,20 @@ namespace cn::studio::qt {
 
 Json StudioWindow::agentState(bool running) const {
     auto tabs=Json::array();
-    for (const auto& [id,entry] : documents_)
+    std::size_t openCount=0;
+    for (const auto& [id,entry] : documents_) {
+        const bool open=workspace_->layout().groupWith("scene:"+id);
+        openCount+=open;
         tabs.push_back({{"id",id},{"path",entry.document.path.string()},
-                        {"dirty",entry.document.dirty()},{"selection",entry.document.selected}});
+                        {"dirty",entry.document.dirty()},{"open",open},{"selection",entry.document.selected}});
+    }
     return {{"schema",1},{"version",QCoreApplication::applicationVersion().toStdString()},{"running",running},
             {"pid",QCoreApplication::applicationPid()},{"project",project_->manifest.string()},
             {"scene",sceneId_},{"selection",document_?document_->selected:""},{"documents",tabs},
             {"selectedObjects",document_?Json(document_->selection()):Json::array()},
             {"gameRunning",player_.state()!=QProcess::NotRunning},{"gamePaused",previewPaused_},{"gamePID",player_.processId()},
             {"buildRunning",builder_.state()!=QProcess::NotRunning},
-            {"tabsCount",tabs.size()},{"docks",workspace_->layout().save()}};
+            {"tabsCount",openCount},{"docks",workspace_->layout().save()}};
 }
 
 void StudioWindow::pollAgent() {
@@ -97,12 +101,20 @@ Json StudioWindow::agentRequest(const Json& request,const std::string& token) {
             return {{"ok",true},{"node",node},{"state",agentState()}};
         }
         if (action=="document") return {{"ok",true},{"document",document_->data},{"state",agentState()}};
+        if (action=="delete") {
+            if (id.empty() || !findNode(document_->data.at("objects"),id))
+                throw std::runtime_error("Specify an existing scene object with --node");
+            const auto confirmation=request.value("confirm",std::string{});
+            auto result=deleteObjects({id},&confirmation);
+            result["state"]=agentState();
+            return result;
+        }
         if (action=="save") saveScene();
         else if (action=="play") {
             if (player_.state()!=QProcess::NotRunning) throw std::runtime_error("Stop the running Player first");
             playScene();
         } else if (action=="undo" || action=="redo") {
-            if (action=="undo"?document_->undo():document_->redo()) refreshMap();
+            editSceneHistory(action=="redo");
         } else {
             if (id!="scene" && !findNode(document_->data.at("objects"),id))
                 throw std::runtime_error("Unknown object: "+id);

@@ -12,6 +12,161 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+void sharedMapInstances(const cn::fs::path& directory) {
+    using cn::Json;
+    cn::fs::remove_all(directory);
+    const auto manifest=directory/"project.cnproj";
+    cn::writeJson(manifest,{{"schema",1},{"name","Shared Map Instances"},{"startup",{{"scene","first"}}},
+        {"scenes",{{"first","Assets/first.scene"},{"second","Assets/second.scene"}}}});
+    const auto project=cn::Project::open(manifest);
+    const auto asset="Assets/shared.map";
+    auto resource=cn::studio::newEditableMapAsset("resource-root");
+    resource["object"]["name"]="Shared map";
+    resource["object"]["editorName"]="Legacy alias";
+    resource["editorFolders"]["map-folder"]={{"owner","resource-root"},{"parent","resource-root"},
+        {"name","Layers"},{"members",{"resource-root/floor"}}};
+    cn::writeJson(project.asset(asset),resource);
+    const auto writeScene=[&](const std::string& id,const std::string& instance){
+        cn::writeJson(project.scenePath(id),{{"schema",1},{"id",id},{"name",id},{"objects",Json::array({
+            {{"id",instance},{"type","Map2D"},{"name","Old scene label"},{"mapFile",asset}}
+        })}});
+    };
+    writeScene("first","first-instance");
+    writeScene("second","second-instance");
+    auto referring=cn::readJson(project.scenePath("first"));
+    referring["backgroundScene"]="second";
+    referring["backgroundMap"]="second-instance";
+    cn::writeJson(project.scenePath("first"),referring);
+    const auto load=[&](Json& data){ cn::loadSceneMapFiles(project,data); };
+    cn::Document first(project.scenePath("first"),load),second(project.scenePath("second"),load);
+    require(first.data.at("objects").front().at("name")=="Shared map" &&
+            first.data.at("editorFolders").at("map-folder").at("owner")=="first-instance",
+            "Legacy map references must retain their original defaults and folder ownership");
+    const auto save=[&](cn::Document& document){
+        document.save([&](Json& data){ cn::studio::saveSceneMapAssets(project,data,cn::writeJson,&document.savedData()); });
+    };
+    second.change([](Json& data){
+        auto& map=data.at("objects").front();
+        map["name"]="Second instance";
+        map["tileGrid"]["width"]=36;
+    });
+    save(second);
+    first.change([](Json& data){
+        auto& map=data.at("objects").front();
+        map["name"]="First instance";
+        map["enabled"]=false;
+        map.erase("editorName");
+    });
+    const auto savedMap=cn::readText(project.asset(asset));
+    save(first);
+    require(cn::readText(project.asset(asset))==savedMap,"Saving a stale instance must leave the edited shared resource intact");
+    const auto stored=cn::readMapFile(project,asset);
+    require(stored.at("object").at("id")=="resource-root" && stored.at("object").at("name")=="Shared map" &&
+            stored.at("object").at("tileGrid").at("width")==36 && stored.at("editorFolders")==resource.at("editorFolders"),
+            "Editing the shared map must retain its resource metadata and folder IDs");
+    const auto a=project.readScene("first").at("objects").front();
+    const auto b=project.readScene("second").at("objects").front();
+    require(a.at("id")=="first-instance" && a.at("name")=="First instance" && !a.at("enabled").get<bool>() && !a.contains("editorName") &&
+            b.at("id")=="second-instance" && b.at("name")=="Second instance" && b.value("enabled",true) &&
+            a.at("tileGrid")==b.at("tileGrid") && project.validate().empty(),
+            "Two scenes must reload independent instance properties on the same map data");
+
+    first.change([](Json& data){ data.at("objects").front().at("tileGrid")["width"]=30; });
+    const auto savedScene=cn::readText(first.path);
+    bool conflict=false;
+    try { save(first); } catch (const std::exception& error) {
+        conflict=std::string_view(error.what()).find(asset)!=std::string_view::npos;
+    }
+    require(conflict && cn::readText(first.path)==savedScene && cn::readText(project.asset(asset))==savedMap,
+            "Editing a stale shared map must report the conflict and preserve both files");
+
+    const auto relocated="Assets/Chapters/renamed.map";
+    cn::fs::create_directories(project.asset(relocated).parent_path());
+    cn::fs::rename(project.asset(asset),project.asset(relocated));
+    cn::writeJson(project.asset(asset),cn::studio::newEditableMapAsset("different-resource"));
+    const auto reloaded=project.readScene("first");
+    const auto& map=reloaded.at("objects").front();
+    require(map.at("mapFile")==relocated && map.at("mapAssetId")==resource.at("assetId") &&
+            map.at("id")=="first-instance" && reloaded.at("backgroundMap")=="second-instance" && project.validate().empty(),
+            "A renamed map must resolve by asset ID, even when a different map has claimed its original path");
+    cn::Document rebound(project.scenePath("second"),load);
+    rebound.change([](Json& data){ data.at("objects").front()["editorName"]="Renamed instance"; });
+    save(rebound);
+    const auto binding=cn::readJson(rebound.path).at("objects").front();
+    require(binding.at("mapFile")==relocated && binding.at("mapAssetId")==resource.at("assetId"),
+            "Saving a relocated resource must refresh the path and retain its ID");
+
+    cn::fs::copy_file(project.asset(relocated),project.asset("Assets/duplicate.map"));
+    const auto issues=project.validate();
+    require(issues.size()==1 && issues.front().at("path")=="Assets/first.scene" &&
+            issues.front().at("message").get<std::string>().find("Ambiguous Map 2D asset ID")!=std::string::npos,
+            "A stale path with multiple matching resources must report an ambiguous ID");
+}
+
+void sharedMapInOneScene(const cn::fs::path& directory) {
+    using cn::Json;
+    cn::fs::remove_all(directory);
+    cn::writeJson(directory/"project.cnproj",{{"schema",1},{"name","Two instances"},
+        {"startup",{{"scene","room"}}},{"scenes",{{"room","Assets/room.scene"}}}});
+    const auto project=cn::Project::open(directory);
+    constexpr auto path="Assets/shared.map";
+    auto resource=cn::studio::newEditableMapAsset("shared-root");
+    resource["object"]["children"].push_back({{"id","source"},{"type","Object"},{"audioSource",{{"enabled",false}}}});
+    resource["object"]["children"].push_back({{"id","switch"},{"type","Trigger"},
+        {"on_interaction",Json::array({{{"type","set_audio_enabled"},{"target","source"},{"value",true}}})}});
+    resource["editorFolders"]["controls"]={{"owner","shared-root"},{"parent","shared-root"},
+        {"name","Controls"},{"members",{"source","switch"}}};
+    cn::writeJson(project.asset(path),resource);
+    cn::writeJson(project.scenePath("room"),{{"schema",1},{"id","room"},{"name","Room"},
+        {"objects",Json::array({{{"id","west"},{"type","Map2D"},{"mapFile",path}}})}});
+    cn::Document doc(project.scenePath("room"),[&](Json& data){ cn::loadSceneMapFiles(project,data); });
+    cn::studio::addMapInstance(project,doc,"east",path);
+    require(doc.undo() && doc.data.at("objects").size()==1 && doc.redo(),"Adding an instance must support Undo and Redo");
+    doc.change([](Json& scene){
+        auto& west=scene.at("objects").at(0);
+        auto& east=scene.at("objects").at(1);
+        west["name"]="West";
+        west["gridWidth"]=1;
+        west["spawnPoints"]={{"entry",{32,48}}};
+        east["name"]="East";
+        east["gridWidth"]=4;
+        east["spawnPoints"]={{"entry",{96,112}}};
+        east.at("children").push_back({{"id","new-editor-id"},{"type","Object"}});
+    });
+    doc.save([&](Json& data){ cn::studio::saveSceneMapAssets(project,data,cn::writeJson,&doc.savedData()); });
+    const auto disk=cn::readJson(doc.path);
+    const auto scene=project.readScene("room");
+    const auto& west=scene.at("objects").at(0);
+    const auto& east=scene.at("objects").at(1);
+    const auto westMap=cn::loadMap2D(project,west),eastMap=cn::loadMap2D(project,east);
+    require(disk.at("objects").at(0).at("mapFile")==disk.at("objects").at(1).at("mapFile") &&
+            west.at("name")=="West" && east.at("name")=="East" && westMap.gridWidth==1 && eastMap.gridWidth==4 &&
+            westMap.spawns.at("entry").x==32 && eastMap.spawns.at("entry").x==96 && project.validate().empty(),
+            "Two references in one scene must keep their own instance properties and spawn coordinates");
+    const auto* westSwitch=cn::findNode(west.at("children"),"switch");
+    const auto* eastSwitch=cn::findNode(east.at("children"),"@map:4:east:switch");
+    require(westSwitch && eastSwitch && westSwitch->at("on_interaction").front().at("target")=="source" &&
+            eastSwitch->at("on_interaction").front().at("target")=="@map:4:east:source" &&
+            scene.at("editorFolders").at("@map:4:east:controls").at("members").at(0)=="@map:4:east:source",
+            "Instance-local actions and editor folders must resolve their own objects");
+    const auto stored=cn::readMapFile(project,path);
+    const auto* storedSwitch=cn::findNode(stored.at("object").at("children"),"switch");
+    require(cn::findNode(east.at("children"),"new-editor-id") && !cn::findNode(west.at("children"),"new-editor-id") &&
+            west.at("children").size()==east.at("children").size() &&
+            storedSwitch && storedSwitch->at("on_interaction").front().at("target")=="source",
+            "An object added through the second instance must be shared without changing its scene ID or storing instance links");
+    cn::Document drafts(project.scenePath("room"),[&](Json& data){ cn::loadSceneMapFiles(project,data); });
+    drafts.change([](Json& scene){
+        scene.at("objects").at(0).at("tileGrid")["width"]=30;
+        scene.at("objects").at(1).at("tileGrid")["width"]=40;
+    });
+    bool conflict=false;
+    try { drafts.save([&](Json& data){ cn::studio::saveSceneMapAssets(project,data,cn::writeJson,&drafts.savedData()); }); }
+    catch (const std::exception& error) { conflict=std::string_view(error.what()).find(path)!=std::string_view::npos; }
+    require(conflict && cn::readMapFile(project,path)==stored && cn::readJson(doc.path)==disk,
+            "Conflicting edits to the same resource must be rejected before either file is written");
+}
+
 SDL_Color sample(SDL_Surface* surface, int x, int y) {
     SDL_Color result{};
     require(SDL_ReadSurfacePixel(surface, x, y, &result.r, &result.g, &result.b, &result.a), SDL_GetError());
@@ -106,7 +261,15 @@ void wallReceivers(const cn::fs::path& directory) {
         {"columns",2},{"tilecount",2},{"tilewidth",16},{"tileheight",16},{"image","atlas.png"},
         {"tiles",Json::array({{{"id",1},{"properties",Json::array({{{"name","receivesWallLight"},{"type","bool"},{"value",false}}})}}})}
     });
-    const auto map=cn::loadMap2D(cn::Project::open(directory),{{"asset","wall-test.tmj"}});
+    const auto project=cn::Project::open(directory);
+    const auto map=cn::loadMap2D(project,{{"asset","wall-test.tmj"}});
+    const auto expanded=cn::loadMap2D(project,{{"asset","wall-test.tmj"},{"mapSize",{{"width",6},{"height",9}}}});
+    require(expanded.columns==6 && expanded.rows==9 && expanded.back.at(1).cells[4*6+2]==1 &&
+        expanded.back.front().cells[8*6+5]==0,"Resizing Tiled content must preserve tile coordinates and clear the new cells");
+    bool rejected=false;
+    try { cn::loadMap2D(project,{{"asset","wall-test.tmj"},{"mapSize",{{"width",3},{"height",8}}}}); }
+    catch (const std::exception&) { rejected=true; }
+    require(rejected,"Shrinking must protect authored tile content at the edge");
     const auto receiver=[&](float x,float y) -> const cn::WallLightReceiver* {
         for (const auto& face : map.wallReceivers)
             if (face.surface.x==x && face.surface.y==y) return &face;
@@ -125,6 +288,69 @@ void wallReceivers(const cn::fs::path& directory) {
             "An empty cell must separate the facades above and below it");
 }
 
+void mechanicComponents(const cn::Project& project) {
+    using cn::Json;
+    auto mechanic=cn::studio::makeTopDownMechanic("mechanic",{{"id","components-map"},{"type","Map2D"},
+        {"tileGrid",{{"width",12},{"height",9},{"tilewidth",16},{"tileheight",16}}}},16);
+    auto& player=mechanic.at("children")[1];
+    player["movement"]={{"speed",143}};
+    player["sprite"]={{"asset","atlas.png"},{"width",30},{"height",32}};
+    auto& items=mechanic.at("children")[3];
+    items["children"].push_back({{"id","nested-camera"},{"type","Object"},{"camera",{{"width",640},{"height",360}}}});
+    mechanic["mainCamera"]="nested-camera";
+    const auto* camera=cn::mechanicMainCamera(mechanic,true);
+    require(camera && camera->at("id")=="nested-camera" && cn::componentSettings(*camera,"camera").at("width")==640,
+            "The main camera may be an object nested in Map Items");
+    items["enabled"]=false;
+    require(!cn::mechanicMainCamera(mechanic,true) && cn::mechanicMainCamera(mechanic),
+            "A camera under an inactive parent remains assigned but does not run");
+    const auto world=[&]{
+        const auto roots=Json::array({mechanic});
+        return cn::loadSceneMap2D(project,roots,*cn::findSceneMap(roots,"components-map"));
+    };
+    const auto moving=world();
+    require(moving.playerObjectId=="mechanic/player" && moving.drawPlayer && moving.playerSpeed==143.f &&
+        moving.playerImage==project.asset("atlas.png") && moving.playerSize.x==30.f && moving.sprites.empty(),
+        "Player, Sprite and Movement supply the controllable actor without duplicating its sprite");
+    player["movement"]["enabled"]=false;
+    require(world().playerSpeed==0.f,"Disabling Movement stops the controllable player");
+    player.erase("sprite");
+    require(!world().drawPlayer,"Removing Sprite removes the player artwork");
+
+    auto followScene=Json::array({mechanic,{{"id","outside"},{"type","Object"},{"x",150},{"y",100}}});
+    auto& followChildren=followScene.front().at("children");
+    auto& defaultCamera=followChildren[0];
+    auto& targetGroup=followChildren[3];
+    require(cn::cameraFollowTarget(followScene,defaultCamera)==&followChildren[1],
+            "The default camera follows the explicit player");
+    targetGroup["children"].push_back({{"id","target"},{"type","Object"},{"x",85},{"y",64}});
+    const auto& target=targetGroup.at("children").back();
+    defaultCamera["followObject"]["target"]="target";
+    require(!cn::cameraFollowTarget(followScene,defaultCamera),"An inactive ancestor disables its follow target");
+    targetGroup["enabled"]=true;
+    require(cn::cameraFollowTarget(followScene,defaultCamera)==&target &&
+            cn::cameraTargetPosition(moving,target).x==85.f &&
+            !cn::canFollowObject(followScene,defaultCamera,followScene.back()) &&
+            !cn::canFollowObject(followScene,defaultCamera,defaultCamera),
+            "A positioned object in the same mechanic can be followed");
+    defaultCamera["followObject"]["enabled"]=false;
+    require(!cn::cameraFollowTarget(followScene,defaultCamera) && !cn::cameraFollowsLegacyPlayer(defaultCamera),
+            "Disabling Follow Object leaves the camera fixed");
+
+    auto legacy=Json::array({{{"id","old"},{"type","TopDownMechanic"},{"tileSize",16},{"children",Json::array({
+        {{"id","cam-old"},{"type","Camera"},{"width",640},{"follow",true}},
+        {{"id","player-old"},{"type","Player"},{"asset","atlas.png"},{"speed",123},{"orientation","left"}},
+        {{"id","items-old"},{"type","MapItems"},{"children",Json::array()}}
+    })}}});
+    cn::normalizeMechanicObjects(legacy);
+    const auto& migrated=legacy.front();
+    const auto& members=migrated.at("children");
+    require(migrated.at("mainCamera")=="cam-old" && members[0].at("type")=="Object" &&
+        members[0].at("camera").at("width")==640 && members[1].at("movement").at("speed")==123 &&
+        members[1].at("sprite").at("asset")=="atlas.png" && members[1].at("player").at("orientation")=="left" &&
+        members[2].contains("mapItems") && cn::cameraFollowTarget(legacy,members[0])==&members[1],
+        "Old mechanic scenes migrate their roles and the legacy player-follow setting");
+}
 void wallLights(const cn::fs::path& directory, SDL_Renderer* renderer, SDL_Surface* canvas) {
     using cn::Json;
     constexpr int columns = 10, rows = 12, tileWidth = 16, tileHeight = 8, floorRow = 9;
@@ -423,6 +649,8 @@ void importedAssets(const cn::fs::path& directory) {
 
 int main(int argc, char** argv) {
     try {
+        sharedMapInstances(cn::fs::path(argv[2])/"MapInstances");
+        sharedMapInOneScene(cn::fs::path(argv[2])/"MapInstancesInOneScene");
         const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
             SDL_CreateSurface(160, 96, SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
         require(bool(surface), SDL_GetError());
@@ -519,6 +747,7 @@ int main(int argc, char** argv) {
         importedAssets(argv[2]);
         tileLayerDrawing(argv[2],renderer.get(),surface.get());
         wallReceivers(argv[2]);
+        mechanicComponents(cn::Project::open(argv[2]));
         wallLights(argv[2], renderer.get(), surface.get());
         const unsigned char png[]={
             137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,

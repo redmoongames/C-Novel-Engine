@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "medical-prologue",
+  "name": "Медблок · Пролог",
+  "objects": [
+    {
+      "id": "medical-intro",
+      "name": "Пролог",
+      "type": "VisualNovel",
+      "asset": "Assets/Novels/medical.novel",
+      "entry": "prologue",
+      "layout": "Assets/UI/medical-view.ui",
+      "mode": "fullscreen",
+      "autoplay": true
+    }
+  ]
+}

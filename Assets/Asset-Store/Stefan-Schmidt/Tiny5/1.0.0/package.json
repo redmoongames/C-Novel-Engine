@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "publisher": "Stefan-Schmidt",
+  "id": "Tiny5",
+  "version": "1.0.0",
+  "title": "Tiny5",
+  "description": "Компактный пиксельный шрифт для меню и подписей. Кириллица и латиница.",
+  "license": "OFL-1.1",
+  "itemCount": 1,
+  "preview": "preview.png"
+}

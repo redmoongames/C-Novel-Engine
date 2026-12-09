@@ -5,6 +5,7 @@
 #include "World/Navigation.hpp"
 #include "Core/Project.hpp"
 #include "Core/Interface.hpp"
+#include "Core/Novel.hpp"
 #include "World/Map2D.hpp"
 #include "UI/LegacyUi.hpp"
 #include "UI/ResponsiveUi.hpp"
@@ -33,7 +34,7 @@ namespace fs = std::filesystem;
 
 struct InputArgs {
     fs::path project, font;
-    std::string action, expectedScene, scene, language, spawn, novel, map, canvas;
+    std::string action, expectedScene, scene, language, spawn, novel, novelEntry, map, canvas;
     fs::path screenshot, stateFile, saveFile, preview;
     std::vector<std::string> interactions, input;
     std::vector<SDL_FPoint> movement;
@@ -72,6 +73,7 @@ InputArgs options(int argc, char** argv) {
         else if (arg == "--map") result.map = argv[i];
         else if (arg == "--canvas") result.canvas = argv[i];
         else if (arg == "--novel") result.novel = argv[i];
+        else if (arg == "--novel-entry") result.novelEntry = argv[i];
         else if (arg == "--spawn") result.spawn = argv[i];
         else if (arg == "--advance") result.advance = std::stoi(argv[i]);
         else if (arg == "--move") {
@@ -126,9 +128,11 @@ struct Element {
 };
 
 struct Novel {
-    std::string id, mode;
+    std::string id, entry;
+    cn::NovelMode mode;
     Json script;
-    SDL_FRect box{};
+    std::optional<cn::NovelProgram> program;
+    SDL_FRect box{14,168,452,89};
     std::optional<cn::UiDocument> ui;
 };
 
@@ -161,6 +165,8 @@ struct Level {
     SDL_Point facing{0,1};
     float walkTime = 0;
     bool follow = true;
+    std::string cameraTarget;
+    SDL_FPoint cameraTargetPosition{};
     cn::LayerMask visibleLayers=cn::allLayers;
     std::optional<cn::Map2D> map;
     struct Trigger {
@@ -193,9 +199,10 @@ struct Level {
     bool saveNovel=false;
 };
 
-Level load(const Project& project,const std::string& id,const cn::UiSources& overrides,const cn::ItemCatalog& items,
+Level load(const Project& project,const std::string& id,const cn::UiSources& overrides,
+           const cn::UiSources& novelSources,const cn::ItemCatalog& items,
            std::string_view requestedMap={}) {
-    const auto layoutFor=[&](const fs::path& file,cn::UiRole role) {
+    const auto layoutFor=[&](const fs::path& file,std::optional<cn::UiRole> role) {
         const auto source=overrides.find(fs::weakly_canonical(file));
         return source==overrides.end()?cn::uiDocument(file,role):cn::uiDocument(file,source->second,role);
     };
@@ -218,11 +225,14 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
     level.clearStars=source.value("clearStars",0);
     if (!level.combatClearedFlag.empty() && !game.at(level.combatClearedFlag).is_boolean())
         throw std::runtime_error("Combat clear flag must reference a boolean variable");
-    if (const auto* map = cn::sceneMap(source,requestedMap)) {
+    const auto& sceneObjects=source.at("objects");
+    const auto* activeMap=cn::sceneMap(source,requestedMap);
+    const auto* activeMechanic=activeMap?cn::topDownMechanic(sceneObjects,activeMap->at("id").get_ref<const std::string&>()):nullptr;
+    if (const auto* map=activeMap) {
         level.mapId=map->at("id");
         if (map!=cn::findMap2D(source.at("objects")))
             level.mapStateKey="map:"+std::to_string(id.size())+":"+id+level.mapId;
-        level.map = cn::loadMap2D(project, *map);
+        level.map = cn::loadSceneMap2D(project,sceneObjects,*map);
         if (level.map->room && !level.map->room->conflicts.empty()) {
             const auto cell=level.map->room->conflicts.front().lower;
             throw std::runtime_error("Room wall clearance conflict at "+cn::roomKey(cell)+
@@ -230,24 +240,38 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
         }
         level.player = level.map->spawn;
         level.facing = level.map->playerFacing;
-        level.combatNodes = map->value("children",Json::array());
+        level.combatNodes = cn::sceneMapChildren(sceneObjects,*map);
     }
+    bool hasCamera=false;
+    const auto setCamera=[&](const Json& node){
+        const auto& camera=cn::componentSettings(node,"camera");
+        level.width=camera.value("width",480);
+        level.height=camera.value("height",270);
+        if (level.width<64 || level.height<64 || level.width>4096 || level.height>4096)
+            throw std::runtime_error("Camera size is outside 64–4096 px");
+        level.follow=cn::cameraFollowsLegacyPlayer(node);
+        level.cameraTarget.clear();
+        if (level.map)
+            if (const auto* target=cn::cameraFollowTarget(sceneObjects,node)) {
+                level.cameraTarget=target->at("id");
+                level.cameraTargetPosition=cn::cameraTargetPosition(*level.map,*target);
+            }
+        level.visibleLayers=cn::readLayerMask(camera,"cullingMask");
+        level.camera={node.value("x",level.width/2.f),node.value("y",level.height/2.f)};
+        hasCamera=true;
+    };
+    if (activeMechanic)
+        if (const auto* camera=cn::mechanicMainCamera(*activeMechanic,true)) setCamera(*camera);
     const auto gather = [&](const auto& self, const Json& nodes) -> void {
         for (const auto& node : nodes) {
             if (!node.value("enabled",true)) continue;
             const auto type = cn::sceneObjectType(node);
+            if (type=="TopDownMechanic" && &node!=activeMechanic) continue;
             if (type=="Map2D" && node.at("id")!=level.mapId) continue;
             if (node.contains("visibility")) level.visibility.emplace(node.at("id"),node.at("visibility"));
             const auto asset = node.value("asset",std::string{});
-            if (type == "Camera") {
-                level.width = node.value("width",480);
-                level.height = node.value("height",270);
-                if (level.width < 64 || level.height < 64 || level.width > 4096 || level.height > 4096)
-                    throw std::runtime_error("Camera size is outside 64–4096 px");
-                level.follow = node.value("follow", true);
-                level.visibleLayers=cn::readLayerMask(node,"cullingMask");
-                level.camera = {node.value("x", level.width / 2.f), node.value("y", level.height / 2.f)};
-            } else if (type == "Interface" && !asset.empty()) {
+            if (!activeMechanic && cn::hasCameraComponent(node)) setCamera(node);
+            if (type == "Interface" && !asset.empty()) {
                 const auto file=project.asset(asset);
                 auto layout=file.extension()==".ui"?std::optional{layoutFor(file,cn::UiRole::Rpg)}:std::nullopt;
                 if (layout && layout->version==2) {
@@ -266,11 +290,27 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                     }
                 }
             } else if (type == "VisualNovel" && !asset.empty()) {
-                Novel novel{node.at("id"),node.value("mode",std::string("modal")),cn::readJson(project.asset(asset)),{14,168,452,89},{}};
+                const auto mode=node.value("mode",std::string{"modal"});
+                Novel novel{node.at("id"),node.value("entry",std::string{}),cn::novelMode(mode)};
+                const auto path=project.asset(asset);
+                const auto draft=novelSources.find(fs::weakly_canonical(path));
+                const auto script=draft==novelSources.end()?cn::readText(path):draft->second;
                 const auto layout = node.value("layout",std::string{});
-                if (!layout.empty()) {
+                if (cn::isTextNovel(script)) {
+                    novel.program=cn::compileNovel(script,path);
+                    if (layout.empty()) novel.ui=cn::defaultNovelView(path);
+                    else {
+                        const auto file=project.asset(layout);
+                        const auto draft=overrides.find(fs::weakly_canonical(file));
+                        novel.ui=cn::textNovelView(file,draft==overrides.end()?nullptr:&draft->second);
+                    }
+                    novel.ui->modal=novel.mode!=cn::NovelMode::Overlay;
+                } else {
+                    novel.script=Json::parse(script);
+                }
+                if (!novel.program && !layout.empty()) {
                     const auto file=project.asset(layout);
-                    const auto role=cn::novelUiRole(novel.mode);
+                    const auto role=cn::novelUiRole(mode);
                     auto document=file.extension()==".ui"?std::optional{layoutFor(file,role)}:std::nullopt;
                     if (document && document->version==2) novel.ui=std::move(*document);
                     else {
@@ -326,6 +366,8 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
         }
     };
     gather(gather,source.at("objects"));
+    if (!activeMap && !hasCamera)
+        if (const auto* camera=cn::maplessMechanicCamera(sceneObjects)) setCamera(*camera);
     if (level.map) for (const auto& light : level.map->lights) {
         if (light.enabledWhen && !cn::variable(*light.enabledWhen, game, level.variables).is_boolean())
             throw std::runtime_error("Light condition requires a boolean variable: " + light.id);
@@ -408,7 +450,15 @@ public:
                 if (file.extension()==".lua") scriptSources_.emplace(fs::weakly_canonical(file),source.get<std::string>());
             }
         }
-        open(options.scene.empty() ? project_.startupScene() : options.scene,options.spawn,true,options.map);
+        if (!options.preview.empty() && fs::is_regular_file(options.preview/"novel-sources.json")) {
+            const auto snapshots=cn::readJson(options.preview/"novel-sources.json");
+            for (const auto& [id,source] : snapshots.items()) {
+                const auto file=project_.asset(id);
+                if (file.extension()==".novel") novelSources_.emplace(fs::weakly_canonical(file),source.get<std::string>());
+            }
+        }
+        if (!options.novelEntry.empty() && options.novel.empty()) throw std::runtime_error("--novel-entry requires --novel");
+        open(options.scene.empty() ? project_.startupScene() : options.scene,options.spawn,true,options.map,options.novel.empty());
         if (!options.action.empty()) {
             const auto button = std::find_if(level_.elements.begin(),level_.elements.end(),
                                               [&](const auto& item){ return item.id == options.action; });
@@ -422,8 +472,8 @@ public:
             }
         }
         if (!options.novel.empty()) {
-            showNovel(options.novel);
-            if (!activeNovel()) throw std::runtime_error("Novel not found in the selected scene: " + options.novel);
+            if (!showNovel(options.novel,options.novelEntry))
+                throw std::runtime_error("Novel not found in the selected scene: " + options.novel);
         }
         for (int i = 0; i < options.advance; ++i) nextLine();
         for (const auto& direction : options.movement) {
@@ -503,9 +553,13 @@ public:
                                  {"playing", voice != voices_.end() && voice->second->playing()},
                                  {"loops", voice != voices_.end() ? voice->second->loops() : 0u}};
                 }
+                const auto* story=textNovel_?&textNovel_->frame():nullptr;
                 cn::writeJson(opts.stateFile,{{"audioSources",audio},{"scene",level_.id},{"novel",novel_},{"frame",frame},
                     {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
                     {"novelBlock",block_},{"novelLine",line_},
+                    {"novelText",story?story->text:std::string{}},{"novelChoices",story?story->choices:std::vector<std::string>{}},
+                    {"novelBackground",story?story->background:std::string{}},{"novelSprites",story?Json(story->sprites):Json::array()},
+                    {"novelVoicePlaying",novelVoice_ && novelVoice_->playing()},
                     {"gameVariables",gameVariables_},{"sceneVariables",sceneVariables_.at(level_.id)},{"doors",doors},
                     {"combat",combat_?combat_->state():Json{}},{"inventory",inventory_.save()},{"health",combatHealth_},
                     {"inventoryOpen",inventoryOpen_},{"inventoryFocus",inventoryFocus_},
@@ -530,11 +584,11 @@ private:
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer_;
     std::unique_ptr<TTF_Font, decltype(&TTF_CloseFont)> font_, heading_;
     std::string language_;
-    cn::UiSources uiOverrides_;
+    cn::UiSources uiOverrides_,novelSources_;
     cn::ScriptSources scriptSources_;
     std::unique_ptr<cn::ResponsiveUi> ui_;
     std::string uiNovel_;
-    std::unique_ptr<AudioVoice> sound_;
+    std::unique_ptr<AudioVoice> sound_,novelVoice_;
     std::map<std::string, std::unique_ptr<AudioVoice>> voices_;
     Level level_;
     std::optional<Level> background_;
@@ -542,6 +596,7 @@ private:
     cn::MapRenderer world_;
     Json strings_ = Json::object(), gameVariables_ = Json::object();
     Json novelLines_=Json::array();
+    std::optional<cn::NovelSession> textNovel_;
     std::map<std::string,Json> sceneVariables_,combatProgress_;
     std::unique_ptr<cn::CombatWorld> combat_;
     std::vector<cn::MapSprite> actorSprites_;
@@ -559,6 +614,7 @@ private:
     std::string novel_, block_, hover_, press_;
     float toastTimeout_ = 0;
     int line_ = 0, focus_ = -1;
+    int sceneOpenDepth_=0;
     bool quit_ = false;
 
     bool paused_ = false,pauseMenuOpen_=false;
@@ -578,6 +634,7 @@ private:
     void syncPauseAudio() {
         const bool paused=paused_ || pauseMenuOpen_;
         if (sound_) sound_->setPaused(paused);
+        if (novelVoice_) novelVoice_->setPaused(paused);
         for (auto& [id,voice] : voices_) voice->setPaused(paused);
     }
 
@@ -589,7 +646,7 @@ private:
     }
 
     void showPauseMenu() {
-        if (pauseLayout_.empty() || pauseMenuOpen_ || !level_.map || activeNovel() || inventoryOpen_ || hasModalInterface()) return;
+        if (pauseLayout_.empty() || pauseMenuOpen_ || !level_.map || novelBlocksGameplay() || inventoryOpen_ || hasModalInterface()) return;
         const auto override=uiOverrides_.find(fs::weakly_canonical(pauseLayout_));
         const auto layout=override==uiOverrides_.end()?cn::uiDocument(pauseLayout_,cn::UiRole::Rpg):
             cn::uiDocument(pauseLayout_,override->second,cn::UiRole::Rpg);
@@ -605,8 +662,11 @@ private:
         strikeRequested_=false;
     }
 
-    void open(const std::string& id,const std::string& spawn={},bool save=true,std::string_view map={}) {
-        auto next=load(project_,id,uiOverrides_,items_,map);
+    void open(const std::string& id,const std::string& spawn={},bool save=true,std::string_view map={},bool startAutoplay=true) {
+        if (sceneOpenDepth_>=32) throw std::runtime_error("Scene transitions form a loop");
+        struct Opening { int& depth; ~Opening() { --depth; } };
+        const Opening opening{++sceneOpenDepth_};
+        auto next=load(project_,id,uiOverrides_,novelSources_,items_,map);
         if (!spawn.empty()) {
             if (!next.map || !next.map->spawns.contains(spawn))
                 throw std::runtime_error("Unknown spawn " + spawn + " in " + id);
@@ -614,7 +674,7 @@ private:
         }
         std::optional<Level> backdrop;
         if (!next.backgroundScene.empty()) {
-            backdrop=load(project_,next.backgroundScene,uiOverrides_,items_,next.backgroundMap);
+            backdrop=load(project_,next.backgroundScene,uiOverrides_,novelSources_,items_,next.backgroundMap);
             if (backdrop->map && !next.backgroundSpawn.empty())
                 backdrop->player=backdrop->map->spawns.at(next.backgroundSpawn);
         }
@@ -645,15 +705,14 @@ private:
         }
         worldPress_.reset();
         syncWorld(true);
-        toastTimeout_ = 0;
+        closeNovel();
         hover_.clear();
         press_.clear();
-        novel_.clear();
         block_.clear();
         focus_ = -1;
         reloadUi();
         restoreWorldPresentation();
-        if (!level_.autoplay.empty()) showNovel(level_.autoplay);
+        if (startAutoplay && !level_.autoplay.empty()) showNovel(level_.autoplay);
         if (save) checkpoint();
     }
 
@@ -710,13 +769,30 @@ private:
             if (state.lives==0) state.encounter=translate("Press R to return");
         }
         state.inNovel=novel!=nullptr;
-        state.inventoryAvailable=level_.map && !items_.layout.empty() && !state.inNovel && combatHealth_>0;
+        state.inventoryAvailable=level_.map && !items_.layout.empty() && !novelBlocksGameplay() && combatHealth_>0;
         state.inventoryOpen=inventoryOpen_;
         state.inventoryNotice=inventoryOpen_ || inventoryNoticeTime_>0.f?inventoryNotice_:std::string{};
         if (inventoryOpen_) cn::applyInventoryUi(state,items_,inventory_,inventoryFocus_,inventorySelected_,
                                                 [this](const auto& text){return translate(text);});
         state.canResume=!saveFile_.empty() && fs::is_regular_file(saveFile_);
-        if (document) {
+        if (textNovel_) {
+            const auto& frame=textNovel_->frame();
+            const auto asset=[this](const std::string& path) {
+                return path.empty()?std::string{}:"/"+project_.asset(path).lexically_relative(project_.root()).generic_string();
+            };
+            state.speaker=translate(frame.speaker);
+            state.text=translate(frame.text);
+            state.portrait=asset(frame.portrait);
+            state.novelBackground=asset(frame.background);
+            state.novelLeft=asset(frame.sprites[0]);
+            state.novelCenter=asset(frame.sprites[1]);
+            state.novelRight=asset(frame.sprites[2]);
+            state.novelFullscreen=novel->mode==cn::NovelMode::Fullscreen;
+            state.novelRadio=novel->mode==cn::NovelMode::Overlay;
+            state.canContinue=!state.novelRadio && frame.wait==cn::NovelFrame::Wait::Line;
+            for (std::size_t i=0;i<frame.choices.size();++i)
+                state.choices.push_back({int(i),translate(frame.choices[i])});
+        } else if (document) {
             const auto& lines=novelLines_;
             if (line_<int(lines.size())) {
                 const auto& line=lines.at(line_);
@@ -809,7 +885,7 @@ private:
             Json save={{"scene",level_.id},{"map",level_.mapId},{"player",{level_.player.x,level_.player.y}},
                 {"game",gameVariables_},{"scenes",sceneVariables_},{"doors",manualDoors_},{"combat",combatProgress_},{"health",combatHealth_},
                 {"inventory",inventory_.save()},{"speedBoost",speedBoost_}};
-            if (level_.saveNovel && activeNovel()) save["novel"]={{"id",novel_},{"block",block_},{"line",line_}};
+            if (level_.saveNovel && activeNovel() && !textNovel_) save["novel"]={{"id",novel_},{"block",block_},{"line",line_}};
             cn::writeJson(saveFile_,save);
             return true;
         } catch (const std::exception& error) {
@@ -838,7 +914,7 @@ private:
                 const auto source=project_.readScene(scene);
                 if (const auto* legacy=cn::findSceneMap(source.at("objects"))) map=legacy->at("id");
             }
-            const auto candidate=load(project_,scene,uiOverrides_,items_,map);
+            const auto candidate=load(project_,scene,uiOverrides_,novelSources_,items_,map);
             if (!candidate.map && !candidate.saveNovel) return false;
             gameVariables_ = std::move(game);
             sceneVariables_ = std::move(scenes);
@@ -853,7 +929,7 @@ private:
                 (!combat_ || combat_->playerCanMove(point,point))) level_.player=point;
             if (level_.saveNovel && save.contains("novel")) {
                 const auto& saved=save.at("novel");
-                if (saved.at("id")==novel_) {
+                if (saved.at("id")==novel_ && !textNovel_) {
                     block_=saved.at("block");
                     filterNovelLines(story(*activeNovel()));
                     line_=std::clamp(saved.at("line").get<int>(),0,int(novelLines_.size()));
@@ -871,6 +947,26 @@ private:
     const Novel* activeNovel() const {
         const auto iter = std::find_if(level_.novels.begin(),level_.novels.end(),[&](const auto& item){ return item.id == novel_; });
         return iter == level_.novels.end() ? nullptr : &*iter;
+    }
+
+    bool novelPausesWorld() const {
+        const auto* novel=activeNovel();
+        return novel && novel->mode!=cn::NovelMode::Overlay;
+    }
+
+    bool novelBlocksGameplay() const {
+        return activeNovel() && (!textNovel_ || novelPausesWorld());
+    }
+
+    void closeNovel() {
+        novel_.clear();
+        textNovel_.reset();
+        novelVoice_.reset();
+        toastTimeout_=0.f;
+        if (!uiNovel_.empty()) {
+            ui_->close("novel");
+            uiNovel_.clear();
+        }
     }
 
     const Json& story(const Novel& novel) const {
@@ -979,7 +1075,7 @@ private:
         const auto target=current.value("onFailure",Json::object()).value(error,std::string{});
         if (!target.empty()) openBlock(novel,target);
         else {
-            novel_.clear();
+            closeNovel();
             inventoryNotice(translate("Couldn’t save courtyard progress."));
         }
     }
@@ -1010,17 +1106,69 @@ private:
         if (novelLines_.empty() && choices(novel).empty()) nextLine();
     }
 
-    void showNovel(const std::string& id) {
-        novel_ = id;
-        if (const auto* novel = activeNovel()) {
-            openBlock(*novel, novel->script.value("entry", std::string{}));
-            toastTimeout_ = novel->mode == "overlay" ? novel->script.value("seconds", 4.5f) : 0;
-        } else novel_.clear();
+    bool showNovel(const std::string& id,std::string_view entry={}) {
+        const auto target=std::ranges::find(level_.novels,id,&Novel::id);
+        if (target==level_.novels.end()) return false;
+        if (textNovel_ && target->mode==cn::NovelMode::Overlay && novel_==id && entry.empty()) return true;
+        closeNovel();
+        novel_=id;
+        if (target->program) {
+            if (entry.empty()) entry=target->entry;
+            cn::validateNovel(*target->program,project_,target->mode,gameVariables_,sceneVariables_.at(level_.id),entry);
+            textNovel_.emplace(*target->program,entry);
+            block_=entry.empty()?(target->program->entries.contains("start")?"start":target->program->labels.front()):std::string(entry);
+            if (novelPausesWorld()) {
+                worldPress_.reset();
+                press_.clear();
+                strikeRequested_=false;
+            }
+            advanceTextNovel(*target);
+        } else {
+            if (!entry.empty()) throw std::runtime_error("--novel-entry requires a text .novel");
+            toastTimeout_=target->mode==cn::NovelMode::Overlay?target->script.value("seconds",4.5f):0.f;
+            openBlock(*target,target->script.value("entry",std::string{}));
+        }
+        return true;
+    }
+
+    void advanceTextNovel(const Novel& novel) {
+        using Wait=cn::NovelFrame::Wait;
+        textNovel_->advance(*novel.program,gameVariables_,sceneVariables_.at(level_.id));
+        const auto& frame=textNovel_->frame();
+        line_=frame.line;
+        novelVoice_.reset();
+        toastTimeout_=0.f;
+        if (textNovel_->changedVariables()) {
+            syncWorld();
+            checkpoint();
+        }
+        if (frame.wait==Wait::LoadScene) {
+            const auto target=frame.scene;
+            closeNovel();
+            open(target);
+        } else if (frame.wait==Wait::End) {
+            closeNovel();
+        } else if (frame.wait==Wait::Line) {
+            if (!frame.voice.empty()) {
+                novelVoice_=AudioVoice::play(project_.asset(frame.voice));
+                if (!novelVoice_) SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot play novel voice: %s",frame.voice.c_str());
+            }
+            if (novel.mode==cn::NovelMode::Overlay) {
+                const auto length=std::ranges::count_if(translate(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
+                toastTimeout_=frame.seconds>0.f?frame.seconds:std::clamp(1.3f+float(length)*.045f,2.f,8.f);
+            }
+        }
     }
 
     bool choose(std::size_t index) {
         const auto* novel = activeNovel();
-        if (!novel || line_ < int(novelLines_.size())) return false;
+        if (!novel) return false;
+        if (textNovel_) {
+            if (!textNovel_->choose(index)) return false;
+            advanceTextNovel(*novel);
+            return true;
+        }
+        if (line_ < int(novelLines_.size())) return false;
         const auto options = choices(*novel);
         if (index >= options.size()) return false;
         const auto target = options[index]->at("next").get<std::string>();
@@ -1031,6 +1179,10 @@ private:
     void nextLine() {
         const auto* novel = activeNovel();
         if (!novel) return;
+        if (textNovel_) {
+            if (textNovel_->frame().wait==cn::NovelFrame::Wait::Line) advanceTextNovel(*novel);
+            return;
+        }
         const auto& current = story(*novel);
         const bool finishing=line_<int(novelLines_.size());
         if (finishing) ++line_;
@@ -1044,7 +1196,7 @@ private:
         if (!nextBlock.empty()) { openBlock(*novel,nextBlock); return; }
         const auto next = current.value("next", std::string{});
         const auto spawn = current.value("spawn", std::string{});
-        novel_.clear();
+        closeNovel();
         if (!next.empty()) open(next, spawn);
     }
 
@@ -1154,7 +1306,13 @@ private:
 
     SDL_FPoint cameraOrigin(const Level& area) const {
         const auto& map = *area.map;
-        const auto center = area.follow ? area.player : area.camera;
+        auto center=area.camera;
+        if (area.follow || (!area.cameraTarget.empty() && area.cameraTarget==map.playerObjectId)) center=area.player;
+        else if (!area.cameraTarget.empty()) {
+            center=area.cameraTargetPosition;
+            if (&area==&level_ && combat_)
+                if (const auto live=combat_->actorPosition(area.cameraTarget)) center=*live;
+        }
         return {
             cn::cameraOffset(center.x, area.width, map.columns * map.tileWidth),
             cn::cameraOffset(center.y, area.height, map.rows * map.tileHeight)};
@@ -1167,7 +1325,7 @@ private:
     }
 
     bool interact(std::string_view target = {}, const SDL_FPoint* pressed = nullptr, const SDL_FPoint* released = nullptr) {
-        if (!level_.map) return false;
+        if (!level_.map || (textNovel_ && novelPausesWorld())) return false;
         float reach = std::numeric_limits<float>::max();
         const Level::Trigger* picked = nullptr;
         const Level::Pickup* item = nullptr;
@@ -1238,7 +1396,7 @@ private:
             if (previewHost_) previewHost_->clearKeys();
             return;
         }
-        if (!level_.map || items_.layout.empty() || activeNovel() || combatHealth_<=0) return;
+        if (!level_.map || items_.layout.empty() || novelBlocksGameplay() || combatHealth_<=0) return;
         if (ui_ && ui_->bounds("language-picker")) return;
         const auto draft=uiOverrides_.find(items_.layout);
         const auto layout=draft==uiOverrides_.end()?cn::uiDocument(items_.layout,cn::UiRole::Rpg)
@@ -1350,7 +1508,7 @@ private:
             return;
         }
         if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_TAB &&
-            level_.map && !items_.layout.empty() && !activeNovel() && !hasModalInterface() &&
+            level_.map && !items_.layout.empty() && !novelBlocksGameplay() && !hasModalInterface() &&
             !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
             toggleInventory();
             return;
@@ -1360,6 +1518,18 @@ private:
                 worldPress_.reset();
                 press_.clear();
             }
+            return;
+        }
+        if (textNovel_ && novelPausesWorld()) {
+            if (event.type!=SDL_EVENT_KEY_DOWN || event.key.repeat) return;
+            const auto key=event.key.scancode;
+            if (key==SDL_SCANCODE_ESCAPE) {
+                if (activeNovel()->mode==cn::NovelMode::Fullscreen) {
+                    if (level_.id==project_.startupScene()) quit_=true;
+                    else open(project_.startupScene());
+                } else closeNovel();
+            } else if (key>=SDL_SCANCODE_1 && key<=SDL_SCANCODE_9) choose(key-SDL_SCANCODE_1);
+            else if (key==SDL_SCANCODE_RETURN || key==SDL_SCANCODE_SPACE) nextLine();
             return;
         }
         if (hasModalInterface() &&
@@ -1373,7 +1543,7 @@ private:
                 if (SDL_GetRenderLogicalPresentationRect(renderer_.get(),&logical) && logical.w>0 && logical.h>0)
                     position={(position.x-logical.x)*level_.width/logical.w,(position.y-logical.y)*level_.height/logical.h};
             }
-            if (const auto* novel = activeNovel(); novel && novel->mode == "modal") {
+            if (const auto* novel = activeNovel(); novel && novel->mode != cn::NovelMode::Overlay) {
                 if (novel->ui) return;
                 if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                     const auto options = choices(*novel);
@@ -1408,7 +1578,7 @@ private:
                 if (element) action(element->up);
                 if (clicked && scene == level_.id) action(click);
                 const auto* novel = activeNovel();
-                if (!element && worldPress && level_.map && (!novel || novel->mode!="modal")) {
+                if (!element && worldPress && level_.map && (!novel || novel->mode==cn::NovelMode::Overlay)) {
                     const auto origin = cameraOrigin(level_);
                     const SDL_FPoint released{position.x+origin.x,position.y+origin.y};
                     interact({},&*worldPress,&released);
@@ -1419,9 +1589,9 @@ private:
         if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return;
         const auto key = event.key.scancode;
         if (key == SDL_SCANCODE_ESCAPE) {
-            if (const auto* novel=activeNovel(); novel && novel->script.value("closeOnEscape",false)) novel_.clear();
+            if (const auto* novel=activeNovel(); novel && !textNovel_ && novel->script.value("closeOnEscape",false)) closeNovel();
             else if (level_.id == project_.startupScene()) quit_ = true;
-            else if (!pauseLayout_.empty() && level_.map && !activeNovel() && !hasModalInterface()) showPauseMenu();
+            else if (!pauseLayout_.empty() && level_.map && !novelBlocksGameplay() && !hasModalInterface()) showPauseMenu();
             else { checkpoint(); open(project_.startupScene()); }
             return;
         }
@@ -1432,11 +1602,11 @@ private:
                 if (level_.elements[focus_].tag == "button" && visible(level_.elements[focus_])) break;
             }
         }
-        if (combat_ && !activeNovel() && key==SDL_SCANCODE_SPACE) {
+        if (combat_ && !novelBlocksGameplay() && key==SDL_SCANCODE_SPACE) {
             strikeRequested_=true;
             return;
         }
-        if (combat_ && combat_->lives()==0 && !activeNovel() && key==SDL_SCANCODE_R) {
+        if (combat_ && combat_->lives()==0 && !novelBlocksGameplay() && key==SDL_SCANCODE_R) {
             combatHealth_=maxHealth();
             speedBoost_=0.f;
             const auto destinations=project_.data.value("combatRespawn",Json::array());
@@ -1449,7 +1619,7 @@ private:
             open(level_.id,{},true,level_.mapId);
             return;
         }
-        if (level_.map && !items_.layout.empty() && !activeNovel() && combatHealth_>0) {
+        if (level_.map && !items_.layout.empty() && !novelBlocksGameplay() && combatHealth_>0) {
             using cn::ItemEffect;
             if (key>=SDL_SCANCODE_1 && key<=SDL_SCANCODE_3) {
                 std::optional<ItemEffect> light;
@@ -1469,7 +1639,7 @@ private:
             }
         }
         if (key == SDL_SCANCODE_RETURN || key == SDL_SCANCODE_SPACE) {
-            if (const auto* novel = activeNovel(); novel && novel->mode == "modal") { if (!choose(0)) nextLine(); }
+            if (const auto* novel = activeNovel(); novel && novel->mode != cn::NovelMode::Overlay) { if (!choose(0)) nextLine(); }
             else if (focus_ >= 0) action(level_.elements[focus_].click);
             else if (level_.id == project_.startupScene()) {
                 const auto button = std::find_if(level_.elements.begin(),level_.elements.end(),[](auto& item){ return item.tag == "button"; });
@@ -1477,15 +1647,16 @@ private:
             }
         }
         if (key == SDL_SCANCODE_R && !activeNovel()) {
-            for (const auto& novel : level_.novels) if (novel.mode == "overlay") { showNovel(novel.id); break; }
+            for (const auto& novel : level_.novels)
+                if (!novel.program && novel.mode==cn::NovelMode::Overlay) { showNovel(novel.id); break; }
         }
         if (key == SDL_SCANCODE_E) {
-            if (activeNovel()) { nextLine(); return; }
+            if (novelBlocksGameplay()) { nextLine(); return; }
             interact();
         }
         if (key == SDL_SCANCODE_F && level_.map) {
             if (items_.layout.empty()) level_.map->lamp = !level_.map->lamp;
-            else if (!activeNovel()) {
+            else if (!novelBlocksGameplay()) {
                 inventory_.toggleLights();
                 checkpoint();
             }
@@ -1498,11 +1669,15 @@ private:
     }
 
     void update(float elapsed) {
+        if (textNovel_ && !pauseMenuOpen_ && toastTimeout_>0.f) {
+            if (novelVoice_ ? !novelVoice_->playing() : (toastTimeout_-=elapsed)<=0.f)
+                nextLine();
+        }
         if (inventoryOpen_ || hasModalInterface()) return;
         inventoryNoticeTime_=std::max(0.f,inventoryNoticeTime_-elapsed);
-        if (toastTimeout_ > 0) { toastTimeout_ -= elapsed; if (toastTimeout_ <= 0) novel_.clear(); }
+        if (!textNovel_ && toastTimeout_ > 0) { toastTimeout_ -= elapsed; if (toastTimeout_ <= 0) closeNovel(); }
         if (!level_.map) return;
-        if (const auto* novel = activeNovel(); novel && novel->mode == "modal") return;
+        if (novelPausesWorld()) return;
         speedBoost_=std::max(0.f,speedBoost_-elapsed);
         if (combat_) {
             constexpr float tick=1.f/60.f;
@@ -1535,7 +1710,8 @@ private:
     }
 
     bool move(float dx, float dy, float elapsed) {
-        if (hasModalInterface()) return false;
+        if (!level_.map || level_.map->playerSpeed<=0.f || hasModalInterface() ||
+            (textNovel_ && novelPausesWorld())) return false;
         level_.facing = {(dx > 0) - (dx < 0), (dy > 0) - (dy < 0)};
         const auto before = level_.player;
         const auto x = before.x + dx;
@@ -1568,7 +1744,7 @@ private:
 
     SDL_FRect novelBox(const Novel& novel) const {
         auto box = novel.box;
-        if (novel.mode == "modal") box.y += level_.height - 270.f;
+        if (novel.mode != cn::NovelMode::Overlay) box.y += level_.height - 270.f;
         box.w = std::min(box.w, level_.width - box.x - 10.f);
         return box;
     }
@@ -1626,7 +1802,7 @@ private:
             cn::drawLegacyUiElement(renderer_.get(),item.tag,item.bounds,item.background,translate(label),font_.get(),heading_.get(),
                                     item.alignment,hover_==item.id || focus_==static_cast<int>(i),press_==item.id);
         }
-        if (level_.map && !pauseMenuOpen_ && !inventoryOpen_ && !activeNovel() && project_.data.value("interactionHints", false)) {
+        if (level_.map && !pauseMenuOpen_ && !inventoryOpen_ && !novelBlocksGameplay() && project_.data.value("interactionHints", false)) {
             std::string label;
             float best = std::numeric_limits<float>::max();
             for (const auto& candidate : level_.triggers) {
@@ -1648,7 +1824,7 @@ private:
                 text("[E] " + translate(label), 20, y+3, level_.width-40.f);
             }
         }
-        if (const auto* novel = activeNovel()) {
+        if (const auto* novel = activeNovel(); novel && !textNovel_) {
             const auto& lines=novelLines_;
             const auto box = novelBox(*novel);
             if (line_ < int(lines.size())) {
@@ -1688,7 +1864,7 @@ int Run(int argc,char** argv,Commands commands,UiSetup setupUi) {
         if (!args.preview.empty()) {
             const auto snapshots=cn::readJson(args.preview / "scenes.json");
             for (const auto& [id,file] : snapshots.items()) {
-                if (!project.data.at("scenes").contains(id))
+                if (!project.data.at("scenes").contains(id) && !(id==cn::novelPreviewScene && id==args.scene && !args.novel.empty()))
                     throw std::runtime_error("Unknown preview scene: " + id);
                 project.data["scenes"][id]=file;
             }
