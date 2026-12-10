@@ -30,6 +30,8 @@ public:
     void playDialogue(const std::filesystem::path& path);
     void stopDialogue();
     State dialogueState() const;
+    void playNovelTyping(const std::filesystem::path& path,float gain,float pitch);
+    void stopNovelTyping();
 
     void transitionMusic(const std::filesystem::path& path,float fadeSeconds,const cn::AudioLoop& points={});
     void setBusGains(const cn::AudioBusGains& gains);
@@ -65,7 +67,7 @@ private:
 
     AudioMixer mixer_;
     std::map<std::string, Playback, std::less<>> sources_;
-    Playback sceneSound_, dialogue_;
+    Playback sceneSound_, dialogue_, novelTyping_;
     std::map<std::filesystem::path, MusicTrack> music_;
     std::filesystem::path musicTarget_;
     float fadeDuration_ = 0.f, fadeElapsed_ = 0.f;

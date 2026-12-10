@@ -68,7 +68,7 @@ Json add(const Project& project,Document& document,const Json& command) {
         const auto path=project.asset(asset);
         if (type=="VisualNovel") {
             const auto story=readText(path);
-            if (isTextNovel(story)) compileNovel(story,path);
+            if (isTextNovel(story)) compileProjectNovel(story,path,project.data);
             else readLegacyNovel(story);
             for (const auto* key:{"entry","mode","autoplay","viewCanvas"})
                 if (options.contains(key)) node[key]=options.at(key);

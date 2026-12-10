@@ -17,7 +17,7 @@
         <p data-if="novel_history.size == 0" data-loc="No dialogue yet.">No dialogue yet.</p>
         <div class="entry" data-for="reply : novel_history">
           <div class="speaker" data-if="reply.speaker != ''">{{ reply.speaker }}</div>
-          <div class="reply">{{ reply.text }}</div>
+          <div class="reply" data-rml="reply.rml"></div>
         </div>
       </div>
       <button id="history-back" class="back" data-action="menu.back" data-loc="Back">Back</button>

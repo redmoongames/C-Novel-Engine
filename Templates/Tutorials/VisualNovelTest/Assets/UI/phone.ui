@@ -49,10 +49,22 @@
         .message { margin: 2dp 0; padding: 3dp 6dp; }
         .composer { padding: 4dp 7dp 6dp; }
       }
+      .novel-choices { max-height: 36vh; overflow-y: auto; pointer-events: auto; }
+      .novel-choices button.choice { display: block; box-sizing: border-box; width: 100%; white-space: normal; word-break: break-word; tab-index: auto; }
+      .novel-choices button:disabled { opacity: 0.6; tab-index: none; }
+      .choice-reason { margin: 3dp 0 7dp 6dp; font-size: 85%; white-space: normal; word-break: break-word; }
+      .choice-image { display: inline-block; max-width: 90%; max-height: 56dp; vertical-align: middle; }
+      .chapter-card { position: absolute; z-index: 20; top: 0; left: 0; width: 100%; height: 100%; margin: 0; padding: 8%; box-sizing: border-box; background-color: #121b25ee; color: #fff4e8; font-size: 30dp; text-align: center; pointer-events: auto; }
     </style>
   </head>
   <body data-model="ui">
     <img id="background" class="backdrop" data-if="novel_background != ''" data-attr-src="novel_background" />
+    <div class="backdrop" style="background-color: #000000;" data-if="novel_previous_background_opacity > 0"
+         data-style-opacity="novel_previous_background_opacity">
+      <img class="backdrop" data-if="novel_previous_background != ''" data-attr-src="novel_previous_background" />
+    </div>
+    <div class="backdrop" style="background-color: #000000;" data-if="novel_background_shade > 0"
+         data-style-opacity="novel_background_shade"></div>
     <div id="overlay" class="shade"></div>
     <div id="phone" class="phone">
       <div id="chat-header" class="header">
@@ -69,7 +81,7 @@
             <img class="avatar" data-if="message.avatar != ''" data-attr-src="message.avatar" />
             <span>{{ message.speaker }}</span>
           </div>
-          <div class="message-text">{{ message.text }}</div>
+          <div class="message-text" data-rml="message.rml"></div>
         </div>
       </div>
       <div id="composer" class="composer">
@@ -80,8 +92,20 @@
           <button id="novel-skip" data-action="novel.skip" data-attrif-disabled="!novel_can_skip" data-class-active="novel_skip" data-class-disabled="!novel_can_skip" data-loc="Skip">Skip</button>
         </div>
         <button id="next" data-if="can_continue" data-action="ui.continue" data-key="Return" data-loc="Continue">Continue</button>
-        <button class="choice" data-for="choice : choices" data-event-click="choose(choice.index)">{{ choice.text }}</button>
+        <p class="choice-countdown" data-if="novel_choice_countdown > 0">{{ novel_choice_countdown }}</p>
+        <div id="novel-choice-list" class="novel-choices" data-if="choices.size > 0">
+          <div data-for="choice : choices">
+            <button class="choice" data-attr-id="'choice-' + choice.id" data-event-click="choose(choice.index)"
+                    data-attrif-disabled="!choice.enabled" data-attr-title="choice.alt" data-attr-aria-label="choice.alt">
+          <img class="choice-image" data-if="choice.image != ''" data-attr-src="choice.image" data-attr-alt="choice.alt" />
+          <span data-if="choice.text != ''" data-rml="choice.rml"></span>
+        </button>
+            <p class="choice-reason" data-if="choice.reason != ''">{{ choice.reason }}</p>
+          </div>
+        </div>
       </div>
     </div>
+    <button id="chapter-card" class="chapter-card" data-if="novel_title_card" data-action="ui.continue"
+            data-rml="novel_text_rml"></button>
   </body>
 </rml>

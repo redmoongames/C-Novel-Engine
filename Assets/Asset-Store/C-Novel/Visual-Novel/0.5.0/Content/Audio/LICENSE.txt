@@ -1,0 +1,2 @@
+Window, Depart and Knock are original synthesized samples for C-Novel. CC0 1.0.
+Demo interjection voice-ah was synthesized locally with eSpeak NG. CC0 1.0.

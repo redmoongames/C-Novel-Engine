@@ -1,0 +1,164 @@
+{
+  "schema": 1,
+  "id": "narrative_valley",
+  "name": "Moonleaf Valley · Novel Dialogue",
+  "gameScreen": {
+    "layers": [
+      {
+        "kind": "camera",
+        "object": "camera",
+        "viewport": [
+          0,
+          0,
+          1,
+          1
+        ]
+      },
+      {
+        "kind": "canvas",
+        "object": "quest-hud"
+      }
+    ]
+  },
+  "objects": [
+    {
+      "id": "quest-hud",
+      "type": "Interface",
+      "name": "Quest HUD",
+      "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/UI/moonleaf-quest.ui"
+    },
+    {
+      "id": "top-down",
+      "type": "TopDownMechanic",
+      "name": "Top Down Mechanic",
+      "tileSize": 16,
+      "mainCamera": "camera",
+      "children": [
+        {
+          "id": "camera",
+          "type": "Object",
+          "name": "Camera",
+          "x": 240,
+          "y": 136,
+          "camera": {
+            "width": 480,
+            "height": 272,
+            "follow": false
+          }
+        },
+        {
+          "id": "player",
+          "type": "Object",
+          "name": "Player",
+          "x": 104,
+          "y": 152,
+          "player": {
+            "orientation": "right"
+          },
+          "movement": {
+            "speed": 120
+          },
+          "sprite": {
+            "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/traveler.png",
+            "width": 16,
+            "height": 22,
+            "anchorX": 8,
+            "anchorY": 19
+          }
+        },
+        {
+          "id": "moonleaf-valley",
+          "type": "Map2D",
+          "name": "Valley Map",
+          "mapFile": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Maps/moonleaf-valley.map",
+          "mapAssetId": "c629cf48f9ff4f7ca55ebbc91e1b5b79"
+        },
+        {
+          "id": "keeper",
+          "type": "Object",
+          "name": "Trail Keeper",
+          "x": 122,
+          "y": 137,
+          "width": 16,
+          "height": 20,
+          "sprite": {
+            "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/keeper.png",
+            "width": 16,
+            "height": 22
+          },
+          "on_interaction": [
+            {
+              "type": "start_novel",
+              "target": "keeper-dialogue",
+              "when": {
+                "none": [
+                  "errand_started"
+                ]
+              }
+            },
+            {
+              "type": "quest.complete",
+              "target": "moonleaf",
+              "when": {
+                "all": [
+                  "herb_found"
+                ],
+                "none": [
+                  "errand_done"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "id": "moonleaf",
+          "type": "Object",
+          "name": "Moonleaf",
+          "x": 329,
+          "y": 138,
+          "width": 16,
+          "height": 16,
+          "sprite": {
+            "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/moonleaf.png",
+            "width": 16,
+            "height": 16
+          },
+          "visibility": {
+            "all": [
+              "errand_started"
+            ],
+            "none": [
+              "herb_found"
+            ]
+          },
+          "on_interaction": [
+            {
+              "type": "set_variable",
+              "variable": {
+                "scope": "game",
+                "name": "herb_found"
+              },
+              "value": true,
+              "when": {
+                "all": [
+                  "errand_started"
+                ],
+                "none": [
+                  "herb_found"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "keeper-dialogue",
+      "type": "VisualNovel",
+      "name": "Keeper Dialogue",
+      "asset": "Assets/Novels/keeper.novel",
+      "entry": "start",
+      "mode": "modal"
+    }
+  ]
+}

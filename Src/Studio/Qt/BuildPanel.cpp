@@ -2,7 +2,6 @@
 
 #include <QCheckBox>
 #include <QComboBox>
-#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFile>
 #include <QFileDialog>
@@ -121,9 +120,11 @@ BuildPanel::BuildPanel(fs::path resources,QWidget* parent)
         auto* browse=new QPushButton(tr("Выбрать…"),row);
         rowLayout->addWidget(browse);
         connect(browse,&QPushButton::clicked,this,[this,input=edit,caption] {
+            if (!project_) return;
+            const auto manifest=project_->manifest;
             const auto directory=QFileDialog::getExistingDirectory(this,caption,
                 input->text().isEmpty()?pathString(project_->root()):input->text());
-            if (!directory.isEmpty()) {
+            if (!directory.isEmpty() && project_ && project_->manifest==manifest) {
                 input->setText(directory);
                 saveProfile();
                 refresh();
@@ -357,18 +358,31 @@ void BuildPanel::refresh() {
 QString BuildPanel::sourceTool() {
     QSettings settings;
     auto tool=settings.value("buildTool").toString();
-    if (QFileInfo(tool).isFile()) return tool;
+    const auto checkoutTool=[](const QString& path) {
+        const QFileInfo file(path);
+        const fs::path script(file.absoluteFilePath().toStdU16String());
+        return file.isFile() && script.filename()=="cnovels" &&
+            QFileInfo(pathString(script.parent_path().parent_path()/"CMakeLists.txt")).isFile();
+    };
+    if (checkoutTool(tool)) return tool;
     for (auto directory=resources_;!directory.empty() && directory.has_relative_path();directory=directory.parent_path()) {
         if (QFileInfo(pathString(directory/"CMakeLists.txt")).isFile() &&
             QFileInfo(pathString(directory/"Tools/cnovels")).isFile()) return pathString(directory/"Tools/cnovels");
     }
     tool=QFileDialog::getOpenFileName(this,tr("Укажите Tools/cnovels из папки движка"));
-    if (!tool.isEmpty()) settings.setValue("buildTool",tool);
+    if (tool.isEmpty()) return {};
+    if (!checkoutTool(tool)) {
+        setStatus(tr("Выберите Tools/cnovels из исходников движка."));
+        return {};
+    }
+    settings.setValue("buildTool",tool);
     return tool;
 }
 
 void BuildPanel::startBuild(bool runAfter) {
     if (!project_ || building_) return;
+    const auto manifest=project_->manifest;
+    const auto target=platform_;
     const auto version=version_->text().trimmed();
     if (!QRegularExpression("^[0-9]+\\.[0-9]+\\.[0-9]+$").match(version).hasMatch()) {
         setStatus(tr("Введите версию в формате MAJOR.MINOR.PATCH."));
@@ -380,7 +394,7 @@ void BuildPanel::startBuild(bool runAfter) {
     const bool managed=!project_->data.at("startup").contains("source");
     const auto tool=managed && config_->currentText()=="Release" && QFileInfo(pathString(bundled)).isFile()
         ?pathString(bundled):sourceTool();
-    if (tool.isEmpty()) return;
+    if (tool.isEmpty() || !project_ || project_->manifest!=manifest || platform_!=target) return;
     QString python=QStandardPaths::findExecutable("python3");
 #ifdef Q_OS_WIN
     python=QStandardPaths::findExecutable("python");
@@ -390,7 +404,11 @@ void BuildPanel::startBuild(bool runAfter) {
         setStatus(tr("Установите Python 3 и добавьте его в PATH."));
         return;
     }
-    if (!saveProfile() || (onPrepare && !onPrepare())) return;
+    if (!saveProfile()) return;
+    if (onPrepare && !onPrepare()) {
+        setStatus(tr("Не удалось сохранить проект перед сборкой. См. консоль."));
+        return;
+    }
 
     QStringList args{tool,"build",pathString(project_->manifest),"--platform",platform_,"--config",config_->currentText(),
                      "--version",version};

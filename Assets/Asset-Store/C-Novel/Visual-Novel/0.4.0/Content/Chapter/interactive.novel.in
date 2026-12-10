@@ -1,0 +1,39 @@
+character mira "Мира"
+character nika "Ника"
+image room "@package@/Art/room.png"
+image shadow "@package@/Art/shadow.png"
+image mira_waiting "@package@/Art/mira.png"
+image nika_waiting "@package@/Art/nika.png"
+image nika_surprised "@package@/Art/nika-surprised.png"
+
+# chapter: Последний автобус
+label start:
+    scene room
+    show mira mira_waiting at left
+    show nika nika_waiting at right
+    bgm "@package@/Audio/window.wav"
+    "Последний автобус ушёл, и улица за окном опустела." id vn_window_arrival
+    input scene.player_name "Как к тебе обращаться?"
+    if scene.player_name == "":
+        set scene.player_name = "Саша"
+    voice "@package@/Audio/voice-ah.wav"
+    nika "А!" id vn_window_voice
+    nika "Привет, {scene.player_name}." id vn_window_greeting
+    if profile.@ending_flag@:
+        mira "Ты уже знаешь, что случится, если погасить свет." id vn_window_return
+    menu:
+        "Оставим свет, {scene.player_name}." id vn_window_stay:
+            set game.@light_flag@ = true
+        "Погасим лампу. Уже пора." id vn_window_leave:
+            set game.@light_flag@ = false
+    if game.@light_flag@:
+        mira "Подожди. На улице пошёл снег." id vn_window_snow
+    else:
+        scene shadow
+        show nika nika_surprised at right
+        sfx "@package@/Audio/knock.wav"
+        bgm "@package@/Audio/depart.wav"
+        set profile.@ending_flag@ = true
+        nika "{scene.player_name}, кто-то стучит в дверь." id vn_window_knock
+    bgm stop
+    load_scene "@ending@"

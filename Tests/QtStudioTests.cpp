@@ -21,6 +21,7 @@
 #include <QClipboard>
 #include <QColorDialog>
 #include <QDialogButtonBox>
+#include <QImage>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QElapsedTimer>
@@ -1147,10 +1148,62 @@ void buildProfilesWorkflow(const fs::path& starter) {
     require(directory.isValid(),"Temporary project directory must be available");
     const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Build Profiles Test",starter);
     const auto settings=project.root()/".cnovels/build-profiles.json";
+    QImage icon(64,64,QImage::Format_RGBA8888);
+    icon.fill(Qt::cyan);
+    const auto iconFile=project.root()/"Assets/test-icon.png";
+    require(icon.save(QString::fromStdU16String(iconFile.u16string()),"PNG"),"Application appearance test needs a PNG");
     cn::writeJson(settings,{{"selected","macos"},{"platforms",{{"macos",{{"config","Debug"},{"version","1.2.3"}}}}}});
     const auto check=[&](StudioWindow& studio,bool edit) {
         studio.openProject(project.manifest);
         studio.show();
+        auto* startup=studio.findChild<QAction*>("projectStartup");
+        require(startup && startup->isEnabled(),"An open project must offer startup settings");
+        bool logoSettingRead=false;
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* logo=dialog->findChild<QCheckBox*>("showEngineLogo");
+            if (logo && logo->isChecked()==edit) {
+                logoSettingRead=true;
+                logo->setChecked(!edit);
+            }
+            if (edit) dialog->accept();
+            else dialog->reject();
+        });
+        startup->trigger();
+        require(logoSettingRead && cn::readJson(project.manifest).at("startup").at("showEngineLogo")==false,
+                "Startup settings must default to enabled, persist disabling, and discard changes on Cancel");
+        auto* appearance=studio.findChild<QAction*>("projectAppearance");
+        require(appearance && appearance->isEnabled(),"An open project must offer application appearance settings");
+        bool previewShown=false,iconRejected=false;
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* iconField=dialog->findChild<QLineEdit*>("applicationIcon");
+            auto* name=dialog->findChild<QLineEdit*>("applicationDisplayName");
+            auto* number=dialog->findChild<QSpinBox*>("applicationBuildNumber");
+            auto* preview=dialog->findChild<QLabel*>("applicationIconPreview");
+            auto* buttons=dialog->findChild<QDialogButtonBox*>();
+            if (!iconField || !name || !number || !preview || !buttons) { dialog->reject(); return; }
+            if (edit) {
+                iconField->setText("Assets/missing.png");
+                buttons->button(QDialogButtonBox::Ok)->click();
+                iconRejected=dialog->isVisible() && preview->pixmap().isNull();
+                iconField->setText("Assets/test-icon.png");
+                name->setText("Finished Game");
+                number->setValue(23);
+            }
+            previewShown=!preview->pixmap().isNull() && iconField->text()=="Assets/test-icon.png";
+            if (edit) buttons->button(QDialogButtonBox::Ok)->click();
+            else dialog->reject();
+        });
+        appearance->trigger();
+        const auto active=cn::Project::open(project.manifest);
+        const auto metadata=active.applicationSettings();
+        require(previewShown && (!edit || iconRejected) && metadata.displayName=="Finished Game" && metadata.buildNumber==23,
+                "Application appearance must reject a missing icon, save valid settings and restore the preview");
+        require(active.data.value("packageName","")==project.data.value("packageName","") && active.name()==project.name(),
+                "Changing the display name must preserve the identity of the project and its saves");
         auto* action=studio.findChild<QAction*>("buildProject");
         require(action,"File > Build action must exist");
         action->trigger();
@@ -2310,13 +2363,31 @@ void novelDraftWorkflow(const fs::path& starter,const fs::path& font) {
     source->moveCursor(QTextCursor::End);
     const auto invalidLine=source->textCursor().blockNumber()+3;
     source->insertPlainText("\nlabel bad_draft:\n    invalid-directive\n");
+    auto* diagnostic=editor->findChild<QPushButton*>("novelSourceDiagnostic");
+    require(diagnostic && QTest::qWaitFor([&]{return diagnostic->isVisible();},1500),
+            "The editor must show a clickable compiler diagnostic");
+    diagnostic->click();
+    require(source->textCursor().blockNumber()+1==invalidLine,"The diagnostic must select the compiler's line");
     studio.findChild<QAction*>("playScene")->trigger();
     const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
     require(console && console->toPlainText().contains(QString("[novel.invalid] Assets/Novels/medical.novel:%1:").arg(invalidLine)) &&
             cn::readText(script)==original,"Play must report a novel draft error at its project path and leave the saved source intact");
     source->undo();
     source->moveCursor(QTextCursor::End);
-    source->insertPlainText("\nlabel only_in_draft:\n    \"This line has not been saved.\"\n    return\n");
+    source->insertPlainText("\n# chapter: Draft chapter\nlabel only_in_draft:\n    \"This line has not been saved.\"\n    return\n"
+                            "label reference_in_draft:\n    jump only_in_draft\n");
+    auto* labels=editor->findChild<QComboBox*>("novelLabels");
+    auto* chapters=editor->findChild<QComboBox*>("novelChapters");
+    auto* references=editor->findChild<QComboBox*>("novelLabelReferences");
+    auto* definition=editor->findChild<QPushButton*>("novelGoToLabel");
+    require(labels && chapters && references && definition && QTest::qWaitFor([&]{
+        return labels->findText("only_in_draft")>=0 && chapters->findText("Draft chapter")>=0;
+    },1500),"The chapter and label index must include unsaved edits");
+    chapters->setCurrentText("Draft chapter");
+    labels->setCurrentText("only_in_draft");
+    require(labels->count()==2 && references->count()==2,"The chapter filter and incoming jump must use the compiled source");
+    definition->click();
+    require(source->textCursor().block().text()=="label only_in_draft:","The editor must jump to the selected declaration");
     bool choseLabel=false;
     QTimer chooser;
     QObject::connect(&chooser,&QTimer::timeout,&studio,[&]{
@@ -3578,14 +3649,12 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         const auto savedPackage=cn::readText(installed);
         fs::remove(installed);
         const auto missing=cn::prepareProject(second);
-        require(missing.at("ok")==false && missing.at("issues").dump().find("Missing Asset Store dependency C-Novel / Visual Novel")!=std::string::npos,
-                "Preparation must identify the missing component package");
+        require(missing.at("ok")==true,"The new chapter must export by its resource links without a Store manifest");
         auto incompatible=Json::parse(savedPackage);
         incompatible["components"]["visualNovel"]=2;
         cn::writeJson(installed,incompatible);
         const auto wrongApi=cn::prepareProject(second);
-        require(wrongApi.at("ok")==false && wrongApi.at("issues").dump().find("Required component API: 1")!=std::string::npos,
-                "Preparation must report the expected component API for an incompatible package");
+        require(wrongApi.at("ok")==true,"Store compatibility is checked when creating a chapter, not when exporting it");
         cn::writeText(installed,savedPackage);
 
         auto standalone=cn::Project::open(clean.manifest);
@@ -3624,7 +3693,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         const auto previousBeta=assetCatalog(priorBetaRoot,{});
         const auto beta=std::ranges::find(catalog.packages,std::string("Visual-Novel"),&AssetPackage::id);
         require(older.errors.empty() && older.packages.size()==1 && previousBeta.errors.empty() && previousBeta.packages.size()==1 &&
-                beta!=catalog.packages.end() && beta->version=="0.3.0","All package versions must be independently installable");
+                beta!=catalog.packages.end() && beta->version=="0.5.0","All package versions must be independently installable");
         const auto previewContent=previous/"Content";
         const auto betaContent=beta->directory/"Content";
         for (const auto& entry:fs::recursive_directory_iterator(previewContent)) if (entry.is_regular_file())
@@ -3683,6 +3752,23 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                 packageState(betaProject,*beta)==PackageState::UpdateAvailable && importAssetPackage(betaProject,*beta) &&
                 fs::is_regular_file(betaProject.asset(beta->projectFolder()+"/Prefabs/ending-novel-menu.prefab")),
                 "The preceding Beta must update directly to the new menu prefabs");
+        const auto menuBetaRoot=root/"MenuBetaCatalog";
+        const auto menuBeta=menuBetaRoot/"C-Novel/Visual-Novel/0.3.0";
+        fs::create_directories(menuBeta.parent_path());
+        fs::copy(packages/"C-Novel/Visual-Novel/0.3.0",menuBeta,fs::copy_options::recursive);
+        const auto menuCatalog=assetCatalog(menuBetaRoot,{});
+        auto upgrade=cn::Project::create(root,"Interactive Beta Upgrade",starter);
+        require(menuCatalog.errors.empty() && menuCatalog.packages.size()==1 &&
+                importAssetPackage(upgrade,menuCatalog.packages.front()),"Visual Novel 0.3.0 must remain installable");
+        createNovelChapter(upgrade,true,"interactive-upgrade");
+        const auto generated=upgrade.asset("Assets/Novels/visual_novel/story.novel");
+        const auto edited=cn::readText(generated)+"\n# This older chapter is already being edited.\n";
+        cn::writeText(generated,edited);
+        require(importAssetPackage(upgrade,*beta) && cn::readText(generated)==edited && cn::prepareProject(upgrade).at("ok")==true,
+                "Updating 0.3.0 must preserve the older generated chapter and its resources");
+        createNovelChapter(upgrade,false,"interactive-upgrade");
+        require(cn::readText(upgrade.asset("Assets/Novels/visual_novel_2/story.novel")).find("input scene.player_name")!=std::string::npos &&
+                cn::prepareProject(upgrade).at("ok")==true,"The upgraded package must generate an interactive chapter in the same project");
     }
 
     {
@@ -4706,7 +4792,7 @@ void firstLaunchWorkflow(QApplication& app) {
         };
         checkPose(QStringLiteral("en"));
         require(heading && english && russian && next,"First launch should show the greeting and language choices");
-        require(heading->text()=="Welcome to C-Novel-Studio!" && english->isChecked() && next->text()=="Continue",
+        require(heading->text()=="Welcome to C Novel!" && english->isChecked() && next->text()=="Continue",
                 "English should be selected regardless of the previous locale");
         require(cn::studio::qt::studioDiagnostic("Выберите .prefab внутри проекта")=="Choose a .prefab file inside the project" &&
                 cn::studio::qt::studioDiagnostic("Файл сцены изменился на диске: Assets/Scenes/intro.scene")==

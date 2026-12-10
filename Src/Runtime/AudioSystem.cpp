@@ -94,6 +94,15 @@ AudioSystem::State AudioSystem::dialogueState() const {
     return dialogue_.currentState();
 }
 
+void AudioSystem::playNovelTyping(const std::filesystem::path& path,float gain,float pitch) {
+    play(novelTyping_,path,cn::AudioBus::Voice,false,gain);
+    if (novelTyping_.voice && pitch!=1.f) novelTyping_.voice->setPitch(pitch);
+}
+
+void AudioSystem::stopNovelTyping() {
+    novelTyping_.stop(State::Stopped);
+}
+
 void AudioSystem::transitionMusic(const std::filesystem::path& path,float fadeSeconds,const cn::AudioLoop& points) {
     const auto target = path.lexically_normal();
     const auto previous=music_.find(target);
@@ -140,6 +149,7 @@ void AudioSystem::setPaused(PauseReason reason, bool paused) {
         if (playback.voice) playback.voice->setPaused(playback.bus == cn::AudioBus::Ui ? studioPaused_ : nowPaused);
     if (sceneSound_.voice) sceneSound_.voice->setPaused(nowPaused);
     if (dialogue_.voice) dialogue_.voice->setPaused(nowPaused);
+    if (novelTyping_.voice) novelTyping_.voice->setPaused(nowPaused);
     for (auto& [path, track] : music_) track.playback.voice->setPaused(nowPaused);
 }
 
@@ -164,6 +174,7 @@ void AudioSystem::refreshGains() {
     for (const auto& [id, playback] : sources_) apply(playback);
     apply(sceneSound_);
     apply(dialogue_);
+    apply(novelTyping_);
     for (const auto& [path, track] : music_) apply(track.playback);
 }
 
@@ -171,12 +182,14 @@ void AudioSystem::unloadScene() {
     sources_.clear();
     sceneSound_.stop(State::SceneUnloaded);
     dialogue_.stop(State::SceneUnloaded);
+    novelTyping_.stop(State::SceneUnloaded);
 }
 
 void AudioSystem::update(float elapsed) {
     for (auto& [id, playback] : sources_) playback.collectFinished();
     sceneSound_.collectFinished();
     dialogue_.collectFinished();
+    novelTyping_.collectFinished();
     if (studioPaused_ || menuPaused_) return;
     const auto target=dialogue_.currentState()==State::Playing?musicDucking_:1.f;
     const auto delta=std::max(0.f,elapsed)/(target<musicDuckGain_?.08f:.25f);

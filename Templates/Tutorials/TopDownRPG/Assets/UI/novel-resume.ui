@@ -1,0 +1,18 @@
+<rml version="2" role="rpg">
+  <head>
+    <title>Resume Tutorial</title>
+    <style>
+      body { background-color: #172331; color: #fff4e8; font-size: 18dp; }
+      .menu { position: absolute; left: 16%; top: 24%; width: 68%; }
+      button { display: block; margin-top: 8dp; padding: 6dp 10dp; background-color: #223b55; color: #fff4e8; }
+      button:hover, button:focus { background-color: #426375; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <div class="menu">
+      <h1>Moonleaf Valley</h1>
+      <button id="start-tutorial" data-action="new_game narrative_valley">Start dialogue demo</button>
+      <button id="resume-tutorial" data-if="can_resume" data-action="continue narrative_valley">Resume</button>
+    </div>
+  </body>
+</rml>

@@ -11,8 +11,10 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1001,7 +1003,7 @@ def play_project(args):
                  "--frames",str(args.frames),"--seed",str(args.seed)]
         if not args.exported:
             command.extend(("--project",project_file_path(args.project)))
-        for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),
+        for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),("--novel-route",args.novel_route),
                            ("--novel-entry",args.novel_entry),("--expect-scene",args.expect_scene),
                            ("--ticks",args.ticks),("--font",args.font),("--lang",args.lang)):
             if value is not None:
@@ -1260,6 +1262,33 @@ def macos_bundle_identifier(package_name):
     return f"com.cnovels.export.{token}"
 
 
+def macos_application_icon(source, output, staging, log):
+    # Modern ICNS resources hold PNG variants with a four-byte tag and a big-endian size.
+    variants = {16: (b"icp4",), 32: (b"icp5", b"ic11"), 64: (b"ic12",),
+                128: (b"ic07",), 256: (b"ic08", b"ic13"), 512: (b"ic09", b"ic14"),
+                1024: (b"ic10",)}
+    chunks = []
+    image = staging/"resized-icon.png"
+    for pixels, tags in variants.items():
+        size = str(pixels)
+        run(["/usr/bin/sips", "-z", size, size, source, "--out", image], log)
+        png = image.read_bytes()
+        for tag in tags:
+            chunks.append(struct.pack(">4sI", tag, len(png)+8)+png)
+    content = b"".join(chunks)
+    output.write_bytes(struct.pack(">4sI", b"icns", len(content)+8)+content)
+
+
+def application_icon_source(resources, application):
+    icon_asset = application.get("icon")
+    if not icon_asset:
+        return None
+    source = within(resources, icon_asset)
+    if not source.is_file() or not source.is_relative_to((resources/"Assets").resolve()):
+        raise ValueError("Choose an existing application icon inside the project's Assets folder")
+    return source
+
+
 def native_arch():
     machine = platform.machine().lower()
     return {"amd64": "x86_64", "aarch64": "arm64", "i386": "x86", "i686": "x86", "armv7l": "arm"}.get(machine, machine)
@@ -1328,7 +1357,11 @@ def make_player_kit(args):
         staging.mkdir()
         player = staging/("cnovels_player.exe" if NATIVE == "windows" else "cnovels_player")
         shutil.copy2(binary, player)
+        shutil.copy2(ENGINE/"UNLICENSE", staging/"C-Novel-LICENSE.txt")
         shutil.copy2(args.license, staging/"RmlUi-LICENSE.txt")
+        unicode_license = binary.parent/"Resources/Unicode-LICENSE.txt"
+        if unicode_license.is_file():
+            shutil.copy2(unicode_license, staging/"Unicode-LICENSE.txt")
         if NATIVE == "windows":
             libraries = args.libraries or binary.parent
             if not libraries.is_dir():
@@ -1368,11 +1401,98 @@ def linux_launcher(directory, player):
         return player
     launcher = directory/("launch-game" if player.name == "run" else "run")
     with launcher.open("w", encoding="utf-8", newline="\n") as script:
-        script.write('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\n'
+        script.write('#!/bin/sh\ncase $0 in */*) directory=${0%/*};; *) directory=.;; esac\n'
+                     'CDPATH= cd -P -- "$directory" || exit 1\n'
                      'export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
                      'exec "./'+player.name+'" "$@"\n')
     launcher.chmod(0o755)
     return launcher
+
+
+def linux_menu_installer(directory, launcher, package_name, display_name, description, icon):
+    def desktop_text(value):
+        return (value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+                .replace("\t", "\\t").replace(" ", "\\s"))
+
+    digest = hashlib.sha256(package_name.encode("utf-8")).hexdigest()[:32]
+    desktop_id = f"com.cnovels.game.g{digest}"
+    # Keep the absolute game path in Path. Exec has separate quoting and field code rules.
+    fields = ["[Desktop Entry]", "Type=Application", "Name="+desktop_text(display_name),
+              f"Exec=/usr/bin/env SDL_APP_ID={desktop_id} ./{launcher.name}",
+              "Terminal=false", "Categories=Game;"]
+    if description:
+        fields.append("Comment="+desktop_text(description))
+    icon_path = icon.relative_to(directory).as_posix() if icon else ""
+    installer = directory/"Resources"/"install-menu-entry"
+    installer.parent.mkdir(exist_ok=True)
+    header = "\n".join(fields)
+    script = (
+        "#!/bin/sh\nset -eu\n"
+        f"desktop_id={desktop_id}\nlauncher={shlex.quote(launcher.name)}\n"
+        f"icon={shlex.quote(icon_path)}\nheader={shlex.quote(header)}\n" + r'''
+case ${XDG_DATA_HOME:-} in
+    /*) data_home=$XDG_DATA_HOME ;;
+    *) data_home=${HOME:?Set HOME or an absolute XDG_DATA_HOME}/.local/share ;;
+esac
+applications=$data_home/applications
+entry=$applications/$desktop_id.desktop
+
+case $#:${1:-} in
+    0:) ;;
+    1:--remove) rm -f -- "$entry"; printf 'Removed menu entry: %s\n' "$entry"; exit ;;
+    *) printf 'Usage: %s [--remove]\n' "$0" >&2; exit 2 ;;
+esac
+
+case $0 in */*) directory=${0%/*};; *) directory=.;; esac
+CDPATH= cd -P -- "$directory/.."
+game_dir=$PWD
+if [ ! -x "$game_dir/$launcher" ]; then
+    printf 'Game launcher is missing or is not executable: %s\n' "$game_dir/$launcher" >&2
+    exit 1
+fi
+
+desktop_string() {
+    # Append a marker so an input ending in a newline keeps its final empty line.
+    printf '%s.\n' "$1" | LC_ALL=C awk '
+        NR > 1 { emit(previous); printf "\\n" }
+        { previous = $0 }
+        END { emit(substr(previous, 1, length(previous)-1)); printf "\n" }
+        function emit(value, i, c) {
+            for (i = 1; i <= length(value); i++) {
+                c = substr(value, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == "\r") printf "\\r"
+                else if (c == "\t") printf "\\t"
+                else if (c == " ") printf "\\s"
+                else printf "%s", c
+            }
+        }'
+}
+
+mkdir -p -- "$applications"
+if [ -d "$entry" ]; then
+    printf 'Menu entry path is a directory: %s\n' "$entry" >&2
+    exit 1
+fi
+temporary=$(mktemp "$applications/.$desktop_id.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+{
+    printf '%s\n' "$header"
+    printf 'Path='; desktop_string "$game_dir"
+    printf 'TryExec='; desktop_string "$game_dir/$launcher"
+    if [ -n "$icon" ] && [ -f "$game_dir/$icon" ]; then
+        printf 'Icon='; desktop_string "$game_dir/$icon"
+    else
+        printf 'Icon=applications-games\n'
+    fi
+} > "$temporary"
+mv -f -- "$temporary" "$entry"
+printf 'Installed menu entry: %s\n' "$entry"
+''')
+    installer.write_bytes(script.encode("utf-8"))
+    installer.chmod(0o755)
+    return installer
 
 
 @contextmanager
@@ -1457,11 +1577,16 @@ def export_project(args, project_file, root, manifest):
     version = args.version or "0.1.0"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",version):
         raise ValueError("Version must have the form major.minor.patch")
+    destination = out/(name+".app" if target_platform=="macos" else name)
+    if root.is_relative_to(destination.resolve()) or ENGINE.is_relative_to(destination.resolve()):
+        raise ValueError(f"The build would replace a project or engine directory: {destination}")
     out.mkdir(parents=True,exist_ok=True)
     target = "locked" if locked else "cnovels_player"
     suffix = ".exe" if target_platform == "windows" else ""
     editor_artifact = None
     smoke = None
+    native_tool = None
+    windows_resource_status = None
     inputs = {}
     build_id=uuid.uuid4().hex
     def status(phase, **data):
@@ -1516,6 +1641,8 @@ def export_project(args, project_file, root, manifest):
                     executable = staged_game/"Contents"/"MacOS"/(name if name.isascii() else target)
                 else:
                     executable = staged_game/(name+suffix)
+                if destination.exists() and not (destination/executable.relative_to(staged_game)).is_file():
+                    raise ValueError(f"The output directory already contains a different item named {destination.name}")
                 resources.parent.mkdir(parents=True, exist_ok=True)
                 if snapshot is not None:
                     shutil.move(snapshot, resources)
@@ -1523,6 +1650,10 @@ def export_project(args, project_file, root, manifest):
                     resources.mkdir()
                     shutil.copy2(project_file,resources/"project.cnproj")
                     copy_tree(root/"Assets",resources/"Assets")
+                staged_manifest = read(resources/"project.cnproj")
+                application = staged_manifest.get("application", {})
+                if not isinstance(application, dict):
+                    raise ValueError("Application settings must be an object")
                 if steam_sdk:
                     steam = steam_tooling()
                     staged_app, _ = steam.release_settings(resources,read(resources/"project.cnproj"))
@@ -1531,25 +1662,40 @@ def export_project(args, project_file, root, manifest):
                     write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch))
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
+                engine_license = ENGINE/"UNLICENSE"
+                if kit and (kit/"C-Novel-LICENSE.txt").is_file():
+                    engine_license = kit/"C-Novel-LICENSE.txt"
+                shutil.copy2(engine_license, resources/"C-Novel-LICENSE.txt")
                 if not locked:
                     if not (resources/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
                         package_legacy_font(resources/"Assets/Fonts")
                     package_ui_fonts(resources if macos else resources/"Resources")
                     licenses = kit if kit else ENGINE if installed is not None else build_dir
                     shutil.copy2(licenses/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+                    unicode_license = licenses/"Unicode-LICENSE.txt"
+                    if unicode_license.is_file():
+                        shutil.copy2(unicode_license,resources/"Unicode-LICENSE.txt")
                     lua_license = ENGINE/("Lua-LICENSE.txt" if installed is not None else "Third-Party/Lua/LICENSE.txt")
                     shutil.copy2(lua_license,resources/"Lua-LICENSE.txt")
                 launcher = executable
                 if macos:
                     for license in root.glob("LICENSE*"):
                         shutil.copy2(license,resources/license.name)
-                    info = {"CFBundleExecutable":executable.name,"CFBundleName":manifest["name"],"CFBundleDisplayName":manifest["name"],
+                    display_name = application.get("displayName") or manifest["name"]
+                    build_number = application.get("buildNumber") or version
+                    info = {"CFBundleExecutable":executable.name,"CFBundleName":display_name,"CFBundleDisplayName":display_name,
                         "CFBundleIdentifier":args.bundle_id or macos_bundle_identifier(package_name),
-                        "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":version,"NSHighResolutionCapable":True}
-                    icon = root/"Packaging"/"MacOS"/"locked.icns"
-                    if icon.exists():
-                        shutil.copy2(icon,resources/icon.name)
-                        info["CFBundleIconFile"]=icon.name
+                        "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":str(build_number),"NSHighResolutionCapable":True}
+                    source = application_icon_source(resources, application)
+                    if source is not None:
+                        icon = resources/"AppIcon.icns"
+                        macos_application_icon(source, icon, staging, log)
+                        info["CFBundleIconFile"] = icon.name
+                    else:
+                        legacy_icon = root/"Packaging"/"MacOS"/"locked.icns"
+                        if legacy_icon.is_file():
+                            shutil.copy2(legacy_icon, resources/legacy_icon.name)
+                            info["CFBundleIconFile"] = legacy_icon.name
                     (staged_game/"Contents"/"Info.plist").write_bytes(plistlib.dumps(info))
                     if installed is None:
                         mac_libraries(staged_game,[(binary,executable)],log)
@@ -1559,6 +1705,13 @@ def export_project(args, project_file, root, manifest):
                         copy_tree(installed.parent.parent/"Frameworks", staged_game/"Contents"/"Frameworks")
                         sign_mac_bundle(staged_game, log)
                 elif target_platform == "windows":
+                    if not locked:
+                        sys.dont_write_bytecode = True
+                        from windows_resources import write_appearance
+                        source = application_icon_source(resources, application)
+                        prepare = (native_tool or preparation_tool()) if source is not None else None
+                        windows_resource_status = write_appearance(executable, staged_manifest, version, source, prepare,
+                                                                    staging, log, debug=args.config=="Debug")
                     libraries = kit.glob("*.dll") if kit else build_dir.glob("**/*.dll")
                     for library in libraries:
                         if not managed or library.name.lower() not in {"steam_api.dll", "steam_api64.dll"}:
@@ -1577,6 +1730,9 @@ def export_project(args, project_file, root, manifest):
                     if steam_sdk:
                         shutil.copy2(binary.with_name("libsteam_api.so"),staged_game/"libsteam_api.so")
                     launcher = linux_launcher(staged_game, executable)
+                    menu_installer = linux_menu_installer(
+                        staged_game, launcher, package_name, application.get("displayName") or staged_manifest["name"],
+                        application.get("description"), application_icon_source(resources, application))
                 if managed and can_run:
                     status("smoke")
                     smoke = smoke_staged_player(launcher, staging, manifest, log)
@@ -1600,7 +1756,8 @@ def export_project(args, project_file, root, manifest):
                 else:
                     compression = args.linux_archive
                     package = staging/f"{name}-{version}-linux-{arch}.tar.{compression}"
-                    executables = {f"{name}/{path.name}" for path in (executable, launcher)}
+                    executables = {f"{name}/{path.relative_to(staged_game).as_posix()}"
+                                   for path in (executable, launcher, menu_installer)}
                     def preserve_executables(info):
                         if info.name in executables:
                             info.mode |= 0o111
@@ -1611,6 +1768,10 @@ def export_project(args, project_file, root, manifest):
         launch_path = artifact if macos else artifact/launcher.relative_to(staged_game)
         packages = {"artifact":str(artifact),"archive":str(archive),"launcher":str(launch_path),
                     "canRun":can_run,**inputs}
+        if application:
+            packages["application"] = application
+        if windows_resource_status is not None:
+            packages["windowsResources"] = windows_resource_status
         if managed:
             packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
                             playerProfile="player-kit" if args.player_kit else "bundled-release" if installed is not None else "source")
@@ -1703,6 +1864,7 @@ def studio(args):
         contents = bundle/"Contents"
         resources = contents/"Resources"
         shutil.copy2(build_dir/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+        shutil.copy2(build_dir/"Unicode-LICENSE.txt",resources/"Unicode-LICENSE.txt")
         shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",resources/"Lua-LICENSE.txt")
         player = contents/"MacOS"/"cnovels_player"
         prepare = contents/"MacOS"/"cnovels_prepare"
@@ -1717,11 +1879,15 @@ def studio(args):
             shutil.copy2(Path(__file__).resolve().with_name("grid_migration.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("unity_scene.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("steam_release.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("windows_resources.py"), tools)
             shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
             kit_player = kit/"Contents"/"MacOS"/"cnovels_player"
             kit_player.parent.mkdir(parents=True)
+            kit_resources = kit/"Contents"/"Resources"
+            kit_resources.mkdir()
+            shutil.copy2(resources/"UNLICENSE", kit_resources/"C-Novel-LICENSE.txt")
             source_player = build_dir/"Bin"/"cnovels_player"
             shutil.copy2(source_player, kit_player)
             mac_libraries(kit, [(source_player, kit_player)], log, sign=False)
@@ -2172,7 +2338,7 @@ def main():
     parser=CommandParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
-    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","migrate-scene-model","init","play"):
+    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","migrate-scene-model","init","play","novel-voices"):
         sub=commands.add_parser(name)
         sub.add_argument("project")
     inspect=commands.choices["inspect"]
@@ -2210,7 +2376,7 @@ def main():
     grid.add_argument("--dry-run",action="store_true",help="print the plan without writing files")
     grid.add_argument("--report",type=Path,help="write the report when a copy is created")
     play=commands.choices["play"]
-    for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot","lang"):
+    for option in ("player","scene","map","novel","novel-entry","novel-route","expect-scene","font","state","shot","lang"):
         play.add_argument("--"+option)
     play.add_argument("--input",action="append",default=[])
     play.add_argument("--expect-state",action="append",default=[],metavar="/POINTER=JSON")
@@ -2280,6 +2446,7 @@ def main():
     if args.command=="player-kit": return make_player_kit(args)
     if args.command=="agent": return agent(args)
     if args.command=="inspect": return inspect_project(args)
+    if args.command=="novel-voices": return project_tool("--novel-voices",project_file_path(args.project))
     if args.command=="assets": return asset_store(args)
     if args.command=="play": return play_project(args)
     if args.command=="init":

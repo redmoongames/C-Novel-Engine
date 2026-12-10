@@ -19,7 +19,7 @@ public:
 private:
     void highlightBlock(const QString& text) override {
         static const QRegularExpression tokens(QStringLiteral(
-            R"novel("(?:\\.|[^"\\])*"?|#.*$|\b(?:character|image|label|scene|show|pose|animate|hide|portrait|voice|at|hop|for|menu|if|else|not|set|jump|call|return|load_scene)\b|\b(?:true|false)\b)novel"));
+            R"novel("(?:\\.|[^"\\])*"?|#.*$|\b(?:character|image|label|scene|background|show|pose|animate|hide|portrait|voice|bgm|sfx|input|id|in|at|hop|for|with|cut|fade|crossfade|chapter|layer|alt|menu|if|else|not|disable|timeout|ending|matches|set|jump|call|from|return|load_scene)\b|\b(?:true|false)\b)novel"));
         auto occurrences=tokens.globalMatch(text);
         while (occurrences.hasNext()) {
             const auto match=occurrences.next();

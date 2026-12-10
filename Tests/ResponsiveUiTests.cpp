@@ -1,6 +1,9 @@
 #include "UI/ResponsiveUi.hpp"
+#include "UI/NovelTextLayout.hpp"
 #include "Core/Project.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -8,6 +11,28 @@
 namespace {
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+void novelMarkupWorkflow() {
+    const cn::Json manifest={{"novelTextStyles",{{"wine","#F2A4C5"}}}};
+    const auto styles=cn::novelTextStyles(manifest);
+    const cn::Json arguments={{"scene.name","[b]{{ speaker }} <img/>"}};
+    const auto markup=cn::formatNovelMarkup("[style=wine][b]Hello[/b][/style], {scene.name}! [[i]",arguments,styles);
+    require(markup.plain=="Hello, [b]{{ speaker }} <img/>! [i]",
+            "Novel markup must keep inserted values and escaped brackets literal");
+    require(markup.rml=="<span style=\"color:#F2A4C5\"><b>Hello</b></span>, [b]&#x7b;&#x7b; speaker &#x7d;&#x7d; &lt;img/&gt;! [i]",
+            "Only recognized novel tags may generate RmlUi elements");
+    const auto source="label start:\n    \"[b][i]Bad markup[/b][/i]\"\n";
+    bool diagnosed=false;
+    try { cn::compileProjectNovel(source,"example.novel",manifest); }
+    catch (const cn::NovelSourceError& error) { diagnosed=error.line==2; }
+    require(diagnosed,"Invalid markup must be reported on the source line");
+    const std::string fourClusters="е\u0301👨‍👩‍👧‍👦🇷🇺क्ष";
+    require(cn::novelGraphemeBoundaries(fourClusters).size()==5,
+            "Combining characters, emoji families, flags and Indic conjuncts must remain intact");
+    const auto ruby=cn::formatNovelMarkup("a[ruby=とうきょう]東京[/ruby]z",{},styles);
+    require(cn::novelTextBoundaries(ruby,0,ruby.plain.size())==std::vector<std::size_t>{0,1,7,8} &&
+            cn::novelTextBoundaries(ruby,1,8)==std::vector<std::size_t>{0,6,7},
+            "The ruby base and annotation must share a page and reveal boundary");
 }
 void novelCastWorkflow(const cn::Project& project) {
     const auto program=cn::compileNovel(R"(character local "Alex"
@@ -67,6 +92,7 @@ int main(int argc,char** argv) {
         require(argc==4,"Expected starter, font and inventory template paths");
         const cn::fs::path project=argv[1],font=argv[2];
         novelCastWorkflow(cn::Project::open(project));
+        novelMarkupWorkflow();
         const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
             SDL_CreateSurface(1920,1080,SDL_PIXELFORMAT_RGBA32),SDL_DestroySurface);
         const std::unique_ptr<SDL_Renderer,decltype(&SDL_DestroyRenderer)> renderer(
@@ -270,6 +296,25 @@ int main(int argc,char** argv) {
         require(!ui.bounds("hidden") && !ui.activate("hidden-child"),
                 "Elements switched off in the document must disappear even when their data condition is true");
         ui.clear();
+        const auto englishLabel=cn::uiDocument(project/"fallback-label.ui",R"(
+            <rml version="2" role="rpg"><body style="color: #ffffff; font-size: 24px;">
+                <p>Continue</p>
+            </body></rml>)");
+        const auto labelColumns=[&](const char* locale) {
+            ui.setLanguage(locale);
+            ui.open("fallback-label",englishLabel);
+            frame(960,540);
+            std::array<int,160> ink{};
+            for (int y=0;y<40;++y)
+                for (int x=0;x<int(ink.size());++x) ink[x]+=pixel(surface.get(),x,y).r>40;
+            ui.clear();
+            return ink;
+        };
+        const auto englishInk=labelColumns("en");
+        require(std::ranges::any_of(englishInk,[](int value) { return value>0; }),
+                "English fallback sample must render ink");
+        require(englishInk==labelColumns("ar"),"Untranslated English labels must keep their reading order in an RTL locale");
+        ui.setLanguage("en");
         const auto fontAsset=project/"Assets/project-face.ttf";
         ui.setSourceOverrides({{fontAsset,cn::readText(font/"NotoSans.ttf")}});
         const auto projectFont=cn::uiDocument(project/"Assets/UI/project-face.ui",std::string(R"(

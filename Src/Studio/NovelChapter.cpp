@@ -33,7 +33,7 @@ void addMenuStrings(ProjectSavePlan& transaction,const Project& project,const fs
         const auto before=present?readText(location):std::string{};
         const auto original=present?Json::parse(before):Json::object();
         auto strings=original;
-        for (const auto* folder:{"Locales","Menus"}) {
+        for (const auto* folder:{"Locales","Menus","Chapter/Interactive","Chapter/Reading"}) {
             if (!standalone && folder==std::string_view("Menus")) continue;
             const auto source=package/folder/name;
             if (!fs::is_regular_file(source)) continue;
@@ -71,6 +71,9 @@ std::string createNovelChapter(Project& project,bool makeStartup,const std::stri
     const auto folder="Assets/Novels/"+story;
     const auto package=visualNovelPackage.folder();
     const auto templateFolder=project.asset(package);
+    const bool interactive=fs::is_regular_file(templateFolder/"Chapter/interactive.novel.in");
+    const bool reading=fs::is_regular_file(templateFolder/"Chapter/reading.novel.in");
+    const auto endingFlag=story+"_ending_seen";
     const bool screenSelection=fs::is_regular_file(templateFolder/"Chapter/menu-screens.ui.in");
     const auto sceneVersion=readJson(project.scenePath(project.startupScene())).at("schema");
     const auto scenario=folder+"/story.novel";
@@ -89,6 +92,7 @@ std::string createNovelChapter(Project& project,bool makeStartup,const std::stri
         replace(source,"@portraits@",portraits);
         replace(source,"@phone@",phone);
         replace(source,"@light_flag@",flag);
+        replace(source,"@ending_flag@",endingFlag);
         for (const auto& [token,key]:{std::pair{"@load_button@","saveMenu"},
                                        std::pair{"@settings_button@","settingsMenu"},
                                        std::pair{"@history_button@","historyMenu"}})
@@ -105,6 +109,7 @@ std::string createNovelChapter(Project& project,bool makeStartup,const std::stri
         const auto path=folder+"/"+id+".scene";
         Json data={{"schema",1},{"id",id},{"name",name},{"objects",std::move(objects)}};
         if (saveNovel) data["saveNovel"]=true;
+        if (saveNovel && interactive) data["variables"]={{"player_name",""}};
         if (sceneVersion==sceneSchemaVersion)
             data=upgradeSceneAsset(std::move(data));
         manifest["scenes"][id]=path;
@@ -116,11 +121,10 @@ std::string createNovelChapter(Project& project,bool makeStartup,const std::stri
     const auto storyScene=[&](const std::string& id,const char* name,const char* layout,const std::string& cast={}) {
         auto storyCanvas=canvas("story-canvas",layout);
         storyCanvas["novelView"]=cast.empty()?Json::object():Json{{"cast",cast}};
-        scene(id,name,Json::array({
-            {{"id","story"},{"type","VisualNovel"},{"name","Visual Novel"},{"asset",scenario},{"entry","start"},
-             {"viewCanvas","story-canvas"},{"mode","fullscreen"},{"autoplay",true},{"packageComponent",visualNovelPackage.component}},
-            std::move(storyCanvas)
-        }),true);
+        auto controller=Json{{"id","story"},{"type","VisualNovel"},{"name","Visual Novel"},{"asset",scenario},{"entry","start"},
+                             {"viewCanvas","story-canvas"},{"mode","fullscreen"},{"autoplay",true}};
+        if (!interactive) controller["packageComponent"]=visualNovelPackage.component;
+        scene(id,name,Json::array({std::move(controller),std::move(storyCanvas)}),true);
     };
     const auto addScreen=[&](const std::string& id,const char* title,const char* prefabName,const char* layout) {
         const auto prefab=templateFolder/"Prefabs"/prefabName;
@@ -138,11 +142,20 @@ std::string createNovelChapter(Project& project,bool makeStartup,const std::stri
     scene(menu,"Novel · Main Menu",Json::array({canvas("main-menu","menu.ui")}));
     storyScene(story,"Novel · A Light in the Window","story.ui");
     if (screenSelection) {
-        addScreen(portraits,"Novel · Side Portraits","portraits-novel-screen.prefab","portraits.ui");
-        addScreen(phone,"Novel · Phone Chat","phone-novel-screen.prefab","phone.ui");
+        addScreen(portraits,"Novel · Side Portraits",reading?"reading-portraits-novel-screen.prefab":interactive?"interactive-portraits-screen.prefab":
+                  "portraits-novel-screen.prefab","portraits.ui");
+        addScreen(phone,"Novel · Phone Chat",reading?"reading-phone-novel-screen.prefab":
+                  interactive?"interactive-phone-screen.prefab":"phone-novel-screen.prefab","phone.ui");
     }
     scene(ending,"Novel · Ending",Json::array({canvas("ending-screen","ending.ui")}));
     manifest["variables"][flag]=true;
+    if (interactive) manifest["profileVariables"][endingFlag]=false;
+    if (reading) {
+        if (!manifest.value("novelTextStyles",Json::object()).contains("wine")) manifest["novelTextStyles"]["wine"]="#F2A4C5";
+        manifest["novelEndings"][story+"_light_on"]="The light stayed on.";
+        manifest["novelEndings"][story+"_light_out"]="The light went out.";
+        if (!manifest.contains("trackNovelRoutes")) manifest["trackNovelRoutes"]=true;
+    }
     if (makeStartup) {
         manifest["startup"]["scene"]=menu;
         if (manifest.value("packageName",std::string{}).empty()) manifest["packageName"]=profileId;
@@ -151,15 +164,18 @@ std::string createNovelChapter(Project& project,bool makeStartup,const std::stri
             if (manifest.value(key,std::string{}).empty()) manifest[key]=ui+file;
     }
 
-    auto source=materialize("Chapter/story.novel.in");
+    auto source=materialize(reading?"Chapter/reading.novel.in":interactive?"Chapter/interactive.novel.in":"Chapter/story.novel.in");
     const auto path=project.asset(scenario);
     const auto program=compileProjectNovel(source,path,manifest);
-    validateNovel(program,candidate,NovelMode::Fullscreen,variableDefaults(manifest),Json::object(),"start");
+    const auto local=interactive?Json{{"player_name",""}}:Json::object();
+    validateNovel(program,candidate,NovelMode::Fullscreen,variableDefaults(manifest),local,"start");
     asset(scenario,std::move(source));
-    view("story.ui","UI/story.ui");
+    view("story.ui",reading?"UI/reading-story.ui":interactive?"UI/interactive-story.ui":"UI/story.ui");
     view("menu.ui",screenSelection?"Chapter/menu-screens.ui.in":"Chapter/menu.ui.in");
-    view("ending.ui","Chapter/ending.ui.in");
-    for (const auto* file:{"pause.ui","saves.ui","settings.ui","history.ui"}) view(file,fs::path("UI")/file);
+    view("ending.ui",reading?"Chapter/reading-ending.ui.in":"Chapter/ending.ui.in");
+    for (const auto* file:{"pause.ui","saves.ui"}) view(file,fs::path("UI")/file);
+    view("settings.ui",reading?"UI/reading-settings.ui":"UI/settings.ui");
+    view("history.ui",reading?"UI/reading-history.ui":"UI/history.ui");
     asset(ui+"menus.rcss",readText(templateFolder/"UI/menus.rcss"));
     addMenuStrings(transaction,project,templateFolder);
     transaction.writes.emplace(project.manifest,manifest.dump(2)+'\n');

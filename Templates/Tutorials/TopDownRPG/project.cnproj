@@ -7,7 +7,11 @@
   "saveGame": true,
   "interactionHints": true,
   "startup": { "scene": "valley" },
-  "scenes": { "valley": "Assets/Scenes/valley.scene" },
+  "scenes": {
+    "valley": "Assets/Scenes/valley.scene",
+    "narrative_valley": "Assets/Scenes/narrative-valley.scene",
+    "narrative_menu": "Assets/Scenes/narrative-menu.scene"
+  },
   "variables": {
     "errand_started": false,
     "herb_found": false,
