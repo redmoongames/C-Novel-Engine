@@ -22,7 +22,7 @@ constexpr ComponentRule components[]={
 
 SceneObjectKind parseKind(const Json& value) {
     for (const auto kind:{SceneObjectKind::SceneObject,SceneObjectKind::WorldObject,SceneObjectKind::CanvasObject,SceneObjectKind::Map2D})
-        if (value==sceneObjectKindName(kind)) return kind;
+        if (jsonStringEquals(value,sceneObjectKindName(kind))) return kind;
     throw std::runtime_error("Unknown scene object kind: "+value.dump());
 }
 

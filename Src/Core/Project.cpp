@@ -57,7 +57,7 @@ template <class NodeArray>
 auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     if (!nodes.is_array()) return nullptr;
     for (auto& node : nodes) {
-        if (node.at("id") == id) return &node;
+        if (jsonStringEquals(node.at("id"),id)) return &node;
         if (node.contains("children"))
             if (auto* child = findIn(node.at("children"), id)) return child;
     }
@@ -693,7 +693,7 @@ const Json* topDownMechanic(const Json& nodes,std::string_view id) {
 bool isMechanicMap(const Json& nodes,std::string_view id) {
     const auto* mechanic=topDownMechanic(nodes,id);
     const auto* map=mechanic?mechanicMember(*mechanic,"Map2D"):nullptr;
-    return map && map->at("id")==Json(id);
+    return map && jsonStringEquals(map->at("id"),id);
 }
 
 const Json& mapItemRoot(const Json& nodes,const Json& map) {
@@ -706,7 +706,7 @@ const Json* sceneOwner(const Json& nodes,std::string_view id) {
     const auto locate=[&](auto& self,const Json& children,const Json* owner)->std::pair<bool,const Json*> {
         for (const auto& node : children) {
             const auto* root=sceneObjectType(node)=="TopDownMechanic"?mechanicMember(node,"Map2D"):sceneRoot(node)?&node:owner;
-            if (node.at("id")==id) return {true,root};
+            if (jsonStringEquals(node.at("id"),id)) return {true,root};
             if (node.contains("children")) {
                 const auto result=self(self,node.at("children"),root);
                 if (result.first) return result;

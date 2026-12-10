@@ -171,7 +171,7 @@ std::string readInitialObjectState(const Json& node,const Json* game,const Json*
 
 Json applyObjectState(const Json& node,std::string_view state) {
     const auto& states=node.at("states");
-    const auto found=std::ranges::find_if(states,[&](const auto& entry){ return entry.at("id")==state; });
+    const auto found=std::ranges::find_if(states,[&](const auto& entry){ return jsonStringEquals(entry.at("id"),state); });
     if (found==states.end()) throw std::runtime_error("Unknown state "+std::string(state)+" on "+node.at("id").get<std::string>());
     auto active=node;
     active.erase("states");
