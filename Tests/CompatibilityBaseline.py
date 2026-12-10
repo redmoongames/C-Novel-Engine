@@ -164,8 +164,9 @@ def check_novel(player, scratch):
                                "Assets/Asset-Store/C-Novel/Visual-Novel/Art/nika-surprised.png"]}
     played = expect("VisualNovelTest branch", fresh, branch)
 
-    # The authentic slot refers to an exact script revision. Keep that source with the slot.
-    shutil.copyfile(FIXTURES / "visual-novel-story.novel", project / "Assets/Novels/story.novel")
+    # Retain the authentic source alongside the slot and exercise Windows and Unix checkouts.
+    story = project / "Assets/Novels/story.novel"
+    source = (FIXTURES / "visual-novel-story.novel").read_bytes().replace(b"\r\n", b"\n")
     shutil.copytree(project / "Assets/Asset-Store/C-Novel/Visual-Novel/Art", project / "Assets/Art")
     branch["novelSprites"] = ["Assets/Art/mira.png", "", "Assets/Art/nika-surprised.png"]
     save = scratch / "novel-autosave.json"
@@ -173,10 +174,12 @@ def check_novel(player, scratch):
     slot.parent.mkdir(parents=True)
     shutil.copyfile(FIXTURES / "visual-novel-branch-slot.json", slot)
     reference = read_json(slot)
-    resumed = play(player, project, scratch, "--lang", "ru", "--save", save, inputs=LOAD_SLOT)
-    restored = expect("VisualNovelTest authentic slot", resumed,
-                      {**branch, "novelLine": reference["novel"]["line"],
-                       "novelHistory": reference["novelHistory"]})
+    for label, newline in (("LF", b"\n"), ("CRLF", b"\r\n")):
+        story.write_bytes(source.replace(b"\n", newline))
+        resumed = play(player, project, scratch, "--lang", "ru", "--save", save, inputs=LOAD_SLOT)
+        restored = expect(f"VisualNovelTest authentic slot ({label})", resumed,
+                          {**branch, "novelLine": reference["novel"]["line"],
+                           "novelHistory": reference["novelHistory"]})
     continued = play(player, project, scratch, "--lang", "ru", "--save", save, inputs=(*LOAD_SLOT, "activate:next"))
     continuation = expect("VisualNovelTest advance after loading", continued,
                           {**branch, "novelText": "На лестнице мы услышали, как за дверью впервые за вечер стих дождь."})

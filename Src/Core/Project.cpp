@@ -410,8 +410,13 @@ void writeAtomicText(const fs::path& path,std::string_view text,bool durable) {
         output.close();
         if (durable) syncFile(temp);
 #ifdef _WIN32
-        if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), path.string());
+        for (int attempt=0;!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);++attempt) {
+            const auto code=GetLastError();
+            if (attempt==20 || (code!=ERROR_SHARING_VIOLATION && code!=ERROR_ACCESS_DENIED && code!=ERROR_LOCK_VIOLATION))
+                throw std::system_error(static_cast<int>(code),std::system_category(),path.string());
+            // A reader may still hold the previous file open during atomic publication.
+            Sleep(10);
+        }
 #else
         fs::rename(temp, path);
         if (durable) {

@@ -31,7 +31,14 @@ MAP_INSTANCE_FIELDS = {"name", "enabled", "tag", "layer", "editorName", "editorI
 
 
 def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    for remaining in range(20, -1, -1):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if NATIVE!="windows" or not remaining:
+                raise
+            # MoveFileEx can briefly deny reads while Studio publishes a new snapshot.
+            time.sleep(0.01)
 
 
 def write(path, data, *, exclusive=False):

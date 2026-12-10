@@ -315,9 +315,24 @@ std::size_t NovelProgram::entry(std::string_view label) const {
 
 NovelProgram compileNovel(std::string_view source,const fs::path& file) {
     auto program=Compiler(source,file).compile();
-    // Keep saved instruction addresses tied to the same script across Player processes.
-    program.revision=14695981039346656037ull;
-    for (unsigned char byte:source) program.revision=(program.revision^byte)*1099511628211ull;
+    const auto hashBytes=[](std::uint64_t& hash,std::string_view bytes) {
+        for (unsigned char byte:bytes) hash=(hash^byte)*1099511628211ull;
+    };
+    auto& [lf,crlf]=program.lineEndingRevisions;
+    program.revision=lf=crlf=14695981039346656037ull;
+    hashBytes(program.revision,source);
+    // Older slots identify the script by its bytes. Accept either checkout's line endings.
+    for (auto newline=source.find('\n');newline!=source.npos;newline=source.find('\n')) {
+        auto line=source.substr(0,newline);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        hashBytes(lf,line);
+        hashBytes(lf,"\n");
+        hashBytes(crlf,line);
+        hashBytes(crlf,"\r\n");
+        source.remove_prefix(newline+1);
+    }
+    hashBytes(lf,source);
+    hashBytes(crlf,source);
     return program;
 }
 
@@ -397,7 +412,9 @@ Json NovelSession::snapshot(const NovelProgram& program) const {
 }
 
 NovelSession NovelSession::restore(const NovelProgram& program,const Json& snapshot) {
-    if (snapshot.at("version")!=1 || snapshot.at("revision")!=program.revision)
+    const auto& revision=snapshot.at("revision");
+    const auto matches=[&](auto hash){ return revision==hash; };
+    if (snapshot.at("version")!=1 || (!matches(program.revision) && !std::ranges::any_of(program.lineEndingRevisions,matches)))
         throw std::runtime_error("The save uses a different revision of the novel");
     const auto address=[&](const Json& value) {
         if (!value.is_number_integer() || value<1 || value>program.instructions.size())
