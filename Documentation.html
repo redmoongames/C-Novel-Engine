@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>C-Novel-Studio — быстрый старт</title>
+  <title>C-Novel-Studio 0.2.4 — быстрый старт</title>
   <style>
     :root { color-scheme: dark; --bg:#11141b; --panel:#191e28; --line:#363d4d; --text:#f2f4f9; --muted:#b7c0d0; --accent:#ffac94; }
     *, *::before, *::after { box-sizing:border-box; }
@@ -14,7 +14,6 @@
     h1 { font-size:clamp(2rem, 5vw, 3.5rem); line-height:1.04; letter-spacing:-.045em; margin:.2rem 0 .7rem; }
     h2 { font-size:clamp(1.25rem, 2.5vw, 1.65rem); line-height:1.22; margin:0; }
     p { margin:.6rem 0; }
-    .release { color:var(--accent); font-weight:700; font-size:.875rem; }
     .platform, figcaption, footer { color:var(--muted); }
     nav { display:flex; flex-wrap:wrap; gap:.3rem 1.1rem; margin-top:1rem; }
     a { color:var(--accent); text-underline-offset:.2em; }
@@ -26,7 +25,7 @@
     figure a { display:block; }
     img { display:block; width:100%; height:auto; border:1px solid var(--line); border-radius:.4rem; }
     figcaption { margin-top:.4rem; font-size:.875rem; }
-    kbd, code { padding:.08rem .3rem; background:var(--bg); border:1px solid var(--line); border-radius:.25rem; font-size:.9em; }
+    code { padding:.08rem .3rem; background:var(--bg); border:1px solid var(--line); border-radius:.25rem; font-size:.9em; }
     footer { margin:1.15rem 0 0; font-size:.9rem; }
     @media (max-width:48rem) { .steps { grid-template-columns:1fr; } }
   </style>
@@ -34,19 +33,20 @@
 <body>
   <main>
     <header>
-      <p class="release">0.2.0 · macOS arm64</p>
-      <h1>C-Novel-Studio</h1>
+      <h1>C-Novel-Studio 0.2.4</h1>
       <p>Редактор визуальных новелл и 2D RPG с видом сверху.</p>
-      <p class="platform">Билд для macOS 27.2+ и Apple Silicon.</p>
+      <p class="platform">macOS 27.2+ на Apple Silicon. Сборки Windows x64 и Linux x64 и ARM64 распространяются как превью. Версия для Linux рассчитана на Ubuntu 26.04.</p>
       <nav aria-label="Разделы инструкции">
-        <a href="#start">Проект</a><a href="#scene">Сцена</a><a href="#assets">Ресурсы</a><a href="#ui">Интерфейс</a><a href="#build">Сборка</a>
+        <a href="#start">Проект</a><a href="#scene">Сцена</a><a href="#novel">Новелла</a><a href="#assets">Ресурсы</a><a href="#ui">Интерфейс</a><a href="#build">Сборка</a>
       </nav>
     </header>
 
     <div class="steps">
       <section id="start">
         <h2>Откройте проект</h2>
-        <p>Распакуйте ZIP и запустите <strong>C-Novel-Studio.app</strong>. На экране приветствия выберите язык интерфейса и нажмите <strong>Continue</strong> или <strong>Продолжить</strong>. Затем создайте проект из шаблона или откройте существующий файл <code>.cnproj</code>.</p>
+        <p>Распакуйте архив. Запустите <code>C-Novel-Studio.app</code> на macOS, <code>C-Novel-Studio.exe</code> на Windows или <code>./C-Novel-Studio</code> из папки архива на Linux.</p>
+        <p>На экране приветствия выберите язык и нажмите <strong>Продолжить</strong>. Создайте проект из шаблона или откройте существующий <code>project.cnproj</code>. В новом проекте запустите <strong>Играть проект</strong> и нажмите <strong>Начать играть</strong>, чтобы пройтись по комнате.</p>
+        <p><a href="https://github.com/redmoongames/C-Novel-Engine/releases/tag/v0.2.4">Архивы 0.2.4</a></p>
         <figure>
           <a href="Documentation/Images/launcher.webp"><img src="Documentation/Images/launcher.webp" width="1300" height="820" alt="Стартовый экран с командами «Создать проект» и «Открыть проект»"></a>
           <figcaption>Стартовый экран Studio.</figcaption>
@@ -55,13 +55,18 @@
 
       <section id="scene">
         <h2>Измените сцену и проверьте</h2>
-        <p>Дважды щёлкните по сцене в «Ассетах». Выберите объект на карте и измените его свойства в «Инспекторе». <kbd>⌘S</kbd> сохраняет, <kbd>⌘Z</kbd> отменяет правку. Нажмите ▶ для проверки в панели «Игра».</p>
-        <p>В инспекторе сцены можно добавить Map 2D или Canvas. Организуйте объекты карты в папки и выбирайте нужную карту для Play. Чтобы переименовать строку дерева, нажмите <kbd>F2</kbd>.</p>
-        <p>Выберите Map 2D и нажмите <strong>Визуальный редактор</strong> в инспекторе. Затем выберите в иерархии объект с компонентом Tile Map 2D и задайте тайл в палитре. У нарисованного объекта можно добавить Smart Tile 2D, чтобы рисунок зависел от соседних клеток.</p>
+        <p>Дважды щёлкните по сцене в «Ассетах». Выберите объект в «Иерархии» и измените его в «Инспекторе». <strong>Играть сцену</strong> запускает текущую сцену с черновиками. <strong>Сохранить всё</strong> записывает правки на диск.</p>
+        <p>Чтобы рисовать тайлами, выберите Map 2D и нажмите <strong>Визуальный редактор</strong>. Выберите объект с компонентом Tile Map 2D в иерархии, затем тайл в «Палитре тайлов».</p>
         <figure>
           <a href="Documentation/Images/workspace.webp"><img src="Documentation/Images/workspace.webp" width="1300" height="820" alt="Карта особняка с выбранной кроватью и её компонентами в инспекторе"></a>
           <figcaption>Объект и его компоненты во «Взаперти».</figcaption>
         </figure>
+      </section>
+
+      <section id="novel">
+        <h2>Проверьте ветку новеллы</h2>
+        <p>В стартовом окне откройте <strong>Учебные проекты → Visual Novel Test</strong>. Запустите игру, чтобы пройти историю с выбором, затем откройте <code>Assets/Novels/story.novel</code> и измените реплику. Нажмите <strong>Играть с курсора</strong>, чтобы проверить черновик с выбранной строки.</p>
+        <p><a href="https://github.com/redmoongames/C-Novel-Engine/blob/v0.2.4/Templates/Tutorials/VisualNovelTest/Assets/Novels/story.novel">Сценарий учебной новеллы</a></p>
       </section>
 
       <section id="assets">
@@ -75,7 +80,7 @@
 
       <section id="ui">
         <h2>Настройте игровой интерфейс</h2>
-        <p>Раскройте Canvas в панели «Иерархия». Выберите элемент в дереве или на холсте и меняйте его свойства в инспекторе. Файлы <code>.ui</code> и <code>.rcss</code> также можно редактировать как текст.</p>
+        <p>Выберите Canvas в «Иерархии». Чтобы изменить элемент, выберите его в дереве или на холсте документа <code>.ui</code>. <strong>Проверка ввода</strong> показывает, какие действия срабатывают при нажатии на кнопки.</p>
         <figure>
           <a href="Documentation/Images/ui.webp"><img src="Documentation/Images/ui.webp" width="1120" height="700" alt="Редактор UI с деревом элементов, предпросмотром инвентаря и инспектором"></a>
           <figcaption>Предпросмотр игрового инвентаря.</figcaption>
@@ -84,12 +89,13 @@
 
       <section id="build">
         <h2>Соберите игру</h2>
-        <p>Для экспорта установите инструменты сборки из репозитория движка. Откройте <strong>Файл → Собрать игру…</strong> и укажите <code>Tools/cnovels</code>.</p>
-        <p><a href="https://github.com/redmoongames/C-Novel-Engine#запуск-и-сборка-игры">Инструменты сборки на GitHub</a></p>
+        <p>На macOS сохраните проект, затем откройте <strong>Файл → Собрать игру…</strong> и задайте версию игры. Стандартный проект экспортируется встроенным Player. Для этого нужен <code>python3</code> версии 3.9 или новее.</p>
+        <p>Готовая игра появится в <code>Output/Dist/macos</code> внутри проекта. Для Locked или проекта с <code>startup.source</code> укажите <code>Tools/cnovels</code> из репозитория движка.</p>
+        <p><a href="https://github.com/redmoongames/C-Novel-Engine/tree/v0.2.4#запуск-и-сборка-игры">Команды сборки на GitHub</a></p>
       </section>
     </div>
 
-    <footer>Redmoon Games · <a href="https://github.com/redmoongames/C-Novel-Engine">Исходный код</a></footer>
+    <footer>Redmoon Games · <a href="Documentation/Studio-Guide.md">Полное руководство</a> · <a href="Documentation/Release-0.2.4.md">Заметки к выпуску</a></footer>
   </main>
 </body>
 </html>

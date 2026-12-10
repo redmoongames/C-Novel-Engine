@@ -202,8 +202,27 @@ def map_tile_source(node):
                  if child.get("type") == "TileMap2D" and "asset" in child and "tileLayer" not in child), node)
 
 
+def read_scene_asset(path):
+    scene = read(path)
+    if scene["schema"] != 2 or "objects" not in scene:
+        return scene
+    decoded = project_tool("--decode-scene", path)
+    if not decoded["ok"]:
+        raise ValueError(decoded["issues"][0]["message"])
+    return decoded["scene"]
+
+
+def write_scene_asset(path, scene):
+    if scene.get("schema") == 2 and "objects" in scene:
+        encoded = project_tool("--encode-scene", input_data=json.dumps(scene, ensure_ascii=False))
+        if not encoded["ok"]:
+            raise ValueError(encoded["issues"][0]["message"])
+        scene = encoded["scene"]
+    write(path, scene)
+
+
 def read_scene(root, file, on_issue=None, *, map_resources=None):
-    scene = read(within(root, file))
+    scene = read_scene_asset(within(root, file))
     if map_resources is None:
         map_resources = MapResourceCatalog(root)
     resources = set()
@@ -735,7 +754,7 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
                 map_id = scene.get(field, "")
                 if not isinstance(map_id, str) or (map_id and not has_map(owner.get("objects", []), map_id)):
                     issues.append({"path": file, "message": f"Unavailable {field}: {map_id!r}"})
-            if scene["schema"] != 1 or scene["id"] != key:
+            if scene["schema"] not in (1, 2) or scene["id"] != key:
                 issues.append({"path": file, "message": "Mismatched scene schema or ID"})
             visit(scene["objects"], {"scene": "Scene"}, file)
     return issues
@@ -806,9 +825,9 @@ def validate_for_tools(project_file, root, manifest, *, native_tool=None, depend
     return issues
 
 
-def project_tool(*arguments):
+def project_tool(*arguments, input_data=None):
     executable=preparation_tool()
-    result=subprocess.run([executable,*arguments],capture_output=True,text=True,encoding="utf-8")
+    result=subprocess.run([executable,*arguments],input=input_data,capture_output=True,text=True,encoding="utf-8")
     try:
         payload=json.loads(result.stdout)
         if not isinstance(payload.get("ok"),bool) or result.returncode != (0 if payload["ok"] else 1):
@@ -1516,6 +1535,42 @@ def agent(args):
         time.sleep(min(0.1,remaining))
 
 
+def migrate_scene_model(args):
+    project_file = project_file_path(args.project)
+    root, manifest = project(project_file)
+    plan = project_tool("--scene-migration", project_file)
+    if not plan["ok"]:
+        return plan
+    report = {"ok": True, "scenes": len(manifest["scenes"]), "changed": len(plan["scenes"]),
+              "details": [{"scene": identifier, "path": entry["path"], "from": 1, "to": 2}
+                          for identifier, entry in plan["scenes"].items()]}
+    if not args.output:
+        return report
+    destination = Path(args.output).expanduser().resolve()
+    if destination.exists() or destination.is_relative_to(root):
+        raise ValueError("Choose a new output directory outside the source project")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cn-scene-migration-", dir=destination.parent) as directory:
+        staged = Path(directory) / "project"
+        shutil.copytree(root, staged, ignore=shutil.ignore_patterns(".git", ".cnovels", "Output", ".DS_Store"))
+        for profile in ("PlaytestProfile", "PlayerProfile"):
+            relative = f".cnovels/{profile}"
+            source = root / relative
+            if source.is_dir():
+                shutil.copytree(within(root, relative), staged / relative, symlinks=True)
+        staged_manifest = staged / project_file.name
+        staged_plan = project_tool("--scene-migration", staged_manifest)
+        if staged_plan != plan:
+            return {"ok": False, "issues": [{"message": "Scenes changed while taking the migration snapshot"}]}
+        for entry in staged_plan["scenes"].values():
+            write(within(staged, entry["path"]), entry["data"])
+        issues = validate_for_tools(staged_manifest, staged, manifest)
+        if issues:
+            return {"ok": False, "issues": issues}
+        staged.rename(destination)
+    return {**report, "output": str(destination / project_file.name)}
+
+
 def migrate_hierarchy(args):
     root, manifest = project(args.project)
     issues = validate(root, manifest)
@@ -1526,7 +1581,7 @@ def migrate_hierarchy(args):
     updates = {}
     report = []
     for scene_id, file in manifest["scenes"].items():
-        scene = read(within(root, file))
+        scene = read_scene_asset(within(root, file))
         before = json.dumps(scene, ensure_ascii=False)
         folders = scene.setdefault("editorFolders", {})
         counts = {"objects": 0, "folders": 0}
@@ -1585,7 +1640,7 @@ def migrate_hierarchy(args):
         staged = Path(directory)/"project"
         shutil.copytree(root, staged, ignore=shutil.ignore_patterns(".git", ".cnovels", "Output", ".DS_Store"))
         for file, scene in updates.items():
-            write(within(staged, file), scene)
+            write_scene_asset(within(staged, file), scene)
         issues = validate(staged, manifest)
         if issues:
             return {"ok": False, "issues": issues}
@@ -1614,7 +1669,7 @@ def migrate_maps(args):
             yield from maps_in_scene(node.get("children", []), active_only)
 
     for scene_id, file in manifest["scenes"].items():
-        scene = read(within(root, file))
+        scene = read_scene_asset(within(root, file))
         folders = scene.get("editorFolders", {})
         original = read_scene(root, file, map_resources=map_resources)
         originals[file] = original
@@ -1713,8 +1768,10 @@ def migrate_maps(args):
     with tempfile.TemporaryDirectory(prefix=".cn-map-migration-", dir=destination.parent) as directory:
         staged = Path(directory) / "project"
         shutil.copytree(root, staged, ignore=shutil.ignore_patterns(".git", ".cnovels", "Output", ".DS_Store"))
-        for file, data in (*resources.items(), *scenes.items()):
+        for file, data in resources.items():
             write(within(staged, file), data)
+        for file, scene in scenes.items():
+            write_scene_asset(within(staged, file), scene)
         staged_maps = MapResourceCatalog(staged)
         issues = validate(staged, manifest, map_resources=staged_maps)
         if issues:
@@ -1740,7 +1797,7 @@ def main():
     parser=CommandParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
-    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","init","play"):
+    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","migrate-scene-model","init","play"):
         sub=commands.add_parser(name)
         sub.add_argument("project")
     inspect=commands.choices["inspect"]
@@ -1784,6 +1841,7 @@ def main():
     commands.choices["studio"].add_argument("--macdeployqt")
     commands.choices["migrate-hierarchy"].add_argument("--output",help="write a migrated copy to a new directory")
     commands.choices["migrate-maps"].add_argument("--output",help="write a migrated copy to a new directory")
+    commands.choices["migrate-scene-model"].add_argument("--output",help="write a validated v2 project copy to a new directory")
     build=commands.choices["build"]
     build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
     build.add_argument("--arch")
@@ -1815,14 +1873,18 @@ def main():
     if args.command=="play": return play_project(args)
     if args.command=="init":
         default=ENGINE/"Starter" if (ENGINE/"Starter").is_dir() else ENGINE/"Templates"/"Starter"
-        return project_tool("--init",Path(args.project).expanduser().resolve(),args.name,(args.template or default).resolve())
+        return project_tool("--init" if args.template else "--init-current",Path(args.project).expanduser().resolve(),
+                            args.name,(args.template or default).resolve())
     if args.command=="migrate-hierarchy": return migrate_hierarchy(args)
     if args.command=="migrate-maps": return migrate_maps(args)
+    if args.command=="migrate-scene-model": return migrate_scene_model(args)
     root,manifest=project(args.project)
     if args.command=="migrate-grid":
         sys.dont_write_bytecode=True
         from grid_migration import migrate_grid
-        return migrate_grid(args,project_file_path(args.project),manifest,read,write,within,validate_for_tools)
+        def grid_read(path):
+            return read_scene_asset(path) if path.suffix==".scene" else read(path)
+        return migrate_grid(args,project_file_path(args.project),manifest,grid_read,write_scene_asset,within,validate_for_tools)
     if args.command=="import-unity-scene":
         from unity_scene import import_unity_scene
         return import_unity_scene(project_file_path(args.project),manifest,args.source,read,write,within,validate_for_tools)

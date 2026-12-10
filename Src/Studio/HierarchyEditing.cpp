@@ -530,6 +530,28 @@ void removeObjectReferences(Json& scene,const std::string& sceneId,const ObjectI
     });
 }
 
+void removeScreenReferences(Json& scene,const std::string& sceneId,const ObjectIds& removed,Json& references) {
+    auto screen=scene.find("gameScreen");
+    if (screen==scene.end() || !screen->is_object() || !screen->contains("layers") || !screen->at("layers").is_array()) return;
+    auto& layers=screen->at("layers");
+    for (auto layer=layers.begin();layer!=layers.end();) {
+        const auto target=layer->is_object()?layer->value("object",Json{}):Json{};
+        if (!target.is_string() || !removed.contains(target.get_ref<const std::string&>())) {
+            const auto camera=layer->is_object()?layer->value("targetCamera",Json{}):Json{};
+            if (camera.is_string() && removed.contains(camera.get_ref<const std::string&>())) {
+                layer->erase("targetCamera");
+                references.push_back({{"scene",sceneId},{"object","scene"},{"field","gameScreen.layers.targetCamera"},
+                                      {"target",camera},{"effect","remove_reference"}});
+            }
+            ++layer;
+            continue;
+        }
+        references.push_back({{"scene",sceneId},{"object","scene"},{"field","gameScreen.layers"},
+                              {"target",target},{"effect","remove_reference"}});
+        layer=layers.erase(layer);
+    }
+}
+
 template<class Update>
 void updateReferencesAcrossScenes(const Project& project,const std::string& sceneId,Json& scene,
                                   const ReadScene& readScene,SceneObjectEdit& plan,const Update& update) {
@@ -623,6 +645,8 @@ SceneObjectEdit planSceneDeletion(const Project& project,const std::string& scen
     removeObjects(nodes,requested,removed);
     if (removed.empty()) return plan;
 
+    removeScreenReferences(scene,sceneId,removed,plan.references);
+
     ObjectIds maps;
     visitObjects(original.at("objects"),[&](const Json& node){
         const auto& id=node.at("id").get_ref<const std::string&>();
@@ -680,6 +704,7 @@ SceneObjectEdit planMapFileEdit(const Project& project,const std::string& sceneI
         if (map.contains("children"))
             visitObjects(map.at("children"),[&](const Json& object){ removed.erase(object.at("id").get<std::string>()); });
         removeObjectReferences(scene,sceneId,removed,&plan.references);
+        removeScreenReferences(scene,sceneId,removed,plan.references);
         if (const auto* mechanic=topDownMechanic(roots,mapId);
             mechanic && mechanic->contains("mainCamera") && mechanic->at("mainCamera")!="" && !mechanicMainCamera(roots,*mechanic)) {
             const auto& id=mechanic->at("id").get_ref<const std::string&>();

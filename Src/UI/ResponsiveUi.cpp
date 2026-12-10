@@ -117,11 +117,34 @@ private:
     std::set<FontFace> loaded_;
 };
 
+class ScreenCameraElement final : public Rml::Element {
+public:
+    using Rml::Element::Element;
+    SDL_Renderer* renderer=nullptr;
+    SDL_Texture* texture=nullptr;
+
+protected:
+    void OnRender() override {
+        if (!texture) return;
+        const auto origin=GetAbsoluteOffset();
+        const auto size=GetBox().GetSize();
+        float width=0.f,height=0.f;
+        if (!SDL_GetTextureSize(texture,&width,&height) || width<=0 || height<=0) return;
+        const SDL_FRect bounds{origin.x,origin.y,size.x,size.y};
+        SDL_SetRenderDrawColor(renderer,0,0,0,255);
+        SDL_RenderFillRect(renderer,&bounds);
+        const auto scale=std::min(size.x/width,size.y/height);
+        const SDL_FRect image{origin.x+(size.x-width*scale)/2.f,origin.y+(size.y-height*scale)/2.f,width*scale,height*scale};
+        SDL_RenderTexture(renderer,texture,nullptr,&image);
+    }
+};
+
 struct RmlSession {
     ProjectFiles files;
     UiLog system;
     ProjectFontEngine fontEngine{files};
     std::unique_ptr<ImageDecoratorInstancer> images;
+    Rml::ElementInstancerGeneric<ScreenCameraElement> screenCamera;
     std::map<fs::path,std::string> fontBytes;
     bool fontsLoaded=false;
     unsigned nextContext=0;
@@ -139,6 +162,7 @@ struct RmlSession {
         if (!Rml::Initialise()) throw std::runtime_error("Could not initialise RmlUi");
         images=std::make_unique<ImageDecoratorInstancer>();
         Rml::Factory::RegisterDecoratorInstancer("cn-image",images.get());
+        Rml::Factory::RegisterElementInstancer("cn-camera-pass",&screenCamera);
     }
     ~RmlSession() { Rml::Shutdown(); }
 
@@ -457,13 +481,23 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
     Rml::DataModelHandle model;
     std::map<std::string,Rml::ElementDocument*> documents;
     std::map<std::string,HudFrame> frames;
+    std::map<std::string,ScreenViewport> viewports;
+    std::map<std::string,ScreenCameraElement*> cameras;
 
     void layoutFrame(const std::string& id,const HudFrame& frame,int width,int height) {
+        int x=0,y=0;
+        if (const auto view=viewports.find(id);view!=viewports.end()) {
+            const auto [left,top,w,h]=view->second;
+            x=std::lround(left*width);
+            y=std::lround(top*height);
+            width=std::max(1,int(std::lround((left+w)*width))-x);
+            height=std::max(1,int(std::lround((top+h)*height))-y);
+        }
         const auto available=insetViewport(width,height,frame.safeArea);
         const auto w=frame.size[0]?std::min(frame.size[0],available[2]):available[2];
         const auto h=frame.size[1]?std::min(frame.size[1],available[3]):available[3];
-        const auto left=available[0]+(available[2]-w)*frame.horizontal/2;
-        const auto top=available[1]+(available[3]-h)*frame.vertical/2;
+        const auto left=x+available[0]+(available[2]-w)*frame.horizontal/2;
+        const auto top=y+available[1]+(available[3]-h)*frame.vertical/2;
         auto* document=documents.at(id);
         document->SetProperty("position","absolute");
         document->SetProperty("margin","0px");
@@ -794,6 +828,36 @@ void ResponsiveUi::close(const std::string& id) {
     found->second->Close();
     ui.documents.erase(found);
     ui.frames.erase(id);
+    ui.viewports.erase(id);
+    ui.cameras.erase(id);
+}
+
+void ResponsiveUi::setViewport(const std::string& id,ScreenViewport viewport) {
+    auto& ui=*impl_;
+    if (!ui.documents.contains(id)) return;
+    ui.viewports[id]=viewport;
+    const auto dimensions=ui.context->GetDimensions();
+    const auto [frame,inserted]=ui.frames.try_emplace(id);
+    ui.layoutFrame(id,frame->second,dimensions.x,dimensions.y);
+}
+
+void ResponsiveUi::setCameraLayer(const std::string& id,int order,ScreenViewport viewport,SDL_Texture* texture) {
+    auto& ui=*impl_;
+    if (const auto found=ui.cameras.find(id);found!=ui.cameras.end()) {
+        found->second->texture=texture;
+        return;
+    }
+    constexpr auto markup="<rml><body><cn-camera-pass id='pass' style='display:block;width:100%;height:100%;'/></body></rml>";
+    auto* document=ui.context->LoadDocumentFromMemory(markup,"cn-camera-pass.rml");
+    if (!document) throw std::runtime_error("Could not compose the camera viewport");
+    auto* pass=static_cast<ScreenCameraElement*>(document->GetElementById("pass"));
+    pass->renderer=ui.renderer;
+    pass->texture=texture;
+    ui.documents.emplace(id,document);
+    ui.cameras.emplace(id,pass);
+    document->SetProperty("z-index",std::to_string(order));
+    setViewport(id,viewport);
+    document->Show(Rml::ModalFlag::None,Rml::FocusFlag::None);
 }
 
 void ResponsiveUi::setModal(const std::string& id,bool modal) {
@@ -802,10 +866,18 @@ void ResponsiveUi::setModal(const std::string& id,bool modal) {
         found->second->Show(modal?Rml::ModalFlag::Modal:Rml::ModalFlag::None,Rml::FocusFlag::None);
 }
 
+void ResponsiveUi::focusHighestModal() {
+    auto* document=impl_->modalLayer();
+    const auto* focus=impl_->context->GetFocusElement();
+    if (document && (!focus || focus->GetOwnerDocument()!=document)) document->GetFocusLeafNode()->Focus();
+}
+
 void ResponsiveUi::clear() {
     auto& ui=*impl_;
     ui.context->UnloadAllDocuments();
     ui.frames.clear();
+    ui.viewports.clear();
+    ui.cameras.clear();
     ui.documents.clear();
     ui.actions.clear();
     ui.languageMenu=false;

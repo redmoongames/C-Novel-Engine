@@ -3,6 +3,7 @@
 #include "Core/MapInstance.hpp"
 #include "Core/SmartTile.hpp"
 #include "Studio/SceneEditing.hpp"
+#include "Core/SceneAsset.hpp"
 #include "Studio/MapPlacement.hpp"
 
 #include <iomanip>
@@ -415,12 +416,26 @@ void setObjectComponent(const Project& project, Document& document, const std::s
         throw std::runtime_error("Неизвестный компонент Object: "+key);
     document.change([&](Json& data) {
         auto* node=cn::findNode(data.at("objects"),idName);
+        if (node && data.at("schema")==sceneSchemaVersion && !value.is_null() &&
+            !componentSupportsObject(key,sceneObjectKind(*node)))
+            throw std::runtime_error("Компонент недоступен для этого типа объекта: "+key);
         if (key=="smartTile") {
             if (!node || !isTileObject(*node)) throw std::runtime_error("Smart Tile 2D требует компонент Tile 2D");
             if (value.is_null()) node->erase(key);
             else {
                 readSmartTile(value);
                 (*node)[key]=value;
+            }
+            return;
+        }
+        if (node && key=="script" && data.at("schema")==sceneSchemaVersion && node->at("type")!="Object") {
+            if (value.is_null()) node->erase(key);
+            else {
+                if (!value.is_object() || scriptMode(value)!=ScriptMode::Gameplay)
+                    throw std::runtime_error("Для этого типа объекта доступен игровой скрипт");
+                (*node)["kind"]=sceneObjectKindName(sceneObjectKind(*node));
+                (*node)[key]=value;
+                validateCombatComponents(project,*node);
             }
             return;
         }
@@ -443,6 +458,17 @@ void setObjectComponent(const Project& project, Document& document, const std::s
                 if (key=="camera") {
                     node->erase("followObject");
                     node->erase("crtScanlines");
+                    if (auto screen=data.find("gameScreen");screen!=data.end() && screen->is_object() &&
+                        screen->contains("layers") && screen->at("layers").is_array()) {
+                        auto& layers=screen->at("layers");
+                        for (auto layer=layers.begin();layer!=layers.end();) {
+                            if (layer->is_object() && layer->value("object",Json{})==idName) layer=layers.erase(layer);
+                            else {
+                                if (layer->is_object() && layer->value("targetCamera",Json{})==idName) layer->erase("targetCamera");
+                                ++layer;
+                            }
+                        }
+                    }
                     for (auto& root:data.at("objects"))
                         if (sceneObjectType(root)=="TopDownMechanic" && root.contains("mainCamera") && root.at("mainCamera")==idName)
                             root["mainCamera"]="";

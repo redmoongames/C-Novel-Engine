@@ -260,6 +260,41 @@ def assert_inspect(project):
     assert process.returncode == 1 and "other" in partial["scenes"] and partial["issues"][0]["scene"] == "startup"
 
 
+def assert_game_screen(project):
+    screen = {"layers": [{"kind": "camera", "object": "camera"}, {"kind": "canvas", "object": "start-menu"}]}
+    before = agent(project, "document")
+    agent(project, "set-game-screen", data=screen, code="document.revision_required")
+    agent(project, "set-game-screen", "--revision", before["revision"], data=screen)
+    agent(project, "set-game-screen", "--revision", before["revision"], data=screen, code="document.conflict")
+    current = agent(project, "document")
+    assert current["document"]["gameScreen"] == screen
+    deletion = agent(project, "delete", "--node", "camera")
+    assert any(edge["field"] == "gameScreen.layers" and edge["target"] == "camera" for edge in deletion["references"])
+    agent(project, "delete", "--node", "camera", "--confirm", deletion["confirmation"])
+    assert agent(project, "document")["document"]["gameScreen"]["layers"] == screen["layers"][1:]
+    agent(project, "undo")
+    restored = agent(project, "document")
+    assert restored["document"]["gameScreen"] == screen
+    edited = agent(project, "set-game-screen", "--revision", restored["revision"], data={"layers": screen["layers"][1:]})
+    assert "gameScreen" not in json.loads((project / "Assets/Scenes/startup.scene").read_text())
+    agent(project, "play")
+    try:
+        def staged_player():
+            snapshot = agent(project, "status")
+            player = snapshot.get("player") or {}
+            if snapshot["studio"]["preview"]["phase"] == "ready" and "camera" in player:
+                return player
+            return None
+
+        preview = wait_for(staged_player, "Game Screen draft to reach Player")
+        assert preview["camera"] == [480, 270] and preview["openCanvases"] == ["start-menu"], preview
+    finally:
+        agent(project, "stop")
+        wait_for(lambda: agent(project, "status")["studio"]["preview"]["phase"] == "stopped", "Player to stop")
+    agent(project, "set-game-screen", "--revision", edited["revision"], "--json", "null")
+    assert "gameScreen" not in agent(project, "document")["document"]
+
+
 def assert_shared_map(project):
     relative = "Assets/Maps/room.map"
     moved = "Assets/Maps/moved.map"
@@ -276,6 +311,13 @@ def assert_shared_map(project):
         "objects": [{"id": "second-map", "type": "Map2D", "mapFile": relative, "mapAssetId": resource["assetId"]}],
     }))
     with studio(project, "startup"):
+        map_contents = map_path.read_bytes()
+        before = agent(project, "document")
+        game_screen = {"layers": [{"kind": "camera", "object": "camera"}, {"kind": "canvas", "object": "start-menu"}]}
+        agent(project, "set-game-screen", "--revision", before["revision"], data=game_screen)
+        agent(project, "save")
+        assert map_path.read_bytes() == map_contents
+        assert call("inspect", project, "--scene", "startup", "--raw")["scenes"]["startup"]["gameScreen"] == game_screen
         first = agent(project, "document", "--node", "shared")
         sibling = agent(project, "document", "--scene", "second", "--node", "shared")
         agent(project, "rename", "--node", "shared", "--revision", first["revision"], "--value", "First client")
@@ -305,6 +347,31 @@ def assert_shared_map(project):
         assert second["node"]["mapFile"] == replacement
 
 
+def assert_v2_editing(project):
+    scene_path = project / "Assets/Scenes/startup.scene"
+    assert json.loads(scene_path.read_text())["schema"] == 2
+    original_map = (project / "Assets/Maps/room.map").read_bytes()
+    with studio(project, "startup"):
+        agent(project, "add", data={"id": "logic", "type": "Object", "kind": "sceneObject", "parent": "scene"})
+        revision = agent(project, "document")["revision"]
+        agent(project, "set-object-component", "--node", "logic", "--revision", revision,
+              data={"component": "sprite", "value": {}}, code="command.failed")
+        agent(project, "set-variable", data={"name": "canvas_started", "value": False})
+        script = "Assets/Scripts/canvas.lua"
+        agent(project, "create-asset", data={"path": script,
+              "text": "return { on_start = function() return { scene = { canvas_started = true } } end }"})
+        revision = agent(project, "document")["revision"]
+        agent(project, "set-object-component", "--node", "start-menu", "--revision", revision,
+              data={"component": "script", "value": {"mode": "gameplay", "asset": script}})
+        agent(project, "save")
+        objects = json.loads(scene_path.read_text())["objects"]
+        canvas = next(obj for obj in objects if obj["id"] == "start-menu")
+        assert canvas["kind"] == "canvasObject" and canvas["components"]["script"]["asset"] == script, canvas
+        assert (project / "Assets/Maps/room.map").read_bytes() == original_map
+    run = call("play", project, "--player", PLAYER, "--expect-scene", "startup")
+    assert run["state"]["sceneVariables"]["canvas_started"] is True, run
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="cne-agent-workflow-") as directory:
         root = Path(directory)
@@ -316,6 +383,7 @@ def main():
             session = assert_session(project, process)
             assert_edits(project)
             assert_preview(project)
+            assert_game_screen(project)
         assert agent(project, "status")["studio"]["phase"] == "disconnected" or os.name == "nt"
         with studio(project, "startup"):
             agent(project, "document", "--session", session, code="studio.session_changed")
@@ -323,6 +391,9 @@ def main():
         shared = root / "Shared"
         shutil.copytree(STARTER, shared, ignore=shutil.ignore_patterns(".cnovels", "Output"))
         assert_shared_map(shared)
+        current = root / "Current model"
+        call("init", current, "--name", "Current model")
+        assert_v2_editing(current)
         novel = root / "Novel"
         shutil.copytree(TUTORIALS / "VisualNovelTest", novel)
         assert_novel(novel)

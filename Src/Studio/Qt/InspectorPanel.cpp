@@ -8,11 +8,13 @@
 #include "Studio/Qt/InteractionEditor.hpp"
 #include "Studio/Qt/SmartTileEditor.hpp"
 #include "Core/Gameplay.hpp"
+#include "Core/GameScreen.hpp"
 #include "Core/Inventory.hpp"
 #include "Core/Interface.hpp"
 #include "Core/MapInstance.hpp"
 #include "Core/Novel.hpp"
 #include "Core/SmartTile.hpp"
+#include "Core/SceneAsset.hpp"
 #include "World/Map2D.hpp"
 
 #include <QColorDialog>
@@ -41,6 +43,7 @@
 #include <QSignalBlocker>
 #include <QScrollBar>
 #include <QStandardItemModel>
+#include <QStyle>
 #include <QToolButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
@@ -489,7 +492,21 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     const auto* detail=project&&selected.size()==1&&ids.front()!="scene"?findNode(document->data.at("objects"),ids.front()):nullptr;
     const auto missing=detail?missingComponentFiles(*project,*detail):std::vector<std::string>{};
     snapshot.push_back(missing);
-    if (document && selected.size()==1 && ids.front()=="scene") snapshot.push_back(document->path.generic_string());
+    if (document && selected.size()==1 && ids.front()=="scene") {
+        snapshot.push_back(document->path.generic_string());
+        const auto appendScreenTargets=[&](auto& self,const Json& nodes)->void {
+            for (const auto& candidate:nodes) {
+                const auto type=sceneObjectType(candidate);
+                if (hasCameraComponent(candidate) || type=="Interface" || type=="VisualNovel" ||
+                    type=="TopDownMechanic" || type=="Map2D")
+                    snapshot.push_back({candidate.at("id"),type,objectEditorName(candidate),candidate.value("enabled",true),
+                        candidate.value("asset",std::string{}),candidate.value("viewCanvas",std::string{}),
+                        candidate.value("mainCamera",std::string{}),candidate.value("canvas",Json::object())});
+                if (candidate.contains("children")) self(self,candidate.at("children"));
+            }
+        };
+        appendScreenTargets(appendScreenTargets,document->data.at("objects"));
+    }
     if (tileSource) snapshot.push_back({tileSource->at("id"),tileSource->value("asset",std::string{})});
     if (mechanic) {
         snapshot.push_back(mechanic->value("tileSize",Json(nullptr)));
@@ -583,7 +600,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     Form form{.content=body,.layout=layout,.section={},.collapsed=collapsedSections_,.edit=send,.previewColor=preview,.project=*project};
     const bool componentObject=node.value("type","")=="Object" &&
         (node.contains("camera") || node.contains("player") || node.contains("mapItems"));
-    const auto title=componentObject?QStringLiteral("Object"):
+    const bool versionTwo=document->data.at("schema")==sceneSchemaVersion;
+    const auto kind=versionTwo && !root && node.contains("type")?sceneObjectKind(node):SceneObjectKind::SceneObject;
+    const auto title=versionTwo && node.value("type",std::string{})=="Object"?
+        (kind==SceneObjectKind::WorldObject?QStringLiteral("World Object"):QStringLiteral("Scene Object")):
+        versionTwo && type=="Interface"?QStringLiteral("Canvas Object"):
+        componentObject?QStringLiteral("Object"):
         type=="TopDownMechanic"?QStringLiteral("Top Down Mechanic"):type=="MapItems"?QStringLiteral("Map Items"):
         type=="Map2D"?QStringLiteral("Map 2D"):type=="TileMap2D"?QStringLiteral("Tile Map 2D"):
         type=="Interface"?QStringLiteral("Canvas"):
@@ -936,6 +958,149 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.flag(tr("Заблокирован"),"locked",common<bool>(selected,[](const auto& item){return item.value("editorLocked",false);}));
     }
     if (root) {
+        form.group(QStringLiteral("Game Screen"),"gameScreen");
+        try {
+            const auto& scene=document->data;
+            const auto& objects=scene.at("objects");
+            const auto authored=readGameScreen(scene);
+            const auto screen=authored?*authored:inheritedGameScreen(*project,scene,sceneMap(scene));
+            const auto commit=[send](const GameScreen& updated){ send({"gameScreen","",writeGameScreen(updated)}); };
+            auto* description=new QLabel(authored?tr("Камеры перекрывают нижние слои в своих областях экрана."):
+                tr("Унаследованный экран. Правка закрепит порядок слоёв. В кадре останутся перечисленные камеры и Canvas."),body);
+            description->setWordWrap(true);
+            form.row({},description);
+
+            for (std::size_t row=0;row<screen.layers.size();++row) {
+                const auto& layer=screen.layers[row];
+                const auto* target=findNode(objects,layer.object);
+                auto* controls=new QWidget(body);
+                auto* buttons=new QHBoxLayout(controls);
+                buttons->setContentsMargins(0,0,0,0);
+                buttons->setSpacing(3);
+                auto* locate=new QPushButton(target?string(objectEditorName(*target)):string(layer.object),controls);
+                locate->setObjectName(QStringLiteral("gameScreenLayer.%1").arg(row));
+                locate->setToolTip(tr("Выбрать в иерархии"));
+                locate->setIcon(style()->standardIcon(layer.kind==ScreenLayerKind::Camera?
+                    QStyle::SP_ComputerIcon:QStyle::SP_FileDialogContentsView));
+                locate->setEnabled(target!=nullptr);
+                connect(locate,&QPushButton::clicked,locate,[this,id=layer.object]{
+                    if (onSelectSceneObject) onSelectSceneObject(id);
+                });
+                buttons->addWidget(locate,1);
+                const auto action=[&](const QString& name,const QString& icon,const QString& help,bool enabled,auto change) {
+                    auto* button=new QToolButton(controls);
+                    button->setObjectName(name+QStringLiteral(".%1").arg(row));
+                    button->setText(icon);
+                    button->setToolTip(help);
+                    button->setAccessibleName(help);
+                    button->setFocusPolicy(Qt::StrongFocus);
+                    button->setEnabled(enabled);
+                    connect(button,&QToolButton::clicked,button,[updated=screen,commit,change]() mutable {
+                        change(updated.layers);
+                        commit(updated);
+                    });
+                    buttons->addWidget(button);
+                };
+                action("gameScreenUp","↑",tr("Переместить слой вверх"),row>0,[row](auto& layers){
+                    std::swap(layers[row],layers[row-1]);
+                });
+                action("gameScreenDown","↓",tr("Переместить слой вниз"),row+1<screen.layers.size(),[row](auto& layers){
+                    std::swap(layers[row],layers[row+1]);
+                });
+                action("gameScreenRemove","×",tr("Удалить слой"),true,[row](auto& layers){
+                    const auto removed=layers.at(row).object;
+                    layers.erase(layers.begin()+row);
+                    for (auto& entry:layers) if (entry.targetCamera==removed) entry.targetCamera.clear();
+                });
+                form.row(layer.kind==ScreenLayerKind::Camera?tr("Камера"):QStringLiteral("Canvas"),controls);
+                if (layer.kind==ScreenLayerKind::Camera) {
+                    auto* region=new QWidget(body);
+                    auto* rectangle=new QHBoxLayout(region);
+                    rectangle->setContentsMargins(0,0,0,0);
+                    rectangle->setSpacing(3);
+                    const auto viewport=layer.viewport.value_or(fullScreenViewport);
+                    const QStringList labels={tr("X"),tr("Y"),tr("Ширина"),tr("Высота")};
+                    for (int coordinate=0;coordinate<4;++coordinate) {
+                        auto* field=new QDoubleSpinBox(region);
+                        field->setObjectName(QStringLiteral("gameScreenViewport.%1.%2").arg(row).arg(coordinate));
+                        field->setAccessibleName(labels.at(coordinate));
+                        field->setToolTip(labels.at(coordinate));
+                        field->setDecimals(1);
+                        field->setRange(coordinate<2?0.:0.1,100.);
+                        field->setValue(viewport.at(coordinate)*100.);
+                        field->setSuffix("%");
+                        field->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+                        rectangle->addWidget(field,1);
+                        connect(field,&QDoubleSpinBox::editingFinished,field,[field,commit,updated=screen,viewport,row,coordinate]() mutable {
+                            const auto value=static_cast<float>(field->value()/100.);
+                            if (std::abs(value-viewport.at(coordinate))<.0001f) return;
+                            auto area=viewport;
+                            area.at(coordinate)=value;
+                            updated.layers.at(row).viewport=area;
+                            commit(updated);
+                        });
+                    }
+                    form.row(tr("Область камеры"),region);
+                } else if (screen.camera()) {
+                    auto* output=new QComboBox(body);
+                    output->setObjectName(QStringLiteral("gameScreenCanvasCamera.%1").arg(row));
+                    output->setAccessibleName(tr("Область Canvas"));
+                    output->addItem(tr("Весь экран"),QString{});
+                    for (const auto& entry:screen.layers) if (entry.kind==ScreenLayerKind::Camera) {
+                        const auto* camera=findNode(objects,entry.object);
+                        output->addItem(string(camera?objectEditorName(*camera):entry.object),string(entry.object));
+                    }
+                    output->setCurrentIndex(output->findData(string(layer.targetCamera)));
+                    connect(output,&QComboBox::activated,output,[output,commit,updated=screen,row](int index) mutable {
+                        updated.layers.at(row).targetCamera=output->itemData(index).toString().toStdString();
+                        commit(updated);
+                    });
+                    form.row(tr("Область Canvas"),output);
+                }
+            }
+
+            std::vector<ObjectReferenceChoice> choices;
+            const auto collect=[&](auto& self,const Json& nodes)->void {
+                for (const auto& target:nodes) {
+                    const auto& id=target.at("id").get_ref<const std::string&>();
+                    const auto camera=hasCameraComponent(target);
+                    if ((camera || sceneObjectType(target)=="Interface") &&
+                        std::ranges::find(screen.layers,id,&ScreenLayer::object)==screen.layers.end()) {
+                        try {
+                            validateGameScreen(*project,scene,{{{camera?ScreenLayerKind::Camera:ScreenLayerKind::Canvas,id}}});
+                            const auto role=camera?tr("Камера"):QStringLiteral("Canvas");
+                            choices.push_back({string(id),role+QStringLiteral(" · ")+string(objectEditorName(target))});
+                        } catch (const std::exception&) { }
+                    }
+                    if (target.contains("children")) self(self,target.at("children"));
+                }
+            };
+            collect(collect,objects);
+            {
+                const auto add=[commit,screen,document](const QString& selected) mutable {
+                    auto updated=screen;
+                    const auto id=selected.toStdString();
+                    const auto* target=findNode(document->data.at("objects"),id);
+                    if (!target) return;
+                    if (hasCameraComponent(*target)) {
+                        if (updated.camera()) updated.layers.push_back({ScreenLayerKind::Camera,id,ScreenViewport{.68f,.04f,.28f,.28f}});
+                        else updated.layers.insert(updated.layers.begin(),{ScreenLayerKind::Camera,id});
+                    } else updated.layers.push_back({ScreenLayerKind::Canvas,id});
+                    commit(updated);
+                };
+                auto* field=objectReferenceField("gameScreenAdd",tr("Камера или Canvas"),scenePath,{},std::move(choices),add,body,
+                    tr("Выберите камеру или RPG Canvas версии 2, которого ещё нет в списке."));
+                form.row(tr("Добавить слой"),field);
+            }
+            if (authored) form.button(tr("Восстановить унаследованный экран"),[send]{ send({"gameScreen","",nullptr}); })
+                ->setObjectName("gameScreenReset");
+        } catch (const std::exception& error) {
+            auto* message=new QLabel(QString::fromUtf8(error.what()),body);
+            message->setWordWrap(true);
+            form.row({},message);
+            form.button(tr("Восстановить унаследованный экран"),[send]{ send({"gameScreen","",nullptr}); })
+                ->setObjectName("gameScreenReset");
+        }
         const auto music=node.value("music",Json::object());
         const auto musicMode=music.value("mode",std::string{"continue"});
         form.group(tr("Музыка сцены"),"music","music");
@@ -1118,8 +1283,9 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         fields(data);
     };
     combatComponent("Script","script",[&](const Json& data) {
-        form.choose(tr("Режим"),"mode",{{tr("Игровой скрипт"),"gameplay"},{tr("Поведение противника"),"behavior"}},
-                    data.value("mode",std::string{"behavior"}));
+        if (!versionTwo || kind==SceneObjectKind::WorldObject)
+            form.choose(tr("Режим"),"mode",{{tr("Игровой скрипт"),"gameplay"},{tr("Поведение противника"),"behavior"}},
+                        data.value("mode",std::string{"behavior"}));
         form.text(tr("Файл Lua"),"asset",data.value("asset",std::string{}),Form::InputKind::Script);
         if (scriptMode(data)==ScriptMode::Behavior && !node.contains("health"))
             form.row(tr("Запуск"),new QLabel(tr("Модуль поведения запускается у актёров с Health."),body));
@@ -1283,11 +1449,11 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             form.button(tr("Обновить из Prefab"),[send]{ send({"prefab","refresh",nullptr}); });
         } else form.button(tr("Сохранить как Prefab…"),[this,id=ids.front()]{ if (onSavePrefab) onSavePrefab(id); });
     }
-    if (tileObject || node.value("type","")=="Object" || hasCameraComponent(node)) {
+    if (tileObject || node.value("type","")=="Object" || hasCameraComponent(node) || versionTwo) {
         auto* add=new QPushButton(tr("+ Добавить компонент"),body);
         add->setObjectName("inspectorAddComponent");
         layout->addWidget(add);
-        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,hasInventory=project->data.contains("inventory")]{
+        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,versionTwo,kind,hasInventory=project->data.contains("inventory")]{
             QMenu menu(add);
             if (tileObject) {
                 auto* smart=menu.addAction(QStringLiteral("Smart Tile 2D"),&menu,[send]{
@@ -1310,6 +1476,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 scanlines->setEnabled(!node.contains("crtScanlines"));
             }
             if (node.value("type","")!="Object") {
+                if (versionTwo) {
+                    auto* script=menu.addAction(QStringLiteral("Script"),&menu,[send]{
+                        send({"component","script",{{"mode","gameplay"}}});
+                    });
+                    script->setEnabled(!node.contains("script"));
+                }
                 menu.exec(add->mapToGlobal(QPoint(0,add->height())));
                 return;
             }
@@ -1321,10 +1493,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             const QStringList labels={"Sprite","Collider 2D","Audio Source","Light Source","Interaction","Script","Health","Navigation Agent","Attack","Loot","Spawner","Wall"};
             for (std::size_t i=0;i<std::size(definitions);++i) {
                 const auto& [key,value]=definitions[i];
+                if (versionTwo && !componentSupportsObject(key,kind)) continue;
                 auto* action=menu.addAction(labels.at(i),&menu,[send,key,value]{ send({"component",key,value}); });
                 action->setEnabled(!node.contains(key) && !(std::string_view(key)=="collider" && node.contains("itemPickup")));
             }
             const auto addRole=[&](const char* title,const char* key,Json settings,bool allowed=true){
+                if (versionTwo && !componentSupportsObject(key,kind)) return;
                 auto* action=menu.addAction(QString::fromLatin1(title),&menu,[send,key,settings]{
                     send({"component",key,settings});
                 });
@@ -1334,13 +1508,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             addRole("Player","player",Json::object());
             addRole("Movement","movement",{{"speed",86}},node.contains("player"));
             addRole("Map Items","mapItems",Json::object());
-            if (hasInventory) {
+            if (hasInventory && (!versionTwo || componentSupportsObject("itemPickup",kind))) {
                 auto* pickup=menu.addAction(tr("Предмет для подбора"),&menu,[send]{
                     send({"component","itemPickup",{{"item",""}}});
                 });
                 pickup->setEnabled(!node.contains("itemPickup") && !node.value("collider",false));
             }
-            if (canAddTileLayer) {
+            if (canAddTileLayer && (!versionTwo || componentSupportsObject("tileLayer",kind))) {
                 auto* layer=menu.addAction(tr("Tile Map 2D"),&menu,[send]{
                     send({"component","tileLayer",{{"orderInLayers",0}}});
                 });

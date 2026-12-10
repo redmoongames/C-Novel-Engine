@@ -10,11 +10,15 @@
     <div class="panel">
       <h1 data-if="saving_slots">Сохранить игру</h1>
       <h1 data-if="!saving_slots">Загрузить игру</h1>
-      <button data-for="slot : save_slots" data-attr-id="slot.id" data-attr-data-action="slot.action"
+      <div data-for="slot : save_slots">
+      <button data-attr-id="slot.id" data-attr-data-action="slot.action"
               data-class-selected="slot.selected" data-attrif-disabled="slot.disabled">
         {{ slot.title }}
         <span class="summary">{{ slot.text }}</span>
       </button>
+      <button data-if="slot.delete_action != ''" data-attr-id="'delete-' + slot.id"
+              data-attr-data-action="slot.delete_action">Удалить {{ slot.title }}</button>
+      </div>
       <p class="notice" data-if="menu_notice != ''">{{ menu_notice }}</p>
       <button id="menu-back" class="back" data-action="menu.back">Назад</button>
     </div>

@@ -6,6 +6,8 @@
 #include "Studio/HierarchyEditing.hpp"
 
 #include <QDropEvent>
+#include <QApplication>
+#include <QDrag>
 #include <QFileInfo>
 #include <QHeaderView>
 
@@ -88,6 +90,17 @@ protected:
 
     void mouseMoveEvent(QMouseEvent* event) override {
         setHovered(indexAt(event->position().toPoint()).siblingAtColumn(0));
+        if (sceneReference_.isValid()) {
+            if ((event->position()-sceneReferenceStart_).manhattanLength()<QApplication::startDragDistance()) return;
+            auto* item=itemFromIndex(sceneReference_);
+            sceneReference_=QModelIndex{};
+            if (item) {
+                auto* drag=new QDrag(this);
+                drag->setMimeData(mimeData({item}));
+                drag->exec(Qt::CopyAction);
+            }
+            return;
+        }
         if (!pressed_.isValid()) QTreeWidget::mouseMoveEvent(event);
     }
 
@@ -103,6 +116,15 @@ protected:
             event->accept();
             return;
         }
+        const auto id=index.data(idRole).toString();
+        if (event->button()==Qt::LeftButton && event->modifiers()==Qt::NoModifier && index.column()==0 &&
+            currentIndex().siblingAtColumn(0).data(idRole).toString()=="scene" && !scenePath.isEmpty() &&
+            !id.isEmpty() && id!="scene" && !index.data(folderRole).toBool() && !index.data(elementPathRole).isValid() &&
+            visualRect(index).contains(event->position().toPoint())) {
+            sceneReference_=index;
+            sceneReferenceStart_=event->position();
+            return;
+        }
         QTreeWidget::mousePressEvent(event);
     }
 
@@ -114,6 +136,13 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent* event) override {
         const auto index=indexAt(event->position().toPoint());
+        if (event->button()==Qt::LeftButton && sceneReference_.isValid()) {
+            const auto click=index==sceneReference_;
+            auto* item=itemFromIndex(sceneReference_);
+            sceneReference_=QModelIndex{};
+            if (click && item) setCurrentItem(item,0,QItemSelectionModel::ClearAndSelect);
+            return;
+        }
         if (event->button()!=Qt::LeftButton || (!pressed_.isValid() && index.column()!=visibilityColumn)) {
             QTreeWidget::mouseReleaseEvent(event);
             return;
@@ -144,7 +173,7 @@ protected:
         }
         auto* from=currentItem();
         auto* to=itemAt(event->position().toPoint());
-        if (!from || !to || from==to || !moveElement) { event->ignore(); return; }
+        if (!from || !to || from==to || from->data(0,idRole).toString()=="scene" || !moveElement) { event->ignore(); return; }
         const auto where=dropIndicatorPosition();
         moveElement(from,to,where==OnItem,where==BelowItem);
         event->acceptProposedAction();
@@ -163,7 +192,8 @@ private:
         const fs::path file(files.front().toLocalFile().toStdU16String());
         return isSceneComponentFile(file)?file:fs::path{};
     }
-    QPersistentModelIndex hovered_,pressed_;
+    QPersistentModelIndex hovered_,pressed_,sceneReference_;
+    QPointF sceneReferenceStart_;
 };
 constexpr int rpg=1,ui=2;
 

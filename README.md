@@ -9,11 +9,11 @@
 </p>
 
 <p align="center">
-  <a href="https://redmoonthebest.itch.io/c-novel-studio#download"><strong>Скачать 0.2.0 на itch.io ↓</strong></a>
+  <a href="https://redmoonthebest.itch.io/c-novel-studio#download"><strong>Скачать на itch.io ↓</strong></a>
   ·
-  <a href="https://github.com/redmoongames/C-Novel-Engine/releases/tag/v0.2.0">GitHub Releases</a>
+  <a href="https://github.com/redmoongames/C-Novel-Engine/releases/tag/v0.2.4">GitHub Releases</a>
   ·
-  <a href="Documentation/Studio-Guide.md">Руководство</a>
+  <a href="Documentation/Studio-Guide.md">Руководство Studio</a>
   ·
   <a href="Documentation/Architecture-Roadmap.md">Дорожная карта</a>
 </p>
@@ -53,18 +53,18 @@ Studio открывает карты, Canvas и текстовые новелл�
 
 Проверка проекта и экспорт используют общую диагностику. Play запускает снимок с черновиками. Установленная Studio для macOS arm64 экспортирует стандартные проекты встроенным Player и проверяет запуск игры перед публикацией пакета.
 
-Архив 0.2.0 рассчитан на Apple Silicon с macOS 27.2 или новее.
+Архив для macOS рассчитан на Apple Silicon с macOS 27.2 или новее.
 
-[Заметки к выпуску](Documentation/Release-0.2.0.md) · [Загрузки itch.io](https://redmoonthebest.itch.io/c-novel-studio#download)
+[Заметки к выпуску 0.2.4](Documentation/Release-0.2.4.md) · [Загрузки itch.io](https://redmoonthebest.itch.io/c-novel-studio#download)
 
 | Платформа | Что запустить после распаковки |
 | --- | --- |
-| **macOS 27.2+ · Apple Silicon · 0.2.0** | `C-Novel-Studio.app` |
-| **Windows · x64 · 0.1.4** | `C-Novel-Studio.exe` |
-| **Linux · x64 · Ubuntu 26.04 · 0.1.4** | `./C-Novel-Studio` из папки архива |
+| **macOS 27.2+ · Apple Silicon** | `C-Novel-Studio.app` |
+| **Windows · x64 · превью** | `C-Novel-Studio.exe` |
+| **Linux · x64 и ARM64 · Ubuntu 26.04 · превью** | `./C-Novel-Studio` из папки архива |
 
 > [!WARNING]
-> Движок не тестировался на Windows и Linux. На этих платформах возможны ошибки и неожиданное поведение.
+> Сборки Windows и Linux экспериментальные. На этих платформах возможны ошибки при запуске и работе редактора.
 
 ## Начало работы
 
@@ -76,7 +76,7 @@ Studio открывает карты, Canvas и текстовые новелл�
 
 ## Запуск и сборка игры
 
-Проверяйте изменения кнопкой **Play** в Studio. Чтобы собрать отдельную игру на macOS, укажите папку своего проекта в командах ниже.
+Проверяйте изменения кнопкой **Play** в Studio. На macOS для стандартного проекта выберите **Файл → Собрать игру…**. Встроенному экспортёру нужен Python 3.9 или новее. Из исходников движка можно проверить и собрать проект через CLI.
 
 ```sh
 Tools/cnovels validate "$HOME/Documents/C-Novel-Projects/Example"

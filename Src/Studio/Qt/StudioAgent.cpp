@@ -345,7 +345,7 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
             result["affectedScenes"]=group->ids;
         }
     } else {
-        if (action=="set-object-component" && expected.empty())
+        if ((action=="set-object-component" || action=="set-game-screen") && expected.empty())
             return {{"ok",false},{"code","document.revision_required"},{"error","Supply --revision from agent document"}};
         Json command={{"action",action},{"node",id}};
         if (action=="add") {
@@ -401,7 +401,8 @@ Json StudioWindow::agentProjectRequest(const std::string& action,const Json& req
         ProjectSavePlan transaction;
         transaction.revisions.emplace(project_->manifest,manifest);
         transaction.writes.emplace(project_->manifest,config.dump(2)+'\n');
-        const Json scene={{"schema",1},{"id",id},{"name",name},{"objects",Json::array()}};
+        const auto version=readJson(project_->scenePath(project_->startupScene())).at("schema");
+        const Json scene={{"schema",version},{"id",id},{"name",name},{"objects",Json::array()}};
         transaction.writes.emplace(path,scene.dump(2)+'\n');
         stageProjectSave(*project_,transaction);
         replayProjectSaveJournal(*project_);

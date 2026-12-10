@@ -15,7 +15,8 @@ inline constexpr auto sceneObjectMime="application/x-cnovel-scene-object";
 struct ObjectReferenceChoice { QString id, name; };
 void setSceneObjectDrag(QMimeData& data,const QString& scene,const QString& id);
 QWidget* objectReferenceField(const QString& name,const QString& label,const QString& scene,const QString& current,
-    std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent);
+    std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent,
+    const QString& invalidDropHint={});
 QIcon inspectorLockIcon(bool locked);
 
 class InspectorCheckBox final : public QCheckBox {

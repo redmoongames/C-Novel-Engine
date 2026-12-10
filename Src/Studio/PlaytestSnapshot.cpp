@@ -1,4 +1,5 @@
 #include "Studio/PlaytestSnapshot.hpp"
+#include "Core/SceneAsset.hpp"
 
 #include "Studio/SceneEditing.hpp"
 
@@ -98,7 +99,7 @@ Project stagePlaytestProject(const Project& source,const fs::path& destination,
         auto scene=document.data;
         scene.erase("editorMapReferences");
         saveSceneMapAssets(staged,scene,collectJson,&document.savedData());
-        collectJson(path,scene);
+        collectJson(path,encodeSceneAsset(std::move(scene)));
     }
 
     if (detached) {

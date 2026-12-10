@@ -1,4 +1,5 @@
 #include "Core/Combat.hpp"
+#include "Core/GameScreen.hpp"
 #include "Studio/InspectorEditing.hpp"
 #include "Core/SmartTile.hpp"
 #include "Studio/HierarchyEditing.hpp"
@@ -141,6 +142,14 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 continue;
             }
             if (!node) throw std::runtime_error("Объект исчез из открытой сцены");
+            if (id=="scene" && edit.section=="gameScreen") {
+                if (edit.value.is_null()) data.erase("gameScreen");
+                else {
+                    data["gameScreen"]=edit.value;
+                    validateGameScreen(project,data,*readGameScreen(data));
+                }
+                continue;
+            }
             if (id=="scene" && edit.section=="music") {
                 data["music"][edit.field]=edit.value;
                 readSceneMusic(data);
@@ -244,7 +253,10 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                         if (object.contains(axis)) {
                             const bool horizontal=std::string_view(axis)=="x";
                             const auto scale=horizontal?double(next.width)/previous.width:double(next.height)/previous.height;
-                            if (scale!=1.) object[axis]=object.at(axis).get<double>()*scale;
+                            if (scale!=1.) {
+                                Json& coordinate=object.at(axis);
+                                coordinate=coordinate.get<double>()*scale;
+                            }
                         }
                     if (object.contains("children"))
                         for (auto& child:object.at("children")) self(self,child);

@@ -18,6 +18,7 @@ public:
     std::function<void(const std::vector<std::string>&,const std::string&,const QColor&)> onColorPreview;
     std::function<void(bool redo)> onHistory;
     std::function<void(bool canvas)> onAddSceneRoot;
+    std::function<void(const std::string&)> onSelectSceneObject;
     std::function<void()> onShowSceneOrigin;
     std::function<void(const std::string&)> onOpenVisualMap,onStoreComponent;
     std::function<void(const std::string&)> onCreateLua,onSavePrefab;

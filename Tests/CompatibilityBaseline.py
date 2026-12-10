@@ -141,6 +141,15 @@ def check_release(player, scratch, version):
     original = check_release_projects(player, scratch, version, starter, demo)
     migrated = check_release_projects(player, scratch, version, migrated_starter, migrated_demo)
     assert original == migrated, (version, original, migrated)
+    upgraded = []
+    for source in (migrated_starter, migrated_demo):
+        output = scratch / f"v2-{source.name}"
+        command = (sys.executable, ROOT / "Tools/cnovels", "migrate-scene-model")
+        result = json.loads(run(*command, source, "--output", output))
+        assert result["ok"] and result["changed"] == result["scenes"], result
+        assert json.loads(run(*command, output))["changed"] == 0
+        upgraded.append(output)
+    assert check_release_projects(player, scratch, version, *upgraded) == original
     return original
 
 
@@ -168,6 +177,16 @@ def check_novel(player, scratch):
     continued = play(player, project, scratch, "--save", save, inputs=(*LOAD_SLOT, "activate:next"))
     continuation = expect("VisualNovelTest advance after loading", continued,
                           {**branch, "novelText": "На лестнице мы услышали, как за дверью впервые за вечер стих дождь."})
+    relative_slot = Path(".cnovels/PlaytestProfile/Saves/slot-1.json")
+    (project / relative_slot).parent.mkdir(parents=True)
+    shutil.copyfile(FIXTURES / "visual-novel-branch-slot.json", project / relative_slot)
+    output = scratch / "v2-visual-novel"
+    result = json.loads(run(sys.executable, ROOT / "Tools/cnovels", "migrate-scene-model", project, "--output", output))
+    assert result["ok"] and (output / relative_slot).read_bytes() == (project / relative_slot).read_bytes(), result
+    preview = scratch / "v2-novel-preview"
+    preview.mkdir()
+    copied_slot = play(player, output, scratch, "--preview", preview, inputs=LOAD_SLOT)
+    expect("VisualNovelTest loads migrated Playtest slot", copied_slot, restored)
     return played, restored, continuation
 
 

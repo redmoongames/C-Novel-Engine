@@ -5,6 +5,8 @@
 #include "Core/Crafting.hpp"
 #include "Core/QuestBook.hpp"
 #include "Core/Project.hpp"
+#include "Core/GameScreen.hpp"
+#include "Core/SceneAsset.hpp"
 #include "Core/Gameplay.hpp"
 #include "Core/GameplayModules.hpp"
 #include "Core/Interface.hpp"
@@ -58,18 +60,19 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     return nullptr;
 }
 
-void validateCanvasTarget(const Project& project,const Json& roots,const std::string& id) {
+void validateCanvasTarget(const Project& project,const Json& roots,const std::string& id,const GameScreen* screen) {
     const auto* target=findNode(roots,id);
     if (!target || sceneObjectType(*target)!="Interface" || !target->value("enabled",true))
         throw std::runtime_error("Unavailable scene Canvas "+id);
     const auto file=project.asset(target->at("asset"));
     if (file.extension()!=".ui" || uiDocument(file,UiRole::Rpg).version!=2)
         throw std::runtime_error("Expected a version 2 RPG Canvas: "+id);
+    if (screen && !screen->containsCanvas(id)) throw std::runtime_error("Canvas is missing from Game Screen: "+id);
 }
 
 void validateNodes(const Project& project, const Json& nodes, std::map<std::string,std::string>& ids, const ObjectMetadata& metadata,
                    const ItemCatalog& items,const Json& game,const Json& scene,std::string_view sceneId,Json& issues,bool parentEnabled,
-                   const Json* parent=nullptr,bool inMap=false,const Json* roots=nullptr) {
+                   const GameScreen* screen,const Json* parent=nullptr,bool inMap=false,const Json* roots=nullptr) {
     if (!nodes.is_array()) throw std::runtime_error("objects must be an array");
     if (!roots) roots=&nodes;
     for (const auto& node : nodes) {
@@ -178,7 +181,7 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
                         validateNovel(program,project,mode,game,scene,node.value("entry",std::string{}));
                         for (const auto& instruction:program.instructions) {
                             if (instruction.kind!=NovelInstruction::Kind::CanvasAction) continue;
-                            try { validateCanvasTarget(project,*roots,instruction.text); }
+                            try { validateCanvasTarget(project,*roots,instruction.text,screen); }
                             catch (const std::exception& error) { throw NovelSourceError(file,instruction.line,error.what()); }
                         }
                     } catch (const NovelSourceError& error) {
@@ -278,7 +281,7 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
                                 throw std::runtime_error(id+" references unavailable gameplay script "+action.target);
                         }
                         if (action.kind==Kind::OpenUi || action.kind==Kind::CloseUi || action.kind==Kind::ToggleUi)
-                            validateCanvasTarget(project,*roots,action.target);
+                            validateCanvasTarget(project,*roots,action.target,screen);
                         if (action.kind==Kind::SetState) {
                             const auto* target=findNode(*roots,action.target);
                             if (!target || !target->contains("states"))
@@ -331,7 +334,7 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
         }
         const bool childrenInMap=type=="Map2D" || type=="TopDownMechanic" || (inMap && type!="Interface");
         if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,
-                                                     sceneId,issues,enabled,&node,childrenInMap,roots);
+                                                     sceneId,issues,enabled,screen,&node,childrenInMap,roots);
     }
 }
 }
@@ -856,7 +859,8 @@ bool Project::validFolderName(const fs::path& folder) {
     return true;
 }
 
-Project Project::create(const fs::path& directory,const std::string& name,const fs::path& folder,const fs::path& starter) {
+Project Project::create(const fs::path& directory,const std::string& name,const fs::path& folder,const fs::path& starter,
+                        bool currentSceneFormat) {
     if (name.find_first_not_of(" \t\r\n")==std::string::npos || name.find_first_of("\r\n\t")!=std::string::npos)
         throw std::runtime_error("Enter a project name on one line");
     if (!validFolderName(folder)) throw std::runtime_error("Enter a valid project folder name");
@@ -874,6 +878,10 @@ Project Project::create(const fs::path& directory,const std::string& name,const 
         config["name"] = name;
         writeJson(manifest, config);
         auto project=open(manifest);
+        if (currentSceneFormat) for (const auto& [id,location]:config.at("scenes").items()) {
+            const auto path=project.scenePath(id);
+            writeJson(path,upgradeSceneAsset(readJson(path)));
+        }
         if (fs::exists(fs::symlink_status(target))) throw std::runtime_error("A file or project with that name already exists");
         fs::rename(staging, target);
         project.manifest=target/manifest.filename();
@@ -1050,6 +1058,7 @@ void loadSceneMapFiles(const Project& project,Json& scene,bool allowMissing) {
 
 Json Project::readScene(std::string_view id) const {
     auto scene=readJson(scenePath(id));
+    decodeSceneAsset(scene);
     loadSceneMapFiles(*this,scene);
     return scene;
 }
@@ -1114,7 +1123,7 @@ Json Project::validate() const {
         try {
             const auto scene = readScene(id);
             if (scene.contains("hudSafeArea")) hudInsets(scene.at("hudSafeArea"));
-            if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
+            if (scene.at("id") != id) throw std::runtime_error("Mismatched scene ID");
             validateSceneMusic(*this,readSceneMusic(scene));
             const auto weather=readWeather(scene);
             if (!weather.phases.empty()) {
@@ -1139,7 +1148,10 @@ Json Project::validate() const {
                                       {"field","backgroundMap"},{"message","Unavailable background map: "+backgroundMap}});
             }
             std::map<std::string,std::string> ids{{"scene","Scene"}};
-            validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),id,issues,true);
+            const auto screen=readGameScreen(scene);
+            if (screen) validateGameScreen(*this,scene,*screen);
+            validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),id,issues,true,
+                          screen?&*screen:nullptr);
         } catch (const std::exception& error) {
             issues.push_back({{"path", file}, {"scene",id}, {"message", error.what()}});
         }
@@ -1463,7 +1475,9 @@ void Document::save(const std::function<void(Json&)>& saveAssets) {
     auto serialized=data;
     if (saveAssets) saveAssets(serialized);
     if (!sceneDirty) return;
-    writeJson(path, serialized);
+    if (serialized.contains("objects") && serialized.value("schema",1)==sceneSchemaVersion)
+        serialized=encodeSceneAsset(std::move(serialized));
+    writeJson(path,serialized);
     disk_ = readText(path);
     saved_ = data;
 }

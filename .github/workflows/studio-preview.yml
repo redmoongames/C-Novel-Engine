@@ -2,6 +2,8 @@ name: Build Studio desktop previews
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['CMakeLists.txt', 'Src/**', 'Tests/**', 'Tools/**', 'Templates/**', '.github/workflows/studio-preview.yml']
   push:
     branches: [main]
     paths: ['.github/workflows/studio-preview.yml']
@@ -14,6 +16,12 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - uses: jurplel/install-qt-action@v4
         with:
           version: '6.8.3'
@@ -23,13 +31,15 @@ jobs:
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --triplet x64-windows "--x-install-root=$PWD/vcpkg_installed" sdl3 sdl3-ttf libxml2 freetype harfbuzz
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build Studio
+      - name: Build Studio and acceptance tests
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_INSTALLED_DIR=$PWD/vcpkg_installed"
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_INSTALLED_DIR=$PWD/vcpkg_installed"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --config Release --target cnovels_studio --parallel 4
+          cmake --build build --config Release --target cnovels_studio cnovels_prepare cne_qt_studio_tests --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check scene formats, Game Screen and Studio
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R 'cne_(compatibility_baseline|game_screen|qt_canvas_creation|runtime_transactions)$'
       - name: Package Windows preview
         shell: pwsh
         run: |
@@ -55,14 +65,22 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-wayland libsdl3-dev libsdl3-ttf-dev libxml2-dev libfreetype-dev libharfbuzz-dev ninja-build
-      - name: Build Studio
+      - name: Build Studio and acceptance tests
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-          cmake --build build --target cnovels_studio --parallel 4
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
+          cmake --build build --target cnovels_studio cnovels_prepare cne_qt_studio_tests --parallel 4
+      - name: Check scene formats, Game Screen and Studio
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_(compatibility_baseline|game_screen|qt_canvas_creation|runtime_transactions)$'
       - name: Package Linux preview
         shell: bash
         run: |

@@ -11,6 +11,7 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QToolButton>
+#include <QToolTip>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -36,8 +37,10 @@ QIcon toolIcon(const std::function<void(QPainter&)>& draw) {
 class ObjectReferenceField final : public QWidget {
 public:
     ObjectReferenceField(const QString& name,const QString& label,QString scene,QString current,
-                         std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent)
-        : QWidget(parent),scene_(std::move(scene)),current_(std::move(current)),choices_(std::move(choices)),change_(std::move(change)) {
+                         std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent,
+                         QString invalidDropHint)
+        : QWidget(parent),scene_(std::move(scene)),current_(std::move(current)),invalidDropHint_(std::move(invalidDropHint)),
+          choices_(std::move(choices)),change_(std::move(change)) {
         setAcceptDrops(true);
         auto* layout=new QHBoxLayout(this);
         layout->setContentsMargins(0,0,0,0);
@@ -57,6 +60,7 @@ public:
         pick->setObjectName(name+QStringLiteral(".pick"));
         pick->setToolTip(tr("Выбрать объект"));
         pick->setAccessibleName(pick->toolTip());
+        pick->setEnabled(!choices_.empty() || !current_.isEmpty());
         pick->setFixedWidth(27);
         pick->setIcon(toolIcon([](QPainter& painter){
             painter.drawEllipse(QPointF(8,8),5,5);
@@ -72,7 +76,12 @@ protected:
     void dragMoveEvent(QDragMoveEvent* event) override { acceptReference(*event); }
     void dropEvent(QDropEvent* event) override {
         const auto id=dropId(*event);
-        if (id.isEmpty()) { event->ignore(); return; }
+        if (id.isEmpty() || !choice(id)) {
+            if (!id.isEmpty() && !invalidDropHint_.isEmpty())
+                QToolTip::showText(mapToGlobal(event->position().toPoint()),invalidDropHint_,this);
+            event->ignore();
+            return;
+        }
         event->setDropAction(Qt::CopyAction);
         event->accept();
         if (id!=current_) change_(id);
@@ -90,11 +99,12 @@ private:
         QDataStream stream(bytes);
         QString scene,id;
         stream >> scene >> id;
-        return stream.status()==QDataStream::Ok && scene==scene_ && choice(id)?id:QString{};
+        return stream.status()==QDataStream::Ok && scene==scene_?id:QString{};
     }
 
     void acceptReference(QDropEvent& event) const {
-        if (dropId(event).isEmpty()) { event.ignore(); return; }
+        const auto id=dropId(event);
+        if (id.isEmpty() || (!choice(id) && invalidDropHint_.isEmpty())) { event.ignore(); return; }
         event.setDropAction(Qt::CopyAction);
         event.accept();
     }
@@ -151,7 +161,7 @@ private:
         if (dialog.exec()==QDialog::Accepted && selected!=current_) change_(selected);
     }
 
-    QString scene_,current_;
+    QString scene_,current_,invalidDropHint_;
     std::vector<ObjectReferenceChoice> choices_;
     std::function<void(const QString&)> change_;
 };
@@ -195,8 +205,8 @@ void setSceneObjectDrag(QMimeData& data,const QString& scene,const QString& id) 
 }
 
 QWidget* objectReferenceField(const QString& name,const QString& label,const QString& scene,const QString& current,
-    std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent) {
-    return new ObjectReferenceField(name,label,scene,current,std::move(choices),std::move(change),parent);
+    std::vector<ObjectReferenceChoice> choices,std::function<void(const QString&)> change,QWidget* parent,const QString& invalidDropHint) {
+    return new ObjectReferenceField(name,label,scene,current,std::move(choices),std::move(change),parent,invalidDropHint);
 }
 
 QIcon inspectorLockIcon(bool locked) {

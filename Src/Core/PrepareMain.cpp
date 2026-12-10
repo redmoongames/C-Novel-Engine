@@ -1,4 +1,5 @@
 #include "Core/ProjectPreparation.hpp"
+#include "Core/SceneAsset.hpp"
 
 #include <iostream>
 #include <string_view>
@@ -38,6 +39,22 @@ cn::Json inspectProject(const cn::Project& project,std::string_view selected,std
     return result;
 }
 
+cn::Json sceneMigration(const cn::Project& project) {
+    auto scenes=cn::Json::object();
+    auto issues=cn::Json::array();
+    for (const auto& [id,file]:project.data.at("scenes").items()) {
+        try {
+            const auto source=cn::readJson(project.scenePath(id));
+            if (source.at("id")!=id) throw std::runtime_error("Mismatched scene ID");
+            auto upgraded=cn::upgradeSceneAsset(source);
+            if (upgraded!=source) scenes[id]={{"path",file},{"data",std::move(upgraded)}};
+        } catch (const std::exception& error) {
+            issues.push_back({{"code","scene.migration"},{"path",file},{"scene",id},{"message",error.what()}});
+        }
+    }
+    return {{"ok",issues.empty()},{"scenes",std::move(scenes)},{"issues",std::move(issues)}};
+}
+
 }
 
 int main(int argc,char** argv) {
@@ -45,10 +62,19 @@ int main(int argc,char** argv) {
     try {
         if (argc<2) throw std::runtime_error("Usage: cnovels_prepare <project directory or manifest>");
         const std::string_view action(argv[1]);
-        if (action=="--init" && argc==5) {
+        if ((action=="--init" || action=="--init-current") && argc==5) {
             const auto directory=cn::fs::absolute(argumentPath(argv[2]));
-            const auto project=cn::Project::create(directory.parent_path(),argv[3],directory.filename(),argumentPath(argv[4]));
+            const auto project=cn::Project::create(directory.parent_path(),argv[3],directory.filename(),argumentPath(argv[4]),
+                                                   action=="--init-current");
             result={{"ok",true},{"project",project.root().string()},{"manifest",project.manifest.string()}};
+        } else if (action=="--scene-migration" && argc==3) {
+            result=sceneMigration(cn::Project::open(argumentPath(argv[2])));
+        } else if (action=="--decode-scene" && argc==3) {
+            auto scene=cn::readJson(argumentPath(argv[2]));
+            cn::decodeSceneAsset(scene);
+            result={{"ok",true},{"scene",std::move(scene)}};
+        } else if (action=="--encode-scene" && argc==2) {
+            result={{"ok",true},{"scene",cn::encodeSceneAsset(cn::Json::parse(std::cin))}};
         } else if (action=="--inspect" && argc==6) {
             result=inspectProject(cn::Project::open(argumentPath(argv[2])),argv[3],argv[4],std::string_view(argv[5])=="summary");
         } else if (argc==2) result=cn::prepareProject(cn::Project::open(argumentPath(action)));

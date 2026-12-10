@@ -15,6 +15,7 @@
     "convert-object": {"summary": "Convert furniture into an Object", "scene": true, "target": "furniture ID"},
     "set-snap-to-grid": {"summary": "Set object grid snapping", "scene": true, "target": "object ID", "data": "boolean"},
     "set-object-component": {"summary": "Replace or clear a whole component", "scene": true, "target": "object ID", "revision": "required", "data": {"component": "string", "value": "object or null"}},
+    "set-game-screen": {"summary": "Replace the scene Game Screen or restore inherited presentation", "scene": true, "revision": "required", "data": "object with layers, or null"},
     "set-field": {"summary": "Update one camera, movement or followObject field", "scene": true, "target": "object ID", "data": {"component": "string", "field": "string", "value": "field value"}},
     "set-variable": {"summary": "Set a scene variable default", "scene": true, "data": {"name": "string", "scope": "scene", "value": "boolean, integer or string"}},
     "set-interaction": {"summary": "Set object interaction actions", "scene": true, "target": "object ID", "data": {"field": "on_interaction or on_enter", "actions": "array"}},

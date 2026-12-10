@@ -82,7 +82,7 @@ struct Project {
     static Project open(const fs::path& path);
     static Project create(const fs::path& directory, const std::string& name, const fs::path& starter);
     static Project create(const fs::path& directory, const std::string& name, const fs::path& folder,
-                          const fs::path& starter);
+                          const fs::path& starter,bool currentSceneFormat=false);
     static bool validFolderName(const fs::path& folder);
     fs::path root() const { return manifest.parent_path(); }
     fs::path asset(const std::string& relative) const;

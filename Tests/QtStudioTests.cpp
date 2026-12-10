@@ -1413,6 +1413,45 @@ void canvasCreationWorkflow() {
     require(scanlines && scanlines->pitch==3. && camera->at("crtScanlines").at("thickness")==3. &&
             cn::Project::open(root).validate().empty(),
             "The scene must save the camera effect and fit its thickness to the new pitch");
+
+    tree->setCurrentItem(tree->topLevelItem(0));
+    auto* remove=inspector->widget()->findChild<QToolButton*>("gameScreenRemove.1");
+    require(remove && !savedScene.contains("gameScreen"),"The root inspector should show inherited Game Screen layers");
+    remove->click();
+    require(hierarchyItem(*tree,created),"Removing a screen layer must leave its Canvas in the hierarchy");
+    auto* canvasRow=hierarchyItem(*tree,created);
+    const auto index=tree->indexFromItem(canvasRow);
+    tree->scrollToItem(canvasRow);
+    const auto rowCenter=tree->visualItemRect(canvasRow).center();
+    QTest::mousePress(tree->viewport(),Qt::LeftButton,Qt::NoModifier,rowCenter);
+    require(tree->currentItem()==tree->topLevelItem(0),"Starting a reference drag must leave the Scene inspector visible");
+    auto* field=inspector->widget()->findChild<QLineEdit*>("gameScreenAdd");
+    require(field,"The screen must offer available cameras and Canvas objects");
+    auto* dropTarget=field->parentWidget();
+    std::unique_ptr<QMimeData> source(tree->model()->mimeData({index}));
+    const auto point=dropTarget->rect().center();
+#if QT_VERSION >= QT_VERSION_CHECK(6,12,0)
+    QDragEnterEvent enter(QPointF(point),Qt::CopyAction,source.get(),Qt::LeftButton,Qt::NoModifier);
+#else
+    QDragEnterEvent enter(point,Qt::CopyAction,source.get(),Qt::LeftButton,Qt::NoModifier);
+#endif
+    QApplication::sendEvent(dropTarget,&enter);
+    require(enter.isAccepted(),"A compatible Canvas must be accepted by the scene screen");
+    QDropEvent drop(point,Qt::CopyAction,source.get(),Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(dropTarget,&drop);
+    QTest::mouseRelease(tree->viewport(),Qt::LeftButton,Qt::NoModifier,QPoint(0,0));
+    require(drop.isAccepted(),"Dropping a Canvas must add a reference to the screen");
+    auto* moveUp=inspector->widget()->findChild<QToolButton*>("gameScreenUp.2");
+    require(moveUp && moveUp->isEnabled(),"Screen layers should support keyboard-accessible reordering");
+    moveUp->click();
+    tree->setFocus();
+    studio.findChild<QAction*>("undoScene")->trigger();
+    studio.findChild<QAction*>("redoScene")->trigger();
+    studio.findChild<QAction*>("saveScene")->trigger();
+    const auto screen=cn::readJson(sceneFile).at("gameScreen").at("layers");
+    require(screen.size()==3 && screen.at(0).at("object")==cameraId && screen.at(1).at("object")==created,
+            "The screen should save camera and Canvas references in the edited order");
+    require(cn::Project::open(root).validate().empty(),"The saved Game Screen must validate");
 }
 
 void deleteMapAfterFirstClick(const fs::path& starter) {

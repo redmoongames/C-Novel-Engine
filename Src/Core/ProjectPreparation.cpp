@@ -3,6 +3,8 @@
 #include "AI/LuaBehavior.hpp"
 #include "AI/LuaGameplayModule.hpp"
 #include "AI/LuaVm.hpp"
+#include "Core/GameScreen.hpp"
+#include "Core/Gameplay.hpp"
 #include "Core/GameplayModules.hpp"
 #include "Core/Novel.hpp"
 
@@ -86,6 +88,8 @@ private:
     std::set<std::string> files_;
     std::set<std::string> scanned_;
     std::set<std::pair<std::string,ScriptMode>> scripts_;
+    struct CanvasAction { std::string target,field; long line; };
+    std::map<std::string,std::vector<CanvasAction>,std::less<>> markupCanvasActions_;
     std::string source_;
     Json incoming_={{"assets",Json::object()},{"scenes",Json::object()}};
 
@@ -186,6 +190,10 @@ private:
                         if (action=="load_scene" || action=="new_game") {
                             sceneReference(target,{},{},{{"field",field},{"line",line}});
                         } else {
+                            const auto canvas=canvasAction(action);
+                            if (canvas && !target.empty() && target.find("{{")==target.npos &&
+                                !(action=="close_ui" && target=="self"))
+                                markupCanvasActions_[source_].push_back({std::string(target),std::string(field),line});
                             try { (void)resolveModuleAction(project_.data,action,target); }
                             catch (const std::exception& error) {
                                 issue("module.action_invalid",source_,error.what());
@@ -406,7 +414,15 @@ private:
                                string(scene,"backgroundSpawn"),{{"field","backgroundScene"}});
                 if (const auto map=string(scene,"defaultMap");!map.empty())
                     sceneReference(id,map,{},{{"field","defaultMap"}});
+                const auto& layers=member(member(scene,"gameScreen"),"layers");
+                if (layers.is_array()) for (std::size_t row=0;row<layers.size();++row) {
+                    const auto target=string(layers.at(row),"object");
+                    if (target.empty()) continue;
+                    incoming_["sceneObjects"][id][target].push_back({{"file",source_},{"field","gameScreen.layers"},{"index",row}});
+                }
                 sceneNodes(scene.at("objects"),id,scene.value("enabled",true));
+                if (!drafts_ && scene.value("enabled",true))
+                    if (const auto screen=readGameScreen(scene)) validateScreenMarkup(scene,*screen,id);
             } catch (const std::exception& error) {
                 const auto reported=std::ranges::any_of(issues_,[&](const Json& issue) {
                     return issue.value("scene",std::string{})==id;
@@ -414,6 +430,32 @@ private:
                 if (!reported) issue("scene.invalid",path,error.what());
             }
             source_=std::move(owner);
+        }
+    }
+
+    void validateScreenMarkup(const Json& scene,const GameScreen& screen,const std::string& id) {
+        const auto& nodes=scene.at("objects");
+        std::set<std::string,std::less<>> checked;
+        for (const auto& layer:screen.layers) {
+            if (layer.kind!=ScreenLayerKind::Canvas) continue;
+            const auto* node=findNode(nodes,layer.object);
+            if (!node || !node->value("enabled",true)) continue;
+            const auto path=string(*node,"asset");
+            const auto resolved=resolve(root_,path);
+            if (resolved.empty()) continue;
+            const auto relative=pathString(resolved.lexically_relative(root_));
+            if (!checked.insert(relative).second) continue;
+            const auto actions=markupCanvasActions_.find(relative);
+            if (actions==markupCanvasActions_.end()) continue;
+            for (const auto& action:actions->second) {
+                if (screen.containsCanvas(action.target)) continue;
+                issue("game_screen.canvas_missing",relative,"Canvas is missing from Game Screen: "+action.target);
+                auto& result=issues_.back();
+                result["scene"]=id;
+                result["object"]=layer.object;
+                result["field"]=action.field;
+                result["line"]=action.line;
+            }
         }
     }
 };

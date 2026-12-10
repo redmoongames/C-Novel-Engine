@@ -8,6 +8,7 @@
 #include "Studio/InspectorEditing.hpp"
 #include "Studio/MapPlacement.hpp"
 #include "Studio/SceneEditing.hpp"
+#include "Core/SceneAsset.hpp"
 
 namespace cn::studio {
 namespace {
@@ -59,6 +60,8 @@ Json add(const Project& project,Document& document,const Json& command) {
     node["id"]=id;
     node["name"]=name.empty()?type:name;
     node["type"]=type;
+    const bool versionTwo=document.data.at("schema")==sceneSchemaVersion;
+    if (versionTwo && options.contains("kind")) node["kind"]=options.at("kind");
     if (type=="VisualNovel" || type=="Interface") {
         if (parent!="scene") throw std::runtime_error("Canvas and VisualNovel belong at scene level");
         const auto asset=options.at("asset").get<std::string>();
@@ -71,7 +74,7 @@ Json add(const Project& project,Document& document,const Json& command) {
                 if (options.contains(key)) node[key]=options.at(key);
         } else uiDocument(path);
         node["asset"]=asset;
-    } else {
+    } else if (node.value("kind",std::string{})!=sceneObjectKindName(SceneObjectKind::SceneObject)) {
         node["x"]=0.;
         node["y"]=0.;
         if (map && parent!="scene") {
@@ -82,6 +85,7 @@ Json add(const Project& project,Document& document,const Json& command) {
             node["y"]=point.y;
         }
     }
+    if (versionTwo) encodeSceneAsset({{"schema",sceneSchemaVersion},{"objects",Json::array({node})}});
     document.change([&](Json& data) {
         auto& objects=data.at("objects");
         if (parent=="scene") objects.push_back(node);
@@ -147,6 +151,10 @@ Json ProjectEditSession::changeScene(const Project& project,Document& document,c
     const auto value=command.value("value",Json{});
     const auto id=command.value("node",std::string{});
     if (action=="add") return add(project,document,command);
+    if (action=="set-game-screen") {
+        editInspector(project,document,nullptr,{"scene"},{"gameScreen","",command.at("value")});
+        return Json::object();
+    }
     if (action=="set-variable") {
         auto reference=value;
         if (!reference.contains("scope")) reference["scope"]="scene";

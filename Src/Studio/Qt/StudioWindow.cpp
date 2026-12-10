@@ -1,6 +1,7 @@
 #include "Studio/Qt/GameView.hpp"
 #include "Studio/Qt/FrameProfiler.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
+#include "Core/SceneAsset.hpp"
 #include "Studio/Qt/StudioComponentFiles.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/MapPlacement.hpp"
@@ -334,6 +335,7 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     inspectorDock_->addWidget(inspector_);
     workspace_->registerTab("inspector",tr("Инспектор"),inspectorDock_,Workspace::TabType::Panel);
     inspector_->onAddSceneRoot=[this](bool canvas){ run([&]{ if (canvas) addCanvas(); else addTopDownMechanic(); }); };
+    inspector_->onSelectSceneObject=[this](const std::string& id){ selectObject(id); };
     inspector_->onShowSceneOrigin=[this]{
         if (!document_) return;
         const auto id=sceneId_;
@@ -932,7 +934,7 @@ void StudioWindow::createProject(const fs::path& directory,const std::string& na
     if (!fs::is_regular_file(starter/"project.cnproj")) throw std::runtime_error(tr("В сборке отсутствует шаблон Starter").toStdString());
     if (project_ && !confirmClose(documentTabs())) return;
     if (directory==projectsDirectory()) ensureProjectsDirectory(directory);
-    auto created=Project::create(directory,name,folder,starter);
+    auto created=Project::create(directory,name,folder,starter,true);
     unloadProject();
     loadProject(std::move(created),{});
 }
@@ -1241,6 +1243,7 @@ void StudioWindow::addObjectPrefab(const std::string& asset) {
 
 Document StudioWindow::readSceneDocument(const std::string& id,bool reportRecovery) {
     Document document(project_->scenePath(id),[this,&id](Json& scene){
+        decodeSceneAsset(scene);
         loadMapAssetDrafts(*project_,scene);
         const auto reference=mapReferencePath(id);
         if (fs::is_regular_file(reference)) scene["editorMapReferences"]=readJson(reference);
@@ -2091,6 +2094,17 @@ void StudioWindow::populateHierarchyAddMenu(QMenu& menu,const std::string& id,co
         return;
     }
     if (id=="scene") {
+        if (document_->data.at("schema")==sceneSchemaVersion) {
+            command(QStringLiteral("Scene Object"),"createSceneObject",[this]{
+                const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                document_->change([&](Json& data) {
+                    data.at("objects").push_back({{"id",id},{"name","Scene Object"},{"type","Object"},
+                                                 {"kind",sceneObjectKindName(SceneObjectKind::SceneObject)}});
+                });
+                refreshMap();
+                selectObject(id);
+            });
+        }
         command(QStringLiteral("Top Down Mechanic"),"createTopDownMechanic",[this]{ addTopDownMechanic(); });
         command(QStringLiteral("Canvas"),"createSceneCanvas",[this]{ addCanvas(); });
         command(tr("Visual Novel…"),"createSceneNovel",[this]{ addVisualNovel(); });
@@ -2152,7 +2166,8 @@ void StudioWindow::populateHierarchyAddMenu(QMenu& menu,const std::string& id,co
         const auto preset=[&](const QString& name,const char* key,Json components){
             command(name,key,[this,name,components]{ addSceneNode("Object",name.toStdString(),components,true); });
         };
-        preset(tr("Object"),"createMapObject",Json::object());
+        preset(document_->data.at("schema")==sceneSchemaVersion?QStringLiteral("World Object"):tr("Object"),
+               "createMapObject",Json::object());
         command(tr("Папка"),"createMapFolder",[this]{ addSceneNode("Group",tr("Папка").toStdString(),Json::object(),true); });
         preset(tr("Камера"),"createMapCamera",{{"camera",{{"width",480},{"height",270}}},
                                              {"followObject",Json::object()}});
@@ -3196,7 +3211,7 @@ void StudioWindow::saveProjectDocuments(std::set<std::string,std::less<>> scenes
         saveSceneAssets(serialized,collectJson,&document.savedData());
         auto revision=document.baseRevision();
         if (saveMapReferences(scene,serialized,document,collectJson)) {
-            collectJson(document.path,serialized);
+            collectJson(document.path,encodeSceneAsset(std::move(serialized)));
             revision=transaction.writes.at(fs::weakly_canonical(document.path));
         }
         pending.scenes.emplace(scene,PendingProjectSave::Revision{std::move(revision),document.data});
@@ -3229,6 +3244,7 @@ void StudioWindow::finishPendingProjectSave() {
         auto& document=documents_.at(id).document;
         if (document.data==revision.snapshot) {
             auto saved=Json::parse(revision.disk);
+            decodeSceneAsset(saved);
             loadMapAssetDrafts(*project_,saved);
             if (saved!=document.data) {
                 document.rebaseCurrent(saved);

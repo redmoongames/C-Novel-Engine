@@ -53,7 +53,9 @@ void validateCombatComponents(const Project& project,const Json& object) {
     for (const auto key : combatComponents) {
         const auto part=object.find(key);
         if (part==object.end()) continue;
-        if (object.value("type",std::string{})!="Object" || !part->is_object())
+        const auto gameplayOnSceneObject=key=="script" && part->is_object() && object.contains("kind") &&
+            scriptMode(*part)==ScriptMode::Gameplay;
+        if (!part->is_object() || (object.value("type",std::string{})!="Object" && !gameplayOnSceneObject))
             throw std::runtime_error("Combat components belong to Object: "+std::string(key));
         part->value("enabled",true);
         if (key=="script") {

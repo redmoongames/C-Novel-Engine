@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Interface.hpp"
+#include "Core/GameScreen.hpp"
 #include "Core/Novel.hpp"
 #include "Core/Inventory.hpp"
 
@@ -96,7 +97,10 @@ public:
     ~ResponsiveUi();
 
     void open(std::string id,const UiDocument& document,bool takeFocus=false);
+    void setViewport(const std::string& id,ScreenViewport viewport);
+    void setCameraLayer(const std::string& id,int order,ScreenViewport viewport,SDL_Texture* texture);
     void setModal(const std::string& id,bool modal);
+    void focusHighestModal();
     void close(const std::string& id);
     void clear();
     bool empty() const;

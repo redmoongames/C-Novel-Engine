@@ -1,4 +1,5 @@
 #include "Studio/Qt/StudioComponentFiles.hpp"
+#include "Core/SceneAsset.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Studio/HierarchyEditing.hpp"
@@ -210,7 +211,7 @@ void StudioWindow::storeComponentAs(std::string selection) {
     } else {
         auto data=document_->data;
         saveSceneAssets(data,writeJson,&document_->savedData());
-        writeJson(file,data);
+        writeJson(file,encodeSceneAsset(data));
         updateSceneFile(sceneId_,relative);
         loadMapAssetDrafts(*project_,data);
         document_->rebaseCurrent(std::move(data));
@@ -252,7 +253,9 @@ void StudioWindow::importComponentFile(const fs::path& source) {
         for (const auto& [id,file]:project_->data.at("scenes").items())
             if (fs::weakly_canonical(project_->asset(file.get<std::string>()))==fs::weakly_canonical(source)) { openScene(id); return; }
         auto scene=readJson(source);
-        if (scene.value("schema",0)!=1 || !scene.at("objects").is_array()) throw std::runtime_error("Неверный формат сцены");
+        auto decoded=scene;
+        decodeSceneAsset(decoded);
+        if (!decoded.at("objects").is_array()) throw std::runtime_error("Неверный формат сцены");
         const auto base=scene.at("id").get<std::string>();
         if (base.empty()) throw std::runtime_error("У сцены отсутствует ID");
         auto id=base;
