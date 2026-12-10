@@ -2,8 +2,6 @@
 #include "Core/GameplayModules.hpp"
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <deque>
 #include <stdexcept>
 #include <utility>
@@ -225,11 +223,9 @@ private:
         if (t.size()==textIndex+1) return;
         if (t.size()!=textIndex+3 || !is(t[textIndex+1],"for") || t.back().quoted)
             fail(line,"Expected 'for' followed by the number of seconds");
-        const auto& seconds=t.back().text;
-        const auto end=seconds.data()+seconds.size();
-        const auto value=std::from_chars(seconds.data(),end,command.seconds);
-        if (value.ec!=std::errc{} || value.ptr!=end || !std::isfinite(command.seconds) ||
-            command.seconds<=0.f || command.seconds>120.f) fail(line,"Line duration must be in (0, 120] seconds");
+        const auto seconds=parseDecimalFloat(t.back().text);
+        if (!seconds || *seconds<=0.f || *seconds>120.f) fail(line,"Line duration must be in (0, 120] seconds");
+        command.seconds=*seconds;
     }
 
     void condition(const Line& line) {
@@ -313,16 +309,65 @@ std::size_t NovelProgram::entry(std::string_view label) const {
     return it->second;
 }
 
-NovelProgram compileNovel(std::string_view source,const fs::path& file) {
+namespace {
+
+constexpr std::uint64_t novelHashSeed=14695981039346656037ull;
+
+void hashNovelBytes(std::uint64_t& hash,std::string_view bytes) {
+    for (unsigned char byte:bytes) hash=(hash^byte)*1099511628211ull;
+}
+
+NovelProgram parseNovel(std::string_view source,const fs::path& file) {
     auto program=Compiler(source,file).compile();
-    // Keep saved instruction addresses tied to the same script across Player processes.
-    program.revision=14695981039346656037ull;
-    for (unsigned char byte:source) program.revision=(program.revision^byte)*1099511628211ull;
+    program.revision=novelHashSeed;
+    hashNovelBytes(program.revision,source);
+
+    // Older slots hashed the file bytes. Match either newline convention after a checkout or copy.
+    auto& [lf,crlf]=program.lineEndingRevisions;
+    lf=crlf=novelHashSeed;
+    for (auto newline=source.find('\n');newline!=source.npos;newline=source.find('\n')) {
+        auto line=source.substr(0,newline);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        hashNovelBytes(lf,line);
+        hashNovelBytes(lf,"\n");
+        hashNovelBytes(crlf,line);
+        hashNovelBytes(crlf,"\r\n");
+        source.remove_prefix(newline+1);
+    }
+    hashNovelBytes(lf,source);
+    hashNovelBytes(crlf,source);
+    return program;
+}
+
+std::uint64_t novelSaveCompatibility(const NovelProgram& program) {
+    // Slots store instruction offsets and stage state. Source positions and spoken text
+    // can change while those offsets and the instructions' effects stay the same.
+    auto hash=novelHashSeed;
+    const auto append=[&](const Json& value) {
+        hashNovelBytes(hash,value.dump());
+        hashNovelBytes(hash,"\n");
+    };
+    append(Json::array({program.labels,program.entries}));
+    for (const auto& command:program.instructions) {
+        auto options=Json::array();
+        for (const auto& option:command.options) options.push_back(Json::array({option.text,option.target}));
+        append(Json::array({static_cast<int>(command.kind),command.name,
+            command.kind==Kind::Say?std::string{}:command.text,static_cast<int>(command.variable.scope),
+            command.variable.name,command.value,command.target,command.seconds,std::move(options)}));
+    }
+    return hash;
+}
+
+}
+
+NovelProgram compileNovel(std::string_view source,const fs::path& file) {
+    auto program=parseNovel(source,file);
+    program.saveCompatibility=novelSaveCompatibility(program);
     return program;
 }
 
 NovelProgram compileProjectNovel(std::string_view source,const fs::path& file,const Json& manifest) {
-    auto program=compileNovel(source,file);
+    auto program=parseNovel(source,file);
     for (auto& command:program.instructions) {
         if (command.kind!=Kind::ModuleAction) continue;
         if (canvasAction(command.name)) {
@@ -341,6 +386,7 @@ NovelProgram compileProjectNovel(std::string_view source,const fs::path& file,co
             error(file,command.line,failure.what());
         }
     }
+    program.saveCompatibility=novelSaveCompatibility(program);
     return program;
 }
 
@@ -391,13 +437,19 @@ NovelSession::NovelSession(const NovelProgram& program,std::string_view entry):c
 Json NovelSession::snapshot(const NovelProgram& program) const {
     if (frame_.wait!=NovelFrame::Wait::Line && frame_.wait!=NovelFrame::Wait::Choice)
         throw std::runtime_error("The novel is not waiting at a line or choice");
-    return {{"version",1},{"revision",program.revision},{"cursor",cursor_},{"returns",returns_},
+    return {{"version",1},{"revision",program.revision},{"compatibility",program.saveCompatibility},
+            {"cursor",cursor_},{"returns",returns_},
             {"background",frame_.background},{"portrait",frame_.portrait},{"voice",frame_.voice},
             {"sprites",frame_.sprites},{"actors",frame_.actors}};
 }
 
 NovelSession NovelSession::restore(const NovelProgram& program,const Json& snapshot) {
-    if (snapshot.at("version")!=1 || snapshot.at("revision")!=program.revision)
+    const auto compatibility=snapshot.find("compatibility");
+    const bool revisionMatches=compatibility==snapshot.end()?
+        snapshot.at("revision")==program.revision || std::ranges::any_of(program.lineEndingRevisions,[&](auto hash) {
+            return snapshot.at("revision")==hash;
+        }):*compatibility==program.saveCompatibility;
+    if (snapshot.at("version")!=1 || !revisionMatches)
         throw std::runtime_error("The save uses a different revision of the novel");
     const auto address=[&](const Json& value) {
         if (!value.is_number_integer() || value<1 || value>program.instructions.size())

@@ -100,6 +100,45 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
     write(manifest_path, manifest)
     assert "Achievements" in command("steam", ok=False)["error"]
     install_package(project, "Achievements")
+    # One world scene uses the three package families through their normal runtime paths.
+    assert (project / "Assets/Asset-Store/C-Novel/Visual-Novel/package.json").is_file()
+    for package in ("Inventory", "Container-World", "Construction"):
+        install_package(project, package)
+    manifest["scenes"]["field"] = "Assets/Scenes/field.scene"
+    manifest["containers"] = {"bag": {"capacity": 4}}
+    write(manifest_path, manifest)
+    dialogue = "Assets/Novels/field.novel"
+    (project / dialogue).write_text(
+        'label start:\n    action achievement.unlock "novel"\n    "The settlement is safe."\n    return\n',
+        encoding="utf-8")
+    package_root = "Assets/Asset-Store/C-Novel"
+    write(project / manifest["scenes"]["field"], {
+        "schema": 1, "id": "field", "objects": [
+            {"id": "map", "type": "Map2D", "tileGrid": {"width": 24, "height": 16, "tilewidth": 16, "tileheight": 16},
+             "children": [
+                 {"id": "hero", "type": "Object", "x": 72, "y": 64, "player": {}, "movement": {},
+                  "container": {"target": "bag"}},
+                 {"id": "chest", "type": "Object", "x": 60, "y": 64, "containerWorld": {"reach": 26},
+                  "container": {"capacity": 2, "initialSlots": [{"item": "cne.inventory.token", "count": 1}]}},
+                 {"id": "zone", "type": "Object", "x": 96, "y": 48,
+                  "buildZone": {"width": 96, "height": 64, "grid": 16,
+                                "blueprints": [f"{package_root}/Construction/garden-bench.blueprint"]}},
+                 {"id": "desk", "type": "Object", "x": 71, "y": 77, "buildDesk": {"zone": "zone"}},
+                 {"id": "warden", "type": "Interaction2D", "x": 84, "y": 64, "reach": 26, "placeholder": False,
+                  "on_interaction": [{"type": "start_novel", "target": "field-dialogue"}]},
+             ]},
+            {"id": "field-dialogue", "type": "VisualNovel", "mode": "modal", "asset": dialogue,
+             "packageComponent": "visualNovel"},
+        ]})
+    prepared = subprocess.run([preparer, project], capture_output=True, text=True, timeout=12, check=True)
+    found = json.loads(prepared.stdout)["files"]
+    required = {f"{package_root}/{package}/package.json"
+                for package in ("Visual-Novel", "Container-World", "Construction")}
+    required.update({dialogue, f"{package_root}/Construction/garden-bench.blueprint",
+                     f"{package_root}/Container-World/transfer.ui"})
+    assert required.issubset(found), required.difference(found)
+    assert play("--scene", "field", "--interact", "warden")["earned_novel"]
+
     command("validate")
     manifest["steam"].pop("achievements")
     for name in achievements:

@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "id": "cne.inventory.token",
+  "name": "Жетон",
+  "description": "Пример предмета для контейнеров и рецептов.",
+  "icon": "token.png",
+  "worldSprite": "token.png",
+  "stackLimit": 64,
+  "tags": ["currency"]
+}

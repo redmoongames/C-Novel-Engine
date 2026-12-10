@@ -35,7 +35,8 @@ private:
     std::unique_ptr<SDL_AudioStream, decltype(&SDL_DestroyAudioStream)> stream_{nullptr, SDL_DestroyAudioStream};
     MIX_Track* track_ = nullptr;
     float gain_ = 1.f;
-    std::jthread decoder_;
+    std::atomic<bool> stopDecoder_{false};
+    std::thread decoder_;
 };
 
 class AudioMixer {

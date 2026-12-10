@@ -1,6 +1,8 @@
 #include "Core/Combat.hpp"
 #include "Core/Inventory.hpp"
 #include "Core/ItemContainers.hpp"
+#include "Core/Production.hpp"
+#include "Core/Construction.hpp"
 #include "Core/GameClock.hpp"
 #include "Core/Crafting.hpp"
 #include "Core/QuestBook.hpp"
@@ -25,8 +27,10 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iterator>
+#include <locale>
 #include <map>
 #include <optional>
 #include <set>
@@ -68,7 +72,7 @@ template <class NodeArray>
 auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     if (!nodes.is_array()) return nullptr;
     for (auto& node : nodes) {
-        if (node.at("id") == id) return &node;
+        if (jsonStringEquals(node.at("id"),id)) return &node;
         if (node.contains("children"))
             if (auto* child = findIn(node.at("children"), id)) return child;
     }
@@ -275,7 +279,10 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
             }
         }
         if (node.at("type")=="Object" && node.contains("sprite")) {
-            const auto file=node.at("sprite").value("asset",std::string{});
+            const auto& sprite=node.at("sprite");
+            if (spriteAnchorAtPosition(sprite) && (type=="Player" || node.contains("health")))
+                throw std::runtime_error(id+" sprite anchor mode is for map objects");
+            const auto file=sprite.value("asset",std::string{});
             if (!file.empty() && !fs::is_regular_file(project.asset(file)))
                 throw std::runtime_error(id + " references missing Sprite asset");
         }
@@ -283,6 +290,9 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
         if (node.contains("animation")) readSpriteAnimation(project,node);
         validateCombatComponents(project,node);
         if (node.contains("itemPickup")) readItemPickup(node,items);
+        if (!inMap && (node.contains("itemWorld") || node.contains("inventoryMagnet") || node.contains("carry") ||
+                       node.contains("resourceNode") || node.contains("craftStation") || node.contains("buildZone") || node.contains("buildDesk")))
+            throw std::runtime_error(id+" requires a map for its world gameplay component");
         if (node.contains("spawner")) {
             const auto prefab=node.at("spawner").value("asset",std::string{});
             if (!prefab.empty()) combatPrefab(project,prefab);
@@ -358,6 +368,15 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
                                                      sceneId,issues,enabled,screen,&node,childrenInMap,roots);
     }
 }
+}
+
+std::optional<float> parseDecimalFloat(std::string_view text) {
+    if (text.empty() || text.front()=='+') return std::nullopt;
+    std::istringstream input{std::string(text)};
+    input.imbue(std::locale::classic());
+    float value=0.f;
+    if (!(input>>std::noskipws>>value) || !input.eof() || !std::isfinite(value)) return std::nullopt;
+    return value;
 }
 
 std::string readText(const fs::path& path) {
@@ -698,7 +717,7 @@ const Json* topDownMechanic(const Json& nodes,std::string_view id) {
 bool isMechanicMap(const Json& nodes,std::string_view id) {
     const auto* mechanic=topDownMechanic(nodes,id);
     const auto* map=mechanic?mechanicMember(*mechanic,"Map2D"):nullptr;
-    return map && map->at("id")==Json(id);
+    return map && jsonStringEquals(map->at("id"),id);
 }
 
 const Json& mapItemRoot(const Json& nodes,const Json& map) {
@@ -711,7 +730,7 @@ const Json* sceneOwner(const Json& nodes,std::string_view id) {
     const auto locate=[&](auto& self,const Json& children,const Json* owner)->std::pair<bool,const Json*> {
         for (const auto& node : children) {
             const auto* root=sceneObjectType(node)=="TopDownMechanic"?mechanicMember(node,"Map2D"):sceneRoot(node)?&node:owner;
-            if (node.at("id")==id) return {true,root};
+            if (jsonStringEquals(node.at("id"),id)) return {true,root};
             if (node.contains("children")) {
                 const auto result=self(self,node.at("children"),root);
                 if (result.first) return result;
@@ -1097,11 +1116,13 @@ Json Project::validate() const {
         if (paths.size()>1)
             issues.push_back({{"code","asset.duplicate_id"},{"severity","error"},{"path",paths.front()},
                               {"related",paths},{"message","Ambiguous Map 2D asset ID: "+id}});
+    std::optional<ContainerCatalog> containers;
+    std::optional<CraftingCatalog> crafting;
     try {
         validateGameplayModules(data);
-        const auto containers=readContainerCatalog(*this);
-        readCraftingCatalog(data,containers);
-        readQuestCatalog(data,containers);
+        containers=readContainerCatalog(*this);
+        crafting=readCraftingCatalog(data,*containers);
+        readQuestCatalog(data,*containers);
         (void)GameClock(data);
     } catch (const std::exception& error) {
         issues.push_back({{"code","module.invalid"},{"severity","error"},{"path",manifest.filename().generic_string()},
@@ -1152,6 +1173,37 @@ Json Project::validate() const {
             const auto scene = readScene(id);
             if (scene.contains("hudSafeArea")) hudInsets(scene.at("hudSafeArea"));
             if (scene.at("id") != id) throw std::runtime_error("Mismatched scene ID");
+            if (containers) addSceneContainers(*this,scene,*containers);
+            if (containers && crafting) {
+                const auto game=variableDefaults(data);
+                const auto production=[&](auto& self,const Json& nodes)->void {
+                    for (const auto& node:nodes) {
+                        try {
+                            validateProductionComponents(node,*containers,*crafting,game);
+                            if (node.contains("buildZone") || node.contains("buildDesk"))
+                                requireConstructionPackage(*this);
+                            if (node.contains("buildZone")) {
+                                const auto zone=readBuildZone(node,*containers);
+                                for (const auto& path:zone.blueprints)
+                                    validateZoneBlueprint(zone,readBlueprint(*this,path,*containers,*crafting));
+                            }
+                            if (node.contains("buildDesk")) {
+                                const auto desk=readBuildDesk(node);
+                                const auto* zone=findNode(scene.at("objects"),desk.zone);
+                                const auto& object=node.at("id").get_ref<const std::string&>();
+                                if (!zone || !zone->contains("buildZone") ||
+                                    sceneOwner(scene.at("objects"),object)!=sceneOwner(scene.at("objects"),desk.zone))
+                                    throw std::runtime_error("Build Desk needs a Build Zone on the same map: "+desk.zone);
+                            }
+                        }
+                        catch (const std::exception& error) {
+                            throw std::runtime_error(node.value("id",std::string{})+": "+error.what());
+                        }
+                        if (node.contains("children")) self(self,node.at("children"));
+                    }
+                };
+                production(production,scene.at("objects"));
+            }
             validateSceneMusic(*this,readSceneMusic(scene));
             const auto weather=readWeather(scene);
             if (!weather.phases.empty()) {

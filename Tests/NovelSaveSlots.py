@@ -144,6 +144,7 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
 
     old_slot = json.loads((slots / "slot-2.json").read_text(encoding="utf-8"))
     del old_slot["novelHistory"]
+    del old_slot["novel"]["session"]["compatibility"]
     (slots / "slot-3.json").write_text(json.dumps(old_slot), encoding="utf-8")
     old = run(button("load-game"), button("slot-3"))
     assert old["novelText"] == branch["novelText"] and len(old["novelHistory"]) == 1, old
@@ -151,6 +152,15 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
     (slots / "slot-3.json").write_text("{ broken", encoding="utf-8")
     broken = run(*start, "key:Escape", button("load-game"), button("slot-3"), "key:Escape", "key:Escape")
     assert broken["novelChoices"] == waiting["novelChoices"] and not broken["pauseMenuOpen"], broken
+    patched = 'Выйдем. Объяснишь мне по дороге.'
+    story.write_text("# Copy edit\n" + story.read_text(encoding="utf-8").replace(
+        'Пойдём. Расскажешь мне по дороге.', patched), encoding="utf-8")
+    resumed_with_edit = run(button("load-game"), button("slot-2"), language="ru")
+    assert resumed_with_edit["novelText"] == patched and resumed_with_edit["sceneVariables"]["lamp_changed"], resumed_with_edit
+    assert resumed_with_edit["novelHistory"] == branch["novelHistory"], resumed_with_edit
     story.write_text(original, encoding="utf-8")
+    slot = slots / "slot-2.json"
+    before_failed_restore = slot.read_bytes()
     stale = run(button("load-game"), button("slot-2"))
     assert stale["scene"] == "menu" and stale["menu"] == "load" and stale["menuNotice"], stale
+    assert slot.read_bytes() == before_failed_restore

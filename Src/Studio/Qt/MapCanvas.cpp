@@ -184,6 +184,12 @@ void MapCanvas::showCombatGuides(bool visible) {
     update();
 }
 
+void MapCanvas::showMapGeometry(bool visible) {
+    mapGeometryVisible_=visible;
+    frameDirty_=true;
+    update();
+}
+
 void MapCanvas::setCombatPreview(const Json& combat) {
     if (combat.is_null() && actorRoutes_.empty()) return;
     actorRoutes_.clear();
@@ -298,6 +304,7 @@ void MapCanvas::renderMap() {
         break;
     }
     mapRenderer_->draw(renderer,frame,view,frame.spawn,frame.playerFacing);
+    if (mapGeometryVisible_) drawMapGeometry(renderer,frame,view,frame.spawn,frame.authoredInteractionAreas);
     SDL_RenderPresent(renderer);
     frameDirty_=false;
 }

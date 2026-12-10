@@ -79,6 +79,7 @@ struct MapSprite {
     SDL_FPoint rotationCenter{};
     bool flipY=false;
     int sortingLayer=0,sortingOrder=0;
+    std::optional<SDL_Color> fallback;
 };
 
 struct MapDoor {
@@ -121,6 +122,10 @@ struct MapFurniture {
     SDL_FRect artwork, footprint;
     std::string surface;
     FurnitureKind kind=FurnitureKind::FloorObject;
+    std::optional<SDL_FPoint> spriteAnchor;
+
+    SDL_FPoint feet() const;
+    void translate(SDL_FPoint delta);
 };
 
 struct MapProp {
@@ -139,6 +144,11 @@ struct MapPlaceholder {
     SDL_FRect bounds;
     int layer;
     std::string objectId;
+};
+
+struct MapInteractionArea {
+    SDL_FRect bounds;
+    float reach=0.f;
 };
 
 struct Map2D {
@@ -172,6 +182,7 @@ struct Map2D {
     std::vector<MapPlaceholder> placeholders;
     std::vector<MapDoor> doors;
     std::vector<MapObstacle> conditionalObstacles;
+    std::vector<MapInteractionArea> authoredInteractionAreas;
     std::unordered_set<std::uint32_t> unlitWallTiles;
     std::map<int,bool> wallComponents;
     std::vector<WallLightReceiver> wallReceivers;
@@ -193,12 +204,14 @@ MapLight readObjectLight(const Json& object);
 void applyLightConditions(Map2D& map, const Json& game, const Json& scene,std::string_view phase={});
 bool combatSafeAt(const Map2D& map,SDL_FPoint position);
 SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
+SDL_FRect mapInteractionBounds(const Map2D& map,const Json& node);
 MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);
 bool canWalk(const Map2D& map, SDL_FRect body);
 MapPropArtwork readMapProp(const Project& project,const Map2D& map,const Json& object);
 std::vector<MapSprite> previewObjectState(const Project& project,const Json& node,std::string_view state,int tileSize);
 void addMapProp(Map2D& map,const std::string& id,SDL_FPoint position,MapPropArtwork artwork);
 void moveMapProp(Map2D& map,const std::string& id,SDL_FPoint position);
+void removeMapProp(Map2D& map,const std::string& id);
 float cameraOffset(float center, float frame, float world);
 SDL_FPoint cameraTargetPosition(const Map2D& map,const Json& object);
 
@@ -220,6 +233,9 @@ struct MapViewport {
     float referenceOpacity=1.f;
     bool showTiles=true;
 };
+
+void drawMapGeometry(SDL_Renderer* renderer,const Map2D& map,const MapViewport& view,SDL_FPoint player,
+                     std::span<const MapInteractionArea> interactions);
 
 class MapRenderer {
 public:

@@ -45,7 +45,7 @@ AudioMixer::~AudioMixer() {
 }
 
 AudioVoice::~AudioVoice() {
-    decoder_.request_stop();
+    stopDecoder_.store(true,std::memory_order_relaxed);
     if (decoder_.joinable()) decoder_.join();
 #ifdef CNE_SDL_MIXER_PROTOTYPE
     if (track_) MIX_DestroyTrack(track_);
@@ -199,8 +199,8 @@ std::unique_ptr<AudioVoice> AudioMixer::streamMusic(const std::filesystem::path&
     for (int batch=0;batch<32 && SDL_GetAudioStreamQueued(voice->stream_.get())<queueLimit;++batch)
         if (!refill(*voice)) return {};
     if (!startTrack(*voice,paused)) return {};
-    voice->decoder_=std::jthread([target=voice.get(),pump=std::move(refill),queueLimit](std::stop_token stop) mutable {
-        while (!stop.stop_requested()) {
+    voice->decoder_=std::thread([target=voice.get(),pump=std::move(refill),queueLimit]() mutable {
+        while (!target->stopDecoder_.load(std::memory_order_relaxed)) {
             const auto queued=SDL_GetAudioStreamQueued(target->stream_.get());
             if (queued<0) break;
             if (queued<queueLimit) {

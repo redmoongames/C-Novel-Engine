@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "publisher": "C-Novel",
+  "id": "Inventory",
+  "version": "0.1.0",
+  "title": "Inventory · Item Assets",
+  "description": "Пример ассета Item для контейнеров, наград и рецептов C-Novel.",
+  "license": "Unlicense",
+  "itemCount": 1,
+  "preview": "token.png"
+}

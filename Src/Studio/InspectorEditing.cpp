@@ -1,3 +1,4 @@
+#include "Core/Production.hpp"
 #include "Core/Combat.hpp"
 #include "Core/GameScreen.hpp"
 #include "Studio/InspectorEditing.hpp"
@@ -76,7 +77,7 @@ void validateSpritePlacement(const Project& project,Json& node,const Json& scene
 }
 
 void setProperty(Json& node,const InspectorEdit& edit) {
-    if (edit.value.is_null() && (edit.field=="enabledWhen" || edit.field=="openWhen"))
+    if (edit.value.is_null() && (edit.field=="enabledWhen" || edit.field=="openWhen" || edit.field=="colliderBounds"))
         node.erase(edit.field);
     else node[edit.field]=edit.value;
 }
@@ -130,6 +131,23 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
     if (edit.section=="component") {
         if (ids.size()!=1) throw std::runtime_error("Выберите один объект");
         setObjectComponent(project,document,ids.front(),edit.field,edit.value);
+        return;
+    }
+    if (edit.section=="container" || edit.section=="containerWorld" || edit.section=="itemWorld" ||
+        edit.section=="inventoryMagnet" || edit.section=="carry" ||
+        edit.section=="resourceNode" || edit.section=="craftStation" || edit.section=="buildZone" || edit.section=="buildDesk") {
+        if (ids.size()!=1) throw std::runtime_error("Выберите один объект");
+        const auto* node=findNode(document.data.at("objects"),ids.front());
+        if (!node) throw std::runtime_error("Объект исчез из открытой сцены");
+        auto settings=node->at(edit.section);
+        if (edit.field=="capacity" || edit.field=="stackLimit" || edit.field=="count" || edit.field=="quality" ||
+            edit.field=="hits" || edit.field=="energy" || edit.field=="workTicks") settings[edit.field]=edit.value.get<int>();
+        else if (edit.section=="container" && edit.field=="target" && edit.value=="") {
+            settings["target"]="";
+            if (!settings.contains("capacity")) settings["capacity"]=8;
+        }
+        else settings[edit.field]=edit.value;
+        setObjectComponent(project,document,ids.front(),edit.section,settings);
         return;
     }
     if (pathField(edit.field)) checkAsset(project,edit.value);

@@ -147,13 +147,14 @@ private:
     void showAssetMenu(const QPoint& point);
     std::optional<QString> askAssetName(const QString& title,const QString& label,const QString& initial);
     void createAssetFolder(const fs::path& directory);
-    enum class AssetFileType { Map, Ui };
+    enum class AssetFileType { Map, Ui, Item };
     void createAssetFile(const fs::path& directory,AssetFileType type);
     void renameAsset(const fs::path& path);
     void deleteAssets(std::vector<fs::path> paths);
     void focusAssets();
     void assetFilesChanged();
     bool openAssetInEditor(const fs::path& file);
+    void editItemAsset(const fs::path& file);
     void showAssetInFileBrowser(const fs::path& file);
     void addFurniture(const std::string& asset);
     void addTileset(const std::string& asset);
@@ -361,6 +362,7 @@ private:
     std::unique_ptr<QTemporaryDir> preview_;
     QTimer previewStopTimer_, combatPreviewTimer_;
     QAction* combatGuides_=nullptr;
+    QAction* mapGeometry_=nullptr;
     QAction* projectAudio_=nullptr;
     fs::path previewStatePath_;
     fs::file_time_type previewStateStamp_{};

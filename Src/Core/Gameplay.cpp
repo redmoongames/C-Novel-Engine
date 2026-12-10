@@ -124,6 +124,14 @@ std::optional<VariableRef> objectStateVariable(const Json& node) {
     return std::nullopt;
 }
 
+bool spriteAnchorAtPosition(const Json& sprite) {
+    if (!sprite.value("anchorAtPosition",false)) return false;
+    for (const auto* field:{"anchorX","anchorY","offsetX","offsetY"})
+        if (sprite.contains(field) && (!sprite.at(field).is_number() || !std::isfinite(sprite.at(field).get<float>())))
+            throw std::runtime_error(std::string("Sprite ")+field+" must be a finite number");
+    return true;
+}
+
 std::string readInitialObjectState(const Json& node,const Json* game,const Json* scene) {
     const auto& states=node.at("states");
     if (node.at("type")!="Object" || hasCameraComponent(node) || node.contains("player") || node.contains("wall") ||
@@ -139,6 +147,8 @@ std::string readInitialObjectState(const Json& node,const Json* game,const Json*
             if (key=="id") continue;
             if (key=="label" && value.is_string()) continue;
             if (key=="sprite" && value.is_object()) {
+                if (value.contains("anchorAtPosition"))
+                    throw std::runtime_error("Set anchorAtPosition on the base Sprite");
                 for (const auto* field:{"anchorX","anchorY","offsetX","offsetY"})
                     if (value.contains(field) && (!value.at(field).is_number() || !std::isfinite(value.at(field).get<float>())))
                         throw std::runtime_error(id+" sprite "+field+" must be a finite number");
@@ -161,7 +171,7 @@ std::string readInitialObjectState(const Json& node,const Json* game,const Json*
 
 Json applyObjectState(const Json& node,std::string_view state) {
     const auto& states=node.at("states");
-    const auto found=std::ranges::find_if(states,[&](const auto& entry){ return entry.at("id")==state; });
+    const auto found=std::ranges::find_if(states,[&](const auto& entry){ return jsonStringEquals(entry.at("id"),state); });
     if (found==states.end()) throw std::runtime_error("Unknown state "+std::string(state)+" on "+node.at("id").get<std::string>());
     auto active=node;
     active.erase("states");
@@ -187,7 +197,8 @@ Json applyObjectState(const Json& node,std::string_view state) {
         }
     }
     if (!found->value("visibility",true)) {
-        for (const auto* field:{"sprite","audioSource","animation","lightSource","on_interaction","on_enter","novel","action"})
+        for (const auto* field:{"sprite","audioSource","animation","lightSource","on_interaction","on_enter","novel","action",
+                              "containerWorld","itemWorld","inventoryMagnet","resourceNode","craftStation","buildZone","buildDesk"})
             active.erase(field);
         active["collider"]=false;
     }
