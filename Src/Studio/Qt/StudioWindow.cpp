@@ -31,6 +31,7 @@
 #include "Studio/Qt/ProjectLauncher.hpp"
 #include "Studio/Qt/RoomPanel.hpp"
 #include "Studio/Qt/StudioTranslator.hpp"
+#include "Studio/Qt/StudioStartup.hpp"
 #include "Studio/AssetStore.hpp"
 
 #include <QAction>
@@ -82,7 +83,6 @@
 #include <QToolBar>
 #include <QApplication>
 #include <QClipboard>
-#include <QStandardPaths>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
 #include <QDesktopServices>
@@ -156,33 +156,8 @@ QIcon transportIcon(Transport kind) {
     return result;
 }
 
-fs::path resourceRoot() {
-    const auto bin=fs::path(QCoreApplication::applicationDirPath().toStdU16String());
-#ifdef Q_OS_MACOS
-    const auto bundled=bin.parent_path()/"Resources";
-    if (fs::exists(bundled)) return bundled;
-#endif
-    return bin/"Resources";
-}
-
-fs::path localPackageRoot() {
-    const auto data=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
-    if (data.isEmpty()) return {};
-    return fs::path(data.toStdU16String())/"C-Novel-Studio"/"Asset-Store"/"Packages";
-}
-
 fs::path draftPath(const Project& project, const std::string& id) {
     return project.root()/".cnovels"/"QtRecovery"/(QUrl::toPercentEncoding(string(id)).toStdString()+".json");
-}
-
-std::unique_ptr<QLockFile> lockProjectSave(const Project& project) {
-    auto path=projectSaveJournalPath(project);
-    path.replace_extension(".lock");
-    fs::create_directories(path.parent_path());
-    auto lock=std::make_unique<QLockFile>(pathString(path));
-    lock->setStaleLockTime(0);
-    if (!lock->tryLock()) throw std::runtime_error("Доступ к сохранению сцен занят: "+path.string());
-    return lock;
 }
 
 bool tileMapSelected(const Document& document) {
@@ -4014,13 +3989,15 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
     }
 
     const auto state=playtest/"player.json";
+    const auto diagnostics=playtest/"diagnostics.json";
     agentPreview_={{"id",session.filename().string()},{"scene",scene},{"phase","starting"},
                    {"revision",playtestRevision(snapshot,preparation)}};
     std::error_code error;
     fs::remove(state,error);
+    fs::remove(diagnostics,error);
     previewStatePath_=state;
     previewStateStamp_={};
-    args << "--state" << pathString(state);
+    args << "--state" << pathString(state) << "--diagnostics-output" << pathString(diagnostics);
     previewReturnTab_=activeAsset_?"asset:"+activeAsset_->path.lexically_relative(project_->root()).generic_string():sceneTab(sceneId_);
     gameView_->start(session);
     frameProfiler_->setSession(session);

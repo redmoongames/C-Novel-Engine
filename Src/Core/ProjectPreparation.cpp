@@ -14,7 +14,6 @@
 #include <libxml/tree.h>
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <regex>
 #include <utility>
@@ -43,18 +42,6 @@ void visitObjects(const Json& value,const Visitor& visit) {
     if (value.is_object()) visit(value);
     if (value.is_structured())
         for (const auto& child:value) visitObjects(child,visit);
-}
-
-int luaLine(std::string_view message) {
-    const auto delimiter=message.find(": ");
-    if (delimiter==message.npos || delimiter==0) return 0;
-    const auto prefix=message.substr(0,delimiter);
-    const auto colon=prefix.rfind(':');
-    if (colon==prefix.npos) return 0;
-    const auto end=prefix.data()+prefix.size();
-    int line=0;
-    const auto number=std::from_chars(prefix.data()+colon+1,end,line);
-    return number.ptr==end && number.ec==std::errc{}?line:0;
 }
 
 class Preparation {
@@ -313,7 +300,7 @@ private:
             auto& diagnostic=issues_.back();
             diagnostic["scene"]=scene;
             if (node.contains("id")) diagnostic["object"]=node.at("id");
-            if (const auto line=luaLine(error.what());line>0) diagnostic["line"]=line;
+            if (const auto line=LuaVm::sourceLine(error.what());line>0) diagnostic["line"]=line;
         }
     }
 

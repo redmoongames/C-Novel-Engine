@@ -7,6 +7,7 @@
 #include "Runtime/SteamAchievements.hpp"
 #include "Runtime/World2D.hpp"
 #include "World/Navigation.hpp"
+#include "AI/LuaVm.hpp"
 #include "Core/AssetPackage.hpp"
 #include "Core/FrameProfile.hpp"
 #include "Core/GameScreen.hpp"
@@ -51,7 +52,7 @@ namespace fs = std::filesystem;
 struct InputArgs {
     fs::path project, font;
     std::string action, expectedScene, scene, language, spawn, novel, novelEntry, map, canvas;
-    fs::path screenshot, stateFile, saveFile, preview, profileOutput, playtestProfile;
+    fs::path screenshot, stateFile, saveFile, preview, profileOutput, playtestProfile, diagnosticsOutput;
     std::vector<std::string> interactions, input;
     std::vector<SDL_FPoint> movement;
     std::optional<unsigned> ticks;
@@ -128,12 +129,19 @@ InputArgs options(int argc, char** argv) {
         else if (arg == "--state") result.stateFile = argv[i];
         else if (arg == "--shot") result.screenshot = argv[i];
         else if (arg == "--profile-output") result.profileOutput = argv[i];
+        else if (arg == "--diagnostics-output") result.diagnosticsOutput = argv[i];
         else if (arg == "--playtest-profile") result.playtestProfile = argv[i];
         else if (arg == "--save") result.saveFile = argv[i];
         else if (arg == "--preview") result.preview = argv[i];
         else if (arg == "--embedded-preview") result.embeddedPreview=std::string_view(argv[i])=="1";
         else if (arg == "--lang") result.language = argv[i];
         else throw std::runtime_error("Unknown option " + std::string(arg));
+    }
+    if (result.diagnosticsOutput.empty()) {
+        if (const auto* value=SDL_getenv("CNOVELS_DIAGNOSTICS_OUTPUT");value && *value) {
+            const std::string_view output(value);
+            result.diagnosticsOutput=fs::path(std::u8string(output.begin(),output.end()));
+        }
     }
     if (result.ticks && result.frames<=0) result.frames=1;
     if (!result.playtestProfile.empty() && result.preview.empty())
@@ -926,8 +934,10 @@ struct GameSession {
 class Game {
 public:
     Game(Project project, const InputArgs& options, Commands commands,UiSetup setupUi)
-        : project_(std::move(project)), commands_(std::move(commands)), setupUi_(std::move(setupUi)), window_(nullptr,SDL_DestroyWindow), renderer_(nullptr,SDL_DestroyRenderer),
+        : project_(std::move(project)), commands_(std::move(commands)), setupUi_(std::move(setupUi)),
+          diagnosticsOutput_(options.diagnosticsOutput), window_(nullptr,SDL_DestroyWindow), renderer_(nullptr,SDL_DestroyRenderer),
           font_(nullptr,TTF_CloseFont), heading_(nullptr,TTF_CloseFont) {
+        if (!diagnosticsOutput_.empty()) cn::writeJson(diagnosticsOutput_,diagnostics_);
         simulationSeed_=options.seed;
         debugEnabled_=options.debugConsole;
         const bool normalLaunch=!options.frames && options.screenshot.empty();
@@ -1262,7 +1272,7 @@ public:
                 profileFrames.push_back(sample);
                 if (cn::ProfileTimer::Clock::now()>=profileEnd) {
                     saveProfile();
-                    if (!opts.profileOutput.empty()) break;
+                    if (!opts.profileOutput.empty() && !opts.frames) break;
                 }
             }
             if (lastFrame) break;
@@ -1279,6 +1289,8 @@ private:
     Project project_;
     Commands commands_;
     UiSetup setupUi_;
+    fs::path diagnosticsOutput_;
+    Json diagnostics_=Json::array();
     cn::SteamAchievements steam_;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window_;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> previewSurface_{nullptr,SDL_DestroySurface};
@@ -1596,7 +1608,22 @@ private:
         return true;
     }
 
-    std::vector<GameplayInstance> loadGameplay(const SceneInstance& level) const {
+    void reportScriptIssue(std::string_view code,std::string_view scene,std::string_view object,
+                           std::string_view asset,std::string_view message,std::string_view event={}) {
+        if (diagnosticsOutput_.empty() || diagnostics_.size()>=128) return;
+        Json issue={{"code",code},{"severity","error"},{"scene",scene},{"object",object},
+                    {"path",asset},{"message",message}};
+        if (const auto line=cn::LuaVm::sourceLine(message);line>0) issue["line"]=line;
+        if (!event.empty()) issue["event"]=event;
+        diagnostics_.push_back(std::move(issue));
+        try {
+            cn::writeText(diagnosticsOutput_,diagnostics_.dump(2,' ',false,Json::error_handler_t::replace)+'\n');
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot write Player diagnostics: %s",error.what());
+        }
+    }
+
+    std::vector<GameplayInstance> loadGameplay(const SceneInstance& level) {
         std::vector<GameplayInstance> gameplay;
         for (const auto& [object,asset] : level.gameplayScripts) {
             try {
@@ -1605,6 +1632,7 @@ private:
                 gameplay.push_back({object,asset,std::make_unique<LuaGameplay>(
                     path,draft==scriptSources_.end()?nullptr:&draft->second)});
             } catch (const std::exception& error) {
+                reportScriptIssue("script.invalid",level.id,object,asset,error.what());
                 throw std::runtime_error(object+" ("+asset+"): "+error.what());
             }
         }
@@ -1797,6 +1825,7 @@ private:
                     callback!=LuaGameplay::Callback::FixedUpdate && source.empty()) checkpoint();
             }
         } catch (const std::exception& error) {
+            reportScriptIssue("script.runtime",level_.id,instance.object,instance.asset,error.what(),event);
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"%s (%s): %s",instance.object.c_str(),instance.asset.c_str(),error.what());
             instance.script.reset();
             return false;
@@ -1969,6 +1998,8 @@ private:
                         next.combat()->obstaclesChanged();
                     if (!changes.loadScene.empty()) return changes.loadScene;
                 } catch (const std::exception& error) {
+                    reportScriptIssue("script.runtime",next.id,entry.object,entry.asset,error.what(),
+                                      callback==Callback::Start?"on_start":"on_load");
                     throw std::runtime_error(entry.object+" ("+entry.asset+"): "+error.what());
                 }
             }
@@ -2539,11 +2570,16 @@ private:
         auto scripts=session_.scriptState;
         for (auto& entry:gameplay_) {
             if (!entry.script || !entry.script->has(LuaGameplay::Callback::Save)) continue;
-            const auto changes=entry.script->run(LuaGameplay::Callback::Save,session_.gameVariables,session_.sceneVariables.at(level_.id),
-                {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock});
-            if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
-                throw std::runtime_error("on_save may only change script save data: "+entry.object);
-            if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;
+            try {
+                const auto changes=entry.script->run(LuaGameplay::Callback::Save,session_.gameVariables,session_.sceneVariables.at(level_.id),
+                    {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock});
+                if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
+                    throw std::runtime_error("on_save may only change script save data: "+entry.object);
+                if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;
+            } catch (const std::exception& error) {
+                reportScriptIssue("script.runtime",level_.id,entry.object,entry.asset,error.what(),"on_save");
+                throw;
+            }
         }
         auto data=saveData(scripts);
         if (caption) {

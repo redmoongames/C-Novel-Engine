@@ -873,22 +873,127 @@ def inspect_project(args):
     return {**result,"node":target}
 
 
+def asset_store(args):
+    name=STUDIO_NAME+(".exe" if NATIVE=="windows" else "")
+    installed=ENGINE.parent/("MacOS" if NATIVE=="macos" else "")/name
+    if NATIVE=="linux" and installed.is_file():
+        launcher=ENGINE.parent.parent/name
+        if launcher.is_file():
+            installed=launcher
+    built=ENGINE/"Output/Build/Release/Bin"
+    if NATIVE=="macos":
+        built=built/APP/"Contents/MacOS"
+    studio=Path(args.studio).expanduser().resolve() if args.studio else next(
+        (candidate for candidate in (installed,built/name,built/"Release"/name) if candidate.is_file()),built/name)
+    if not studio.is_file():
+        return {"ok":False,"code":"studio.not_found","error":"Build C-Novel-Studio or pass its path via --studio"}
+    process=subprocess.run([studio,"--asset-store",project_file_path(args.project),args.action,
+                            args.package,args.version,args.search],
+                           capture_output=True,encoding="utf-8",errors="replace",timeout=60)
+    try:
+        result=json.loads(process.stdout)
+        if isinstance(result,dict) and isinstance(result.get("ok"),bool) and process.returncode==(0 if result["ok"] else 1):
+            return result
+    except ValueError:
+        pass
+    return {"ok":False,"code":"studio.failed","error":process.stderr.strip() or "Invalid Asset Store response",
+            "exitCode":process.returncode}
+
+
+def exported_player(value):
+    path=Path(value).expanduser().resolve()
+    if path.suffix==".app" and path.is_dir():
+        with (path/"Contents/Info.plist").open("rb") as stream:
+            name=plistlib.load(stream)["CFBundleExecutable"]
+        if not isinstance(name,str) or not name or Path(name).name!=name or name in {".",".."}:
+            raise ValueError("Invalid executable name in the macOS export")
+        return path/"Contents"/"MacOS"/name
+    return path
+
+
+def state_expectation(text):
+    pointer,separator,encoded=text.partition("=")
+    if not separator or not pointer.startswith("/") or re.search(r"~(?![01])",pointer):
+        raise ValueError("Use --expect-state /json/pointer=JSON")
+    return pointer,json.loads(encoded)
+
+
+def check_state(payload, expectations):
+    failures=[]
+    for pointer,expected in expectations:
+        actual=payload
+        try:
+            for segment in pointer[1:].split("/"):
+                key=segment.replace("~1","/").replace("~0","~")
+                if isinstance(actual,list):
+                    if not re.fullmatch(r"0|[1-9][0-9]*",key):
+                        raise KeyError(key)
+                    actual=actual[int(key)]
+                elif isinstance(actual,dict):
+                    actual=actual[key]
+                else:
+                    raise KeyError(key)
+        except (KeyError,IndexError,ValueError):
+            failures.append({"path":pointer,"expected":expected,"missing":True})
+            continue
+        if json.dumps(actual,sort_keys=True)!=json.dumps(expected,sort_keys=True):
+            failures.append({"path":pointer,"expected":expected,"actual":actual})
+    return failures
+
+
+def frame_profile_summary(profile):
+    frames=profile["frames"]
+    summary={key:profile[key] for key in ("scene","renderer","width","height")}
+    summary["frames"]=len(frames)
+    if frames:
+        total=sorted(frame["totalMs"] for frame in frames)
+        delay=sorted(frame["delayMs"] for frame in frames)
+        active=sorted((max(0,frame["totalMs"]-frame["delayMs"]),frame["frame"]) for frame in frames)
+        p95=(95*len(frames)-1)//100
+        summary.update(p95TotalMs=total[p95],p95DelayMs=delay[p95],p95ActiveMs=active[p95][0],
+                       peakActiveMs=active[-1][0],peakActiveFrame=active[-1][1])
+    return summary
+
+
 def play_project(args):
-    executable=Path(args.player).expanduser().resolve() if args.player else bundled_player()
+    if args.exported and args.player:
+        raise ValueError("Use either --exported or --player")
+    suffix=".exe" if NATIVE=="windows" else ""
+    studio_player=ENGINE.parent/("MacOS" if NATIVE=="macos" else "")/("cnovels_player"+suffix)
+    executable=Path(args.player).expanduser().resolve() if args.player else None
+    if args.exported:
+        executable=exported_player(args.project)
     if not executable:
-        suffix=".exe" if NATIVE=="windows" else ""
+        executable=studio_player if studio_player.is_file() else bundled_player()
+    if not executable:
         executable=ENGINE/"Output"/"Build"/"Release"/"Bin"/("cnovels_player"+suffix)
     if not executable.is_file():
-        raise ValueError("Build cnovels_player or pass the path via --player")
+        return {"ok":False,"code":"player.not_found","error":"Build cnovels_player or pass the path via --player",
+                "player":str(executable)}
     if not 0 < args.timeout <= 3600 or args.frames<1:
         raise ValueError("Use a positive timeout and frame count")
+    expectations=[state_expectation(value) for value in args.expect_state]
+    outputs={name:Path(value).expanduser().resolve() for name,value in
+             (("state",args.state),("shot",args.shot),("profile",args.profile_output),("log",args.log)) if value}
+    if len(set(outputs.values()))!=len(outputs):
+        raise ValueError("Use a different path for each Play output")
     environment=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
+    if NATIVE=="linux" and executable==studio_player:
+        libraries=studio_player.parent.parent/"lib"
+        if libraries.is_dir():
+            inherited=environment.get("LD_LIBRARY_PATH")
+            environment["LD_LIBRARY_PATH"]=os.pathsep.join([str(libraries),inherited] if inherited else [str(libraries)])
     with tempfile.TemporaryDirectory(prefix="cnovels-play-") as folder:
         temporary=Path(folder)
-        state=Path(args.state).expanduser().resolve() if args.state else temporary/"state.json"
         captured=temporary/"state.json"
-        command=[executable,"--project",project_file_path(args.project),"--state",captured,
-                 "--save",temporary/"autosave.json","--frames",str(args.frames),"--seed",str(args.seed)]
+        diagnostics=temporary/"diagnostics.json"
+        environment["CNOVELS_DIAGNOSTICS_OUTPUT"]=str(diagnostics)
+        profile=temporary/"profile.json"
+        shot=temporary/"game.bmp"
+        command=[executable,"--state",captured,"--save",temporary/"autosave.json",
+                 "--frames",str(args.frames),"--seed",str(args.seed)]
+        if not args.exported:
+            command.extend(("--project",project_file_path(args.project)))
         for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),
                            ("--novel-entry",args.novel_entry),("--expect-scene",args.expect_scene),
                            ("--ticks",args.ticks),("--font",args.font),("--lang",args.lang)):
@@ -898,21 +1003,58 @@ def play_project(args):
             command.append("--debug-console")
         for instruction in args.input:
             command.extend(("--input",instruction))
-        if args.shot:
-            command.extend(("--shot",str(Path(args.shot).expanduser().resolve())))
+        if "shot" in outputs:
+            command.extend(("--shot",shot))
+        if "profile" in outputs:
+            command.extend(("--profile-output",profile))
+        result={"ok":True,"source":"export" if args.exported else "disk","seed":args.seed}
+        stdout=stderr=""
         try:
-            run_result=subprocess.run(command,env=environment,capture_output=True,text=True,timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            return {"ok":False,"code":"player.timeout","error":"Player exceeded the timeout"}
-        if run_result.returncode:
-            return {"ok":False,"code":"player.failed","error":run_result.stderr.strip()[-4000:],
-                    "exitCode":run_result.returncode}
-        payload=read(captured)
-        if args.state:
-            write(state,payload)
-        result={"ok":True,"source":"disk","seed":args.seed,"state":payload}
-        if args.shot:
-            result["shot"]=str(Path(args.shot).expanduser().resolve())
+            run_result=subprocess.run(command,env=environment,capture_output=True,encoding="utf-8",
+                                      errors="replace",timeout=args.timeout)
+        except subprocess.TimeoutExpired as error:
+            stdout=(error.stdout or b"").decode("utf-8",errors="replace")
+            stderr=(error.stderr or b"").decode("utf-8",errors="replace")
+            result.update(ok=False,code="player.timeout",error="Player exceeded the timeout")
+        except OSError as error:
+            return {"ok":False,"code":"player.launch","error":str(error),"player":str(executable)}
+        else:
+            stdout,stderr=run_result.stdout,run_result.stderr
+            if run_result.returncode:
+                detail=stderr.strip()[-4000:] or f"Player exited with code {run_result.returncode}"
+                result.update(ok=False,code="player.failed",error=detail,exitCode=run_result.returncode)
+        if "log" in outputs:
+            outputs["log"].parent.mkdir(parents=True,exist_ok=True)
+            outputs["log"].write_text(stdout+stderr,encoding="utf-8")
+            result["log"]=str(outputs["log"])
+        if diagnostics.is_file():
+            result["issues"]=read(diagnostics)
+        if captured.is_file():
+            result["state"]=read(captured)
+            if "state" in outputs:
+                write(outputs["state"],result["state"])
+        if shot.is_file():
+            outputs["shot"].parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(shot,outputs["shot"])
+            result["shot"]=str(outputs["shot"])
+        if profile.is_file():
+            capture=read(profile)
+            summary=frame_profile_summary(capture)
+            write(outputs["profile"],capture)
+            result["profile"]={**summary,"path":str(outputs["profile"])}
+        if result["ok"] and "state" not in result:
+            result.update(ok=False,code="player.no_state",error="Player exited without a state snapshot")
+        if result["ok"] and args.strict and any(
+                issue["severity"]=="error" for issue in result.get("issues",[])):
+            result.update(ok=False,code="player.diagnostics",error="Player reported runtime errors")
+        if result["ok"] and args.strict and "issues" not in result:
+            result.update(ok=False,code="player.diagnostics_unavailable",error="Player did not provide runtime diagnostics")
+        if result["ok"] and "profile" in outputs and "profile" not in result:
+            result.update(ok=False,code="player.profile_unavailable",error="Player exited without a frame profile")
+        if "state" in result and (failures:=check_state(result["state"],expectations)):
+            result["assertions"]=failures
+            if result["ok"]:
+                result.update(ok=False,code="player.assertion_failed",error="Player state did not match expectations")
         return result
 
 
@@ -1576,6 +1718,9 @@ def studio(args):
             source_player = build_dir/"Bin"/"cnovels_player"
             shutil.copy2(source_player, kit_player)
             mac_libraries(kit, [(source_player, kit_player)], log, sign=False)
+            kit_binaries=[*sorted((kit/"Contents"/"Frameworks").glob("*.dylib")),kit_player]
+            run(["codesign","--force","--sign","-",*kit_binaries],log)
+            run(["codesign","--verify","--strict",*kit_binaries],log)
         qt_conf=resources/"qt.conf"
         if not qt_conf.is_file():
             qt_conf.write_text("[Paths]\nPlugins = PlugIns\n",encoding="ascii")
@@ -1592,6 +1737,11 @@ def studio(args):
         env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
         run([player,"--project",starter,"--activate","start-playing","--expect-scene","startup","--frames","1"],
             log,env=env)
+        if args.config=="Release":
+            run([sys.executable,tools/"cnovels","play",starter,"--strict","--input","activate:start-playing",
+                 "--expect-scene","startup"],log,env=env,timeout=30)
+            run([sys.executable,tools/"cnovels","assets",starter,"show","Redmoon-Games/Locked-Sprites"],
+                log,env=env,timeout=30)
         tutorial=resources/"Tutorials"/"VisualNovelTest"
         run([player,"--project",tutorial,"--activate","new-game","--input","activate:next","--expect-scene","startup","--frames","1"],
             log,env=env)
@@ -1677,12 +1827,19 @@ def agent(args):
     state=studio_state(directory,manifest)
     running=state is not None and state["running"]
     if args.action=="status":
-        player=project_state/"QtPlaytest"/"player.json"
+        playtest=project_state/"QtPlaytest"
+        player=playtest/"player.json"
+        issues=None
+        if running and state.get("preview"):
+            try:
+                issues=read(playtest/"diagnostics.json")
+            except FileNotFoundError:
+                pass
         build=project_state/"build.json"
         latest_build=read(build) if build.is_file() else None
         if latest_build and latest_build.get("project")!=str(manifest):
             latest_build=None
-        return {"ok":True,"studio":state,
+        return {"ok":True,"studio":state,"issues":issues,
                 "build":latest_build,
                 "player":read(player) if running and state.get("gameRunning") and player.exists() else None}
     if args.action=="result":
@@ -2026,6 +2183,18 @@ def main():
     unity_scene=commands.add_parser("import-unity-scene",help="create a scene from Unity prefab placements")
     unity_scene.add_argument("project")
     unity_scene.add_argument("source",type=Path)
+    assets=commands.add_parser("assets",help="search, inspect and install Asset Store packages")
+    assets.add_argument("project")
+    assets.add_argument("--studio",help="path to a locally built Studio executable")
+    asset_actions=assets.add_subparsers(dest="action",required=True)
+    listing=asset_actions.add_parser("list")
+    listing.add_argument("--search",default="")
+    listing.set_defaults(package="",version="")
+    for action in ("show","install"):
+        package=asset_actions.add_parser(action)
+        package.add_argument("package",metavar="PUBLISHER/PACKAGE")
+        package.add_argument("--version",default="")
+        package.set_defaults(search="")
     grid=commands.add_parser("migrate-grid",help="scale world coordinates in a project copy")
     grid.add_argument("project")
     grid.add_argument("--from",dest="source",type=int,required=True)
@@ -2037,6 +2206,11 @@ def main():
     for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot","lang"):
         play.add_argument("--"+option)
     play.add_argument("--input",action="append",default=[])
+    play.add_argument("--expect-state",action="append",default=[],metavar="/POINTER=JSON")
+    play.add_argument("--exported",action="store_true",help="run the exported .app or launcher given as project")
+    play.add_argument("--strict",action="store_true",help="fail on runtime diagnostics")
+    play.add_argument("--log",help="save Player output, including failed runs")
+    play.add_argument("--profile-output",help="save Player frame timings as JSON")
     play.add_argument("--frames",type=int,default=1)
     play.add_argument("--seed",type=int,default=0)
     play.add_argument("--ticks",type=int)
@@ -2099,6 +2273,7 @@ def main():
     if args.command=="player-kit": return make_player_kit(args)
     if args.command=="agent": return agent(args)
     if args.command=="inspect": return inspect_project(args)
+    if args.command=="assets": return asset_store(args)
     if args.command=="play": return play_project(args)
     if args.command=="init":
         default=ENGINE/"Starter" if (ENGINE/"Starter").is_dir() else ENGINE/"Templates"/"Starter"
