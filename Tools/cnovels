@@ -24,7 +24,8 @@ NATIVE = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(platfor
 STUDIO_NAME = "C-Novel-Studio"
 APP = f"{STUDIO_NAME}.app"
 STUDIO_VERSION = (ENGINE / "VERSION").read_text(encoding="ascii").strip()
-MAP_INSTANCE_FIELDS = {"name", "enabled", "tag", "layer", "editorName", "editorIcon", "gridColor", "gridWidth", "spawnPoints"}
+MAP_INSTANCE_FIELDS = {"name", "enabled", "tag", "layer", "editorName", "editorIcon", "gridColor", "gridWidth",
+                       "spawnPoints", "chunkLayers"}
 
 
 def read(path):
@@ -520,9 +521,8 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
                         ):
                             issues.append({"path": scene, "message": f"Invalid Map 2D spawn point: {name}"})
             if kind == "TopDownMechanic":
-                size = node.get("tileSize")
-                if parent_type is not None or type(size) is not int or size not in (8, 16, 32, 64):
-                    issues.append({"path": scene, "message": f"{key} requires a scene root with a supported grid size"})
+                if parent_type is not None:
+                    issues.append({"path": scene, "message": f"{key} requires a scene root"})
                 if sum(child.get("type") == "Map2D" for child in children) > 1:
                     issues.append({"path": scene, "message": f"{key} can contain at most one Map 2D"})
                 main_camera = node.get("mainCamera", "")
@@ -642,8 +642,8 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
                     issues.append({"path": scene, "message": f"{key}: Audio Source uses the sfx or ui bus"})
                 audio = source.get("asset", "")
                 if audio:
-                    if Path(audio).suffix not in (".wav", ".WAV"):
-                        issues.append({"path": scene, "message": f"{key} requires a WAV for Audio Source"})
+                    if Path(audio).suffix.lower() not in (".wav", ".ogg", ".flac"):
+                        issues.append({"path": scene, "message": f"{key} requires a WAV, OGG Vorbis or FLAC for Audio Source"})
                     check(audio)
                 for field in ("enabled", "playOnAwake", "loop", "enabledWhenValue"):
                     if field in source and type(source[field]) is not bool:
@@ -715,8 +715,8 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
                 fade = music.get("fadeSeconds", 1)
                 if mode not in ("continue", "replace", "stop"):
                     issues.append({"path": file, "message": f"Unknown scene music mode: {mode!r}"})
-                if not isinstance(track, str) or (track and Path(track).suffix not in (".wav", ".WAV")):
-                    issues.append({"path": file, "message": "Scene music requires a WAV asset"})
+                if not isinstance(track, str) or (track and Path(track).suffix.lower() not in (".wav", ".ogg", ".flac")):
+                    issues.append({"path": file, "message": "Scene music requires a WAV, OGG Vorbis or FLAC asset"})
                 elif mode == "replace" and not track:
                     issues.append({"path": file, "message": "Choose a track for scene music"})
                 elif track and mode != "stop":
@@ -860,9 +860,11 @@ def play_project(args):
                  "--save",temporary/"autosave.json","--frames",str(args.frames),"--seed",str(args.seed)]
         for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),
                            ("--novel-entry",args.novel_entry),("--expect-scene",args.expect_scene),
-                           ("--ticks",args.ticks),("--font",args.font)):
+                           ("--ticks",args.ticks),("--font",args.font),("--lang",args.lang)):
             if value is not None:
                 command.extend((name,str(value)))
+        if args.debug_console:
+            command.append("--debug-console")
         for instruction in args.input:
             command.extend(("--input",instruction))
         if args.shot:
@@ -1335,6 +1337,8 @@ def studio(args):
             tools.mkdir(exist_ok=True)
             shutil.copy2(Path(__file__).resolve(), tools/"cnovels")
             shutil.copy2(Path(__file__).resolve().with_name("AgentCommands.json"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("unity_sprites.py"), tools)
+            shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
             kit_player = kit/"Contents"/"MacOS"/"cnovels_player"
@@ -1736,13 +1740,19 @@ def main():
     inspect.add_argument("--raw",action="store_true",help="read the original authoring JSON")
     commands.choices["init"].add_argument("--name",required=True)
     commands.choices["init"].add_argument("--template",type=Path)
+    importer=commands.add_parser("import-unity",help="pack a Unity sprite geometry bundle into project assets")
+    importer.add_argument("project")
+    importer.add_argument("source",type=Path)
+    importer.add_argument("--output",type=Path,default=Path("Assets/ImportedSprites"))
+    importer.add_argument("--atlas-size",type=int,default=2048)
     play=commands.choices["play"]
-    for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot"):
+    for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot","lang"):
         play.add_argument("--"+option)
     play.add_argument("--input",action="append",default=[])
     play.add_argument("--frames",type=int,default=1)
     play.add_argument("--seed",type=int,default=0)
     play.add_argument("--ticks",type=int)
+    play.add_argument("--debug-console",action="store_true")
     play.add_argument("--timeout",type=float,default=20)
     for name in ("build","studio"):
         sub=commands.choices[name] if name=="build" else commands.add_parser(name)
@@ -1789,6 +1799,9 @@ def main():
     if args.command=="migrate-hierarchy": return migrate_hierarchy(args)
     if args.command=="migrate-maps": return migrate_maps(args)
     root,manifest=project(args.project)
+    if args.command=="import-unity":
+        from unity_sprites import import_unity
+        return import_unity(root,args.source,args.output,args.atlas_size)
     if args.command=="validate":
         issues=validate_for_tools(project_file_path(args.project),root,manifest)
         return {"ok":not issues,"issues":issues}

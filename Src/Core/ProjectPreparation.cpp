@@ -297,14 +297,35 @@ private:
     }
 
     void sceneNodes(const Json& nodes,std::string_view scene,bool enabled) {
+        const auto animationAssets=[&](const Json& definition) {
+            for (const auto& clip:member(member(definition,"animation"),"clips"))
+                for (const auto& frame:member(clip,"frames"))
+                    for (const auto& layer:member(frame,"layers"))
+                        file(root_,string(layer,"asset"));
+        };
         for (const auto& node:nodes) {
             if (!node.is_object()) continue;
             const bool active=enabled && node.value("enabled",true);
+            animationAssets(node);
+            for (const auto& layer:member(node,"chunkLayers"))
+                for (const auto& chunk:member(layer,"chunks")) file(root_,string(chunk,"asset"));
             for (const auto* field:{"asset","layout","style","overlayAsset","openAsset"})
                 file(root_,string(node,field));
             for (const auto* component:{"sprite","door","audioSource","script","spawner"}) {
                 const auto& definition=member(node,component);
                 for (const auto* field:{"asset","overlayAsset","openAsset"}) file(root_,string(definition,field));
+            }
+            for (const auto& state:member(node,"states")) {
+                animationAssets(state);
+                for (const auto* component:{"sprite","audio"}) {
+                    const auto& definition=member(state,component);
+                    for (const auto* field:{"asset","overlayAsset"}) file(root_,string(definition,field));
+                }
+                for (const auto& action:member(state,"interaction")) {
+                    if (string(action,"type")!="load_scene") continue;
+                    sceneReference(string(action,"target"),string(action,"map"),string(action,"spawn"),
+                        {{"object",string(node,"id")},{"field","states.interaction"},{"state",string(state,"id")},{"enabled",active}});
+                }
             }
             for (const auto* event:{"on_interaction","on_enter"}) {
                 const auto& actions=member(node,event);
@@ -366,6 +387,7 @@ private:
         const auto& inventory=member(project_.data,"inventory");
         file(root_,string(inventory,"layout"));
         for (const auto& item:member(inventory,"items")) file(root_,string(item,"icon"));
+        for (const auto& item:member(project_.data,"items")) file(root_,string(item,"icon"));
         file(root_,"Assets/Fonts/Montserrat-Regular.ttf");
         const auto locales=root_/"Assets/Locales";
         if (fs::is_directory(locales)) {

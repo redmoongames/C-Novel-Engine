@@ -187,8 +187,9 @@ std::optional<Map2D> loadWorld(const Project& project, const Document& document)
     if (!document.data.value("enabled",true)) return std::nullopt;
     const auto* node=editingMap(document);
     if (!node || document.isEditorHidden(node->at("id").get_ref<const std::string&>())) return std::nullopt;
-    auto map=loadSceneMap2D(project,document.data.at("objects"),*node,{},document.editorHidden);
-    applyPlacementVariables(map,variableDefaults(project.data),variableDefaults(document.data));
+    const auto scene=variableDefaults(document.data);
+    auto map=loadSceneMap2D(project,document.data.at("objects"),*node,{},document.editorHidden,&scene);
+    applyPlacementVariables(map,variableDefaults(project.data),scene);
     return map;
 }
 

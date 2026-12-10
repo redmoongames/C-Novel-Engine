@@ -20,9 +20,10 @@ public:
     };
 
     void playSource(const std::string& id, const std::filesystem::path& path, bool loop, float gain,
-                    cn::AudioBus bus = cn::AudioBus::Sfx);
+                    cn::AudioBus bus=cn::AudioBus::Sfx,const cn::AudioLoop& points={});
     void stopSource(std::string_view id);
     void setSourceGain(std::string_view id, float gain);
+    void setSourceBus(std::string_view id,cn::AudioBus bus);
     SourceStatus sourceStatus(std::string_view id) const;
 
     void playSceneSound(const std::filesystem::path& path);
@@ -30,8 +31,9 @@ public:
     void stopDialogue();
     State dialogueState() const;
 
-    void transitionMusic(const std::filesystem::path& path, float fadeSeconds);
+    void transitionMusic(const std::filesystem::path& path,float fadeSeconds,const cn::AudioLoop& points={});
     void setBusGains(const cn::AudioBusGains& gains);
+    void setMusicDucking(float factor);
     void setPaused(PauseReason reason, bool paused);
     void setMasterGain(float gain);
     void unloadScene();
@@ -52,10 +54,11 @@ private:
     struct MusicTrack {
         Playback playback;
         float from = 0.f, to = 0.f;
+        cn::AudioLoop points;
     };
 
     void play(Playback& playback, const std::filesystem::path& path, cn::AudioBus bus,
-              bool loop = false, float gain = 1.f);
+              bool loop=false,float gain=1.f,const cn::AudioLoop& points={});
     float outputGain(cn::AudioBus bus, float gain) const;
     void refreshGains();
     void advanceMusic(float elapsed);
@@ -68,6 +71,7 @@ private:
     float fadeDuration_ = 0.f, fadeElapsed_ = 0.f;
     cn::AudioBusGains busGains_{1.f, 1.f, 1.f, 1.f, 1.f};
     float masterGain_ = 1.f;
+    float musicDucking_=1.f,musicDuckGain_=1.f;
     bool studioPaused_ = false, menuPaused_ = false;
 };
 

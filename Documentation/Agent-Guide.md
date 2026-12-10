@@ -4,6 +4,8 @@
 
 ## Чтение и подготовка
 
+При настройке Top Down Mechanic можно задать `tileSize` от 8 до 128 px или опустить поле для размера из карты. Действия Interaction и Trigger используют ссылки на ID объектов текущей сцены. Для `script_event` это объект со Script в режиме `gameplay`. Для `open_ui`, `close_ui` и `toggle_ui` это Canvas версии 2 с ролью `rpg`.
+
 ```sh
 Tools/cnovels init "$project" --name "Новая игра"
 Tools/cnovels inspect "$project" --summary
@@ -54,3 +56,5 @@ Tools/cnovels build "$project" --platform macos
 ```
 
 Автономный `play` запускает сохранённый проект со временным профилем. Повторяйте `--input` для последовательности действий. `--state` сохраняет JSON, `--shot` сохраняет кадр BMP. Из исходников при необходимости укажите готовый Player через `--player`.
+
+Для проверок в одном прогоне используйте `--input interact:<id>`, `--input move:10,0`, `--input key:G` и `--input pad:leftshoulder`. `--lang pt-BR` выбирает локаль. `--debug-console` включает команды `--input "debug:time 2 45"` и `--input "debug:quest repairs"`. Снимок Player содержит `npcPositions`, `animations`, `particles` и `mapObjects`. Фоновый звук и погода проверяются в обычном Play. Фиксированные тики и seed подходят для воспроизводимой проверки игровых событий. [Справочник действий и форматов](Studio-Guide.md#npc-диалоги-и-анимация)

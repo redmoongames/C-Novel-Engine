@@ -1,8 +1,35 @@
 #include "Core/AudioSettings.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace cn {
+
+bool isAudioAsset(const fs::path& path) {
+    auto extension=path.extension().string();
+    std::ranges::transform(extension,extension.begin(),[](unsigned char value) {
+        return value>='A' && value<='Z'?char(value-'A'+'a'):char(value);
+    });
+    return extension==".wav" || extension==".ogg" || extension==".flac";
+}
+
+AudioLoop readAudioLoop(const Json& audio) {
+    const auto frame=[](const Json& value) {
+        if (!value.is_number_integer() || value<0) throw std::runtime_error("Audio loop points must be nonnegative PCM frame indices");
+        return value.get<std::uint64_t>();
+    };
+    AudioLoop loop;
+    if (audio.contains("loopStartFrame")) loop.startFrame=frame(audio.at("loopStartFrame"));
+    if (audio.contains("loopEndFrame")) loop.endFrame=frame(audio.at("loopEndFrame"));
+    if (loop.endFrame && *loop.endFrame<=loop.startFrame) throw std::runtime_error("Audio loop end must follow the start frame");
+    return loop;
+}
+
+float readMusicDucking(const Json& project) {
+    const auto gain=project.value("audio",Json::object()).value("musicDucking",1.f);
+    if (!std::isfinite(gain) || gain<0.f || gain>1.f) throw std::runtime_error("musicDucking must be between 0 and 1");
+    return gain;
+}
 
 AudioBusGains readAudioBusGains(const Json& project) {
     const auto audio = project.value("audio", Json::object());
@@ -27,10 +54,9 @@ SceneMusic readSceneMusic(const Json& scene) {
     else if (mode == "stop") result.mode = MusicMode::Stop;
     else if (mode != "continue") throw std::runtime_error("Unknown scene music mode: " + mode);
     result.asset = music.value("asset", std::string{});
-    if (!result.asset.empty()) {
-        const auto extension = fs::path(result.asset).extension();
-        if (extension != ".wav" && extension != ".WAV") throw std::runtime_error("Scene music requires a WAV asset");
-    }
+    if (!result.asset.empty() && !isAudioAsset(result.asset))
+        throw std::runtime_error("Scene music requires a WAV, OGG Vorbis or FLAC asset");
+    result.loop=readAudioLoop(music);
     const auto fade = music.value("fadeSeconds", 1.0);
     if (!std::isfinite(fade) || fade < 0 || fade > maxMusicFadeSeconds)
         throw std::runtime_error("Scene music fade must be between 0 and 30 seconds");

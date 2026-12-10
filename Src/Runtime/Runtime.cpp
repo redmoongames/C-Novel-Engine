@@ -4,6 +4,7 @@
 #include "Runtime/CombatWorld.hpp"
 #include "Runtime/LuaGameplay.hpp"
 #include "Runtime/MapPropEdit.hpp"
+#include "Runtime/WorldEffects.hpp"
 #include "World/Navigation.hpp"
 #include "Core/FrameProfile.hpp"
 #include "Core/Gameplay.hpp"
@@ -11,6 +12,7 @@
 #include "Core/Project.hpp"
 #include "Core/Interface.hpp"
 #include "Core/Novel.hpp"
+#include "Core/SpriteAnimation.hpp"
 #include "World/Map2D.hpp"
 #include "UI/LegacyUi.hpp"
 #include "UI/ResponsiveUi.hpp"
@@ -20,6 +22,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -30,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -49,14 +53,25 @@ struct InputArgs {
     std::vector<SDL_FPoint> movement;
     std::optional<unsigned> ticks;
     std::optional<std::uint32_t> seed;
-    bool embeddedPreview=false;
+    bool embeddedPreview=false,debugConsole=false;
     int frames = 0, advance = 0, width = 960, height = 540, novelLine = 0;
 };
+
+SDL_FPoint movementOffset(const std::string& input) {
+    const auto comma=input.find(',');
+    if (comma==std::string::npos) throw std::runtime_error("Movement expects dx,dy in world pixels");
+    const auto x=std::stof(input.substr(0,comma));
+    const auto y=std::stof(input.substr(comma+1));
+    if (!std::isfinite(x) || !std::isfinite(y) || std::hypot(x,y)>4096)
+        throw std::runtime_error("Movement exceeds 4096 world pixels");
+    return {x,y};
+}
 
 InputArgs options(int argc, char** argv) {
     InputArgs result;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
+        if (arg=="--debug-console") { result.debugConsole=true; continue; }
         if (++i == argc) throw std::runtime_error(std::string(arg) + " requires a value");
         if (arg == "--project") result.project = argv[i];
         else if (arg == "--font") result.font = argv[i];
@@ -106,16 +121,7 @@ InputArgs options(int argc, char** argv) {
         }
         else if (arg == "--spawn") result.spawn = argv[i];
         else if (arg == "--advance") result.advance = std::stoi(argv[i]);
-        else if (arg == "--move") {
-            const std::string input = argv[i];
-            const auto comma = input.find(',');
-            if (comma == std::string::npos) throw std::runtime_error("--move expects dx,dy in world pixels");
-            const auto x = std::stof(input.substr(0, comma));
-            const auto y = std::stof(input.substr(comma + 1));
-            if (!std::isfinite(x) || !std::isfinite(y) || std::hypot(x, y) > 4096)
-                throw std::runtime_error("--move exceeds 4096 world pixels");
-            result.movement.push_back({x,y});
-        }
+        else if (arg == "--move") result.movement.push_back(movementOffset(argv[i]));
         else if (arg == "--state") result.stateFile = argv[i];
         else if (arg == "--shot") result.screenshot = argv[i];
         else if (arg == "--profile-output") result.profileOutput = argv[i];
@@ -144,6 +150,8 @@ struct SDLSession {
     explicit SDLSession(bool nativeWindow) {
         const auto flags=SDL_INIT_EVENTS | (nativeWindow?SDL_INIT_VIDEO:0);
         if (!SDL_Init(flags)) throw std::runtime_error(SDL_GetError());
+        if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Gamepad support unavailable: %s",SDL_GetError());
         if (!TTF_Init()) {
             const std::string error = SDL_GetError();
             SDL_Quit();
@@ -151,6 +159,88 @@ struct SDLSession {
         }
     }
     ~SDLSession() { TTF_Quit(); SDL_Quit(); }
+};
+
+struct PlayerInput {
+    struct Binding { const char* name; SDL_Scancode key; SDL_GamepadButton button; };
+    static constexpr Binding buttons[]{
+        {"interact",SDL_SCANCODE_E,SDL_GAMEPAD_BUTTON_WEST},
+        {"attack",SDL_SCANCODE_SPACE,SDL_GAMEPAD_BUTTON_NORTH},
+        {"inventory",SDL_SCANCODE_TAB,SDL_GAMEPAD_BUTTON_BACK},
+        {"light",SDL_SCANCODE_F,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+        {"confirm",SDL_SCANCODE_RETURN,SDL_GAMEPAD_BUTTON_SOUTH},
+        {"cancel",SDL_SCANCODE_ESCAPE,SDL_GAMEPAD_BUTTON_EAST},
+        {"pause",SDL_SCANCODE_ESCAPE,SDL_GAMEPAD_BUTTON_START},
+        {"grab",SDL_SCANCODE_G,SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}
+    };
+    std::map<SDL_Scancode,SDL_Scancode> keymap;
+    std::map<SDL_GamepadButton,SDL_Scancode> padmap;
+    std::array<std::vector<SDL_Scancode>,4> movement{{
+        {SDL_SCANCODE_A,SDL_SCANCODE_LEFT},{SDL_SCANCODE_D,SDL_SCANCODE_RIGHT},
+        {SDL_SCANCODE_W,SDL_SCANCODE_UP},{SDL_SCANCODE_S,SDL_SCANCODE_DOWN}
+    }};
+    std::map<SDL_JoystickID,std::unique_ptr<SDL_Gamepad,decltype(&SDL_CloseGamepad)>> devices;
+    float deadzone=.22f;
+
+    void configure(const Json& manifest) {
+        const auto config=manifest.value("input",Json::object());
+        const auto keyboard=config.value("keyboard",Json::object());
+        const auto gamepad=config.value("gamepad",Json::object());
+        const auto key=[](std::string value) {
+            const auto code=SDL_GetScancodeFromName(value.c_str());
+            if (code==SDL_SCANCODE_UNKNOWN) throw std::runtime_error("Unknown keyboard binding "+value);
+            return code;
+        };
+        const auto button=[](std::string value) {
+            const auto code=SDL_GetGamepadButtonFromString(value.c_str());
+            if (code==SDL_GAMEPAD_BUTTON_INVALID) throw std::runtime_error("Unknown gamepad button "+value);
+            return code;
+        };
+        for (const auto& binding:buttons)
+            if (keyboard.contains(binding.name)) keymap.emplace(binding.key,SDL_SCANCODE_UNKNOWN);
+        std::set<SDL_Scancode> assigned;
+        std::set<SDL_GamepadButton> assignedPad;
+        for (const auto& binding:buttons) {
+            if (keyboard.contains(binding.name)) {
+                const auto physical=key(keyboard.at(binding.name));
+                if (!assigned.insert(physical).second) throw std::runtime_error("Duplicate keyboard action binding");
+                keymap[physical]=binding.key;
+            }
+            if (gamepad.contains(binding.name)) {
+                const auto physical=button(gamepad.at(binding.name));
+                if (!assignedPad.insert(physical).second) throw std::runtime_error("Duplicate gamepad action binding");
+                padmap.emplace(physical,binding.key);
+            }
+        }
+        for (const auto& binding:buttons)
+            if (!gamepad.contains(binding.name)) padmap.try_emplace(binding.button,binding.key);
+        constexpr const char* directions[]{"left","right","up","down"};
+        for (std::size_t i=0;i<movement.size();++i)
+            if (keyboard.contains(directions[i])) movement[i]={key(keyboard.at(directions[i]))};
+        deadzone=config.value("gamepadDeadzone",deadzone);
+        if (!(deadzone>=0.f && deadzone<.9f)) throw std::runtime_error("Gamepad deadzone must be in [0,.9)");
+    }
+
+    void add(SDL_JoystickID id) {
+        if (devices.contains(id)) return;
+        if (auto* device=SDL_OpenGamepad(id))
+            devices.emplace(id,std::unique_ptr<SDL_Gamepad,decltype(&SDL_CloseGamepad)>{device,SDL_CloseGamepad});
+    }
+
+    SDL_FPoint analog() const {
+        SDL_FPoint direction{};
+        for (const auto& [id,device]:devices) {
+            auto* pad=device.get();
+            const auto down=[&](auto button){ return int(SDL_GetGamepadButton(pad,button)); };
+            const auto x=down(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)-down(SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+            const auto y=down(SDL_GAMEPAD_BUTTON_DPAD_DOWN)-down(SDL_GAMEPAD_BUTTON_DPAD_UP);
+            if (x || y) return {float(x),float(y)};
+            const SDL_FPoint axis{SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFTX)/32768.f,
+                                  SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFTY)/32768.f};
+            if (std::hypot(axis.x,axis.y)>std::max(deadzone,std::hypot(direction.x,direction.y))) direction=axis;
+        }
+        return direction;
+    }
 };
 
 struct Element {
@@ -193,6 +283,17 @@ SDL_FRect rectangle(const Json& item, float defaultWidth, float defaultHeight) {
     return {item.value("x",0.f),item.value("y",0.f),item.value("width",defaultWidth),item.value("height",defaultHeight)};
 }
 
+double scanlineIntegral(double y,const cn::CrtScanlines& settings) {
+    const auto position=y-settings.offset;
+    const auto periods=std::floor(position/settings.pitch);
+    const auto band=std::clamp(position-periods*settings.pitch,0.,settings.thickness);
+    const auto previous=periods*(settings.thickness-settings.softness);
+    if (settings.softness==0.) return previous+band;
+    const auto leading=std::min(band,settings.softness);
+    const auto trailing=std::max(0.,band-(settings.thickness-settings.softness));
+    return previous+band-leading+(leading*leading-trailing*trailing)/(2.*settings.softness);
+}
+
 struct Level {
     std::string id,name,mapId;
     int width = 480, height = 270;
@@ -203,6 +304,7 @@ struct Level {
     std::string cameraTarget;
     SDL_FPoint cameraTargetPosition{};
     cn::LayerMask visibleLayers=cn::allLayers;
+    std::optional<cn::CrtScanlines> scanlines;
     std::unique_ptr<cn::Map2D> map;
     struct Trigger {
         std::string id, label;
@@ -215,6 +317,30 @@ struct Level {
         Json conditions;
     };
     std::map<std::string,Json> visibility;
+    std::map<std::string,std::set<std::string,std::less<>>,std::less<>> stateChoices;
+    std::map<std::string,cn::VariableRef,std::less<>> stateVariables;
+    Json objectStates=Json::object();
+    struct Entity { std::string tag; std::optional<SDL_FPoint> position; };
+    std::map<std::string,Entity,std::less<>> entities;
+    struct Npc {
+        cn::NpcRoutine routine;
+        SDL_FPoint position;
+        std::vector<SDL_FPoint> route;
+        std::size_t next=0;
+        const cn::NpcDestination* destination=nullptr;
+        float retry=0.f;
+    };
+    std::map<std::string,Npc,std::less<>> npcs;
+    std::map<std::string,cn::PortableProp,std::less<>> portable;
+    struct Animation {
+        cn::SpriteAnimation data;
+        SDL_FPoint anchor;
+        int layer;
+        std::string clip;
+        std::size_t frame=0;
+        unsigned ticks=0;
+    };
+    std::map<std::string,Animation,std::less<>> animations;
     Json variables = Json::object();
     Json combatNodes = Json::array();
     std::set<std::string,std::less<>> objectIds;
@@ -224,6 +350,7 @@ struct Level {
     std::vector<Pickup> pickups;
     std::vector<Element> elements;
     std::vector<std::pair<std::string,cn::UiDocument>> ui;
+    std::set<std::string,std::less<>> closedCanvases;
     std::vector<Novel> novels;
     struct Emitter {
         cn::AudioSource source;
@@ -232,10 +359,62 @@ struct Level {
     };
     std::map<std::string, Emitter> audioSources;
     cn::SceneMusic music;
+    cn::Weather weather{};
     std::string autoplay, backgroundScene, backgroundSpawn, backgroundMap, combatClearedFlag;
     int clearStars=0;
     bool saveNovel=false;
 };
+
+bool hasAnimation(const Level& level,std::string_view id,std::string_view clip) {
+    const auto found=level.animations.find(id);
+    return found!=level.animations.end() && found->second.data.clips.contains(clip);
+}
+
+bool playAnimation(Level& level,std::string_view id,std::string_view clip) {
+    if (!hasAnimation(level,id,clip)) return false;
+    auto& animation=level.animations.find(id)->second;
+    animation.clip=clip;
+    animation.frame=0;
+    animation.ticks=0;
+    return true;
+}
+
+void moveNpc(Level& level,const std::string& id,Level::Npc& npc,SDL_FPoint point) {
+    const SDL_FPoint delta{point.x-npc.position.x,point.y-npc.position.y};
+    const auto translate=[&](SDL_FRect& bounds) { bounds.x+=delta.x; bounds.y+=delta.y; };
+    for (auto& sprite:level.map->sprites) if (sprite.objectId==id) {
+        translate(sprite.bounds);
+        sprite.depth+=delta.y;
+        if (sprite.cover) translate(*sprite.cover);
+    }
+    if (const auto shape=level.map->furniture.find(id);shape!=level.map->furniture.end()) {
+        translate(shape->second.artwork);
+        translate(shape->second.footprint);
+    }
+    for (auto& trigger:level.triggers) if (trigger.id==id) translate(trigger.bounds);
+    for (auto& light:level.map->lights) if (light.id==id) light.translate(delta);
+    if (const auto emitter=level.audioSources.find(id);emitter!=level.audioSources.end()) {
+        emitter->second.position.x+=delta.x;
+        emitter->second.position.y+=delta.y;
+    }
+    level.entities.at(id).position=npc.position=point;
+}
+
+Json npcPositions(const Level& level) {
+    auto result=Json::object();
+    for (const auto& [id,npc]:level.npcs) result[id]={npc.position.x,npc.position.y};
+    return result;
+}
+
+void restoreNpcPositions(Level& level,const Json& positions) {
+    for (auto& [id,npc]:level.npcs) {
+        const auto saved=positions.find(id);
+        if (saved==positions.end()) continue;
+        const SDL_FPoint point{saved->at(0),saved->at(1)};
+        if (std::isfinite(point.x) && std::isfinite(point.y) &&
+            cn::canStand(*level.map,point,npc.routine.footprint)) moveNpc(level,id,npc,point);
+    }
+}
 
 using MapAddress=std::pair<std::string,std::string>;
 using DoorStates=std::map<std::string,bool,std::less<>>;
@@ -351,7 +530,8 @@ MapProgressTable readMapProgress(const Project& project,const Json& save) {
 
 Level load(const Project& project,const std::string& id,const cn::UiSources& overrides,
            const cn::UiSources& novelSources,const cn::ItemCatalog& items,
-           std::string_view requestedMap={}) {
+           std::string_view requestedMap={},const Json& objectStates=Json::object(),
+           const Json* currentGame=nullptr,const Json* currentLocal=nullptr) {
     const auto layoutFor=[&](const fs::path& file,std::optional<cn::UiRole> role) {
         const auto source=overrides.find(fs::weakly_canonical(file));
         return source==overrides.end()?cn::uiDocument(file,role):cn::uiDocument(file,source->second,role);
@@ -362,11 +542,15 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
     };
     Level level;
     level.id = id;
-    const auto source = project.readScene(id);
+    auto source = project.readScene(id);
     level.name=source.value("name",id);
     level.music = cn::readSceneMusic(source);
+    level.weather=cn::readWeather(source);
     const auto game = cn::variableDefaults(project.data);
     level.variables = cn::variableDefaults(source);
+    auto stateLocal=level.variables;
+    if (currentLocal) for (const auto& [key,value]:currentLocal->items())
+        if (stateLocal.contains(key)) cn::setVariable({cn::VariableRef::Scope::Scene,key},stateLocal,stateLocal,value);
     if (!source.value("enabled",true)) return level;
     level.backgroundScene = source.value("backgroundScene", std::string{});
     level.backgroundSpawn = source.value("backgroundSpawn", std::string{});
@@ -376,7 +560,24 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
     level.clearStars=source.value("clearStars",0);
     if (!level.combatClearedFlag.empty() && !game.at(level.combatClearedFlag).is_boolean())
         throw std::runtime_error("Combat clear flag must reference a boolean variable");
-    const auto& sceneObjects=source.at("objects");
+    auto& sceneObjects=source.at("objects");
+    const auto projectStates=[&](auto& self,Json& nodes)->void {
+        for (auto& node:nodes) {
+            if (node.contains("states")) {
+                const auto object=node.at("id").get<std::string>();
+                const auto binding=cn::objectStateVariable(node);
+                const auto initial=cn::readInitialObjectState(node,currentGame?currentGame:&game,&stateLocal);
+                auto& choices=level.stateChoices[object];
+                for (const auto& entry:node.at("states")) choices.insert(entry.at("id").get<std::string>());
+                if (binding) level.stateVariables.emplace(object,*binding);
+                const auto active=binding?initial:objectStates.value(object,initial);
+                node=cn::applyObjectState(node,active);
+                level.objectStates[object]=active;
+            }
+            if (node.contains("children")) self(self,node.at("children"));
+        }
+    };
+    projectStates(projectStates,sceneObjects);
     const auto* activeMap=cn::sceneMap(source,requestedMap);
     const auto* activeMechanic=activeMap?cn::topDownMechanic(sceneObjects,activeMap->at("id").get_ref<const std::string&>()):nullptr;
     if (const auto* map=activeMap) {
@@ -406,6 +607,7 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                 level.cameraTargetPosition=cn::cameraTargetPosition(*level.map,*target);
             }
         level.visibleLayers=cn::readLayerMask(camera,"cullingMask");
+        level.scanlines=cn::readCrtScanlines(node);
         level.camera={node.value("x",level.width/2.f),node.value("y",level.height/2.f)};
         hasCamera=true;
     };
@@ -451,6 +653,33 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
             const auto type = cn::sceneObjectType(node);
             if (type=="TopDownMechanic" && &node!=activeMechanic) continue;
             if (type=="Map2D" && node.at("id")!=level.mapId) continue;
+            const auto position=node.contains("x") && node.contains("y")?
+                std::optional{SDL_FPoint{node.at("x"),node.at("y")}}:std::nullopt;
+            const auto& id=node.at("id").get_ref<const std::string&>();
+            level.entities.emplace(id,Level::Entity{cn::objectTag(node),position});
+            if (level.map && node.contains("routine")) {
+                auto routine=cn::readNpcRoutine(node);
+                for (const auto& entry:routine.schedule)
+                    if (!entry.spawn.empty() && !level.map->spawns.contains(entry.spawn))
+                        throw std::runtime_error(id+" references unknown NPC spawn "+entry.spawn);
+                auto bounds=rectangle(node,16,16);
+                if (const auto geometry=level.map->furniture.find(id);geometry!=level.map->furniture.end())
+                    bounds=geometry->second.footprint;
+                const SDL_FPoint feet{bounds.x+bounds.w*.5f,bounds.y+bounds.h};
+                level.npcs.emplace(id,Level::Npc{std::move(routine),feet});
+                level.entities.at(id).position=feet;
+            }
+            if (level.map && node.contains("animation")) {
+                auto definition=cn::readSpriteAnimation(project,node);
+                const auto bounds=rectangle(node,16,16);
+                const auto initial=definition.initial;
+                level.animations.emplace(id,Level::Animation{std::move(definition),
+                    {bounds.x+bounds.w*.5f,bounds.y+bounds.h},cn::objectLayer(node),initial});
+            }
+            if (level.map && node.contains("portable")) {
+                if (!level.map->props.contains(id)) throw std::runtime_error("Missing floor footprint for "+id);
+                level.portable.emplace(id,cn::readPortableProp(node));
+            }
             if (node.contains("visibility")) level.visibility.emplace(node.at("id"),node.at("visibility"));
             const auto asset = node.value("asset",std::string{});
             if (!activeMechanic && !roleCamera && cn::hasCameraComponent(node)) setCamera(node);
@@ -461,6 +690,8 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                     if (layout->role==cn::UiRole::Rpg && !novelCanvases.contains(node.at("id").get<std::string>())) {
                         applyCanvasSettings(*layout,node);
                         level.ui.emplace_back(node.at("id"),std::move(*layout));
+                        if (!node.value("canvas",Json::object()).value("openOnStart",true))
+                            level.closedCanvases.insert(node.at("id").get<std::string>());
                     }
                 }
                 else {
@@ -567,6 +798,12 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                                [&](const auto& novel) { return novel.id == action.target; })
                            : action.kind == Kind::ToggleLight ? !level.map || std::none_of(level.map->lights.begin(), level.map->lights.end(),
                                [&](const auto& light) { return light.id == action.target; })
+                           : action.kind == Kind::ScriptEvent ? std::ranges::none_of(level.gameplayScripts,
+                               [&](const auto& entry) { return entry.first==action.target; })
+                           : action.kind == Kind::OpenUi || action.kind == Kind::CloseUi || action.kind == Kind::ToggleUi ?
+                               std::ranges::none_of(level.ui,[&](const auto& layer){ return layer.first==action.target; })
+                           : action.kind == Kind::SetState ? !level.stateChoices.contains(action.target) ||
+                               !level.stateChoices.at(action.target).contains(action.value.get_ref<const std::string&>())
                            : false;
         if (missing) throw std::runtime_error("Unknown interaction target " + action.target + " on " + trigger.id);
         if (action.kind == Kind::PlayAudio || action.kind == Kind::StopAudio || action.kind == Kind::SetAudioEnabled) {
@@ -614,6 +851,11 @@ public:
         : project_(std::move(project)), commands_(std::move(commands)), setupUi_(std::move(setupUi)), window_(nullptr,SDL_DestroyWindow), renderer_(nullptr,SDL_DestroyRenderer),
           font_(nullptr,TTF_CloseFont), heading_(nullptr,TTF_CloseFont) {
         simulationSeed_=options.seed;
+        debugEnabled_=options.debugConsole;
+        playerInput_.configure(project_.data);
+        int controllers=0;
+        const std::unique_ptr<SDL_JoystickID,decltype(&SDL_free)> detected(SDL_GetGamepads(&controllers),SDL_free);
+        if (detected) for (int i=0;i<controllers;++i) playerInput_.add(detected.get()[i]);
         if (options.embeddedPreview && options.preview.empty())
             throw std::runtime_error("--embedded-preview requires a Studio preview session");
         if (options.embeddedPreview) {
@@ -635,9 +877,11 @@ public:
         font_.reset(TTF_OpenFont(fontPath.string().c_str(),13));
         heading_.reset(TTF_OpenFont(fontPath.string().c_str(),28));
         if (!font_ || !heading_) throw std::runtime_error(SDL_GetError());
-        language_ = options.language.empty() ? project_.data.value("language", std::string{}) : options.language;
-        strings_=cn::uiTranslations(project_.root(),language_);
+        defaultLanguage_=project_.data.value("language",std::string{});
+        language_ = options.language.empty() ? defaultLanguage_ : options.language;
+        strings_=cn::uiTranslations(project_.root(),language_,defaultLanguage_);
         audio_.setBusGains(cn::readAudioBusGains(project_.data));
+        audio_.setMusicDucking(cn::readMusicDucking(project_.data));
         saveFile_ = options.saveFile;
         gameId_=project_.data.value("packageName",std::string{});
         const bool normalLaunch=!options.frames && options.screenshot.empty();
@@ -714,13 +958,7 @@ public:
                 throw std::runtime_error("Novel not found in the selected scene: " + options.novel);
         }
         for (int i = 0; i < options.advance; ++i) nextLine();
-        for (const auto& direction : options.movement) {
-            if (!level_.map) throw std::runtime_error("--move requires a map");
-            const auto steps = std::max(1, int(std::ceil(std::hypot(direction.x, direction.y))));
-            for (int step = 0; step < steps; ++step) {
-                if (move(direction.x / steps, direction.y / steps, .016f)) break;
-            }
-        }
+        for (const auto& direction : options.movement) replayMovement(direction);
         for (const auto& id : options.interactions) {
             if (!interact(id)) throw std::runtime_error("Object unavailable or out of reach: " + id);
         }
@@ -728,7 +966,8 @@ public:
             if (input=="advance") nextLine();
             else if (input.starts_with("interact:")) {
                 if (!interact(input.substr(9))) throw std::runtime_error("Object unavailable or out of reach: " + input.substr(9));
-            } else if (input.starts_with("choose:")) {
+            } else if (input.starts_with("move:")) replayMovement(movementOffset(input.substr(5)));
+            else if (input.starts_with("choose:")) {
                 const auto option=std::stoi(input.substr(7));
                 if (option<1 || !choose(static_cast<std::size_t>(option-1)))
                     throw std::runtime_error("Unavailable dialogue choice: " + input);
@@ -748,6 +987,13 @@ public:
                     throw std::runtime_error("Canvas button not found or blocked: "+input.substr(9));
                 runUiActions();
             } else if (input=="strike") strikeRequested_=true;
+            else if (input.starts_with("pad:")) {
+                const auto button=SDL_GetGamepadButtonFromString(input.c_str()+4);
+                if (button==SDL_GAMEPAD_BUTTON_INVALID) throw std::runtime_error("Unknown gamepad input: "+input);
+                gamepadButton(button,true);
+                gamepadButton(button,false);
+            }
+            else if (input.starts_with("debug:") && debugEnabled_) debugCommand(input.substr(6));
             else throw std::runtime_error("Unknown input: " + input);
         }
     }
@@ -795,6 +1041,7 @@ public:
         if (!opts.profileOutput.empty()) startProfile(opts.profileOutput);
         int frame = 0;
         while (!quit_) {
+            const auto frameStarted=SDL_GetTicksNS();
             const auto now = SDL_GetTicks();
             const auto wasPaused = paused_;
             if (!opts.preview.empty() && now >= nextControlCheck) {
@@ -821,7 +1068,11 @@ public:
                     audioSettingsFile=std::move(file);
                     audioSettingsStamp=stamp;
                     try {
-                        audio_.setBusGains(cn::readAudioBusGains(cn::readJson(audioSettingsFile)));
+                        const auto settings=cn::readJson(audioSettingsFile);
+                        const auto gains=cn::readAudioBusGains(settings);
+                        const auto ducking=cn::readMusicDucking(settings);
+                        audio_.setBusGains(gains);
+                        audio_.setMusicDucking(ducking);
                     } catch (const std::exception& error) {
                         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Cannot update preview audio buses: %s", error.what());
                     }
@@ -850,6 +1101,8 @@ public:
             cn::ProfileTimer uiTimer(profile?&sample.rmlUiMs:nullptr);
             const auto drewUi=drawUi(profile);
             uiTimer.stop();
+            drawScanlines(drewUi);
+            if (debugOpen_) drawDebugConsole();
             if (!opts.screenshot.empty() && (!opts.frames || frame+1>=opts.frames)) {
                 std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> image(
                     SDL_RenderReadPixels(renderer_.get(),nullptr),SDL_DestroySurface);
@@ -869,17 +1122,23 @@ public:
                                             opts.frames || !opts.screenshot.empty())) {
                 auto doors = Json::object();
                 if (level_.map) for (const auto& door : level_.map->doors) doors[door.id] = door.open;
+                auto lights=Json::object();
+                if (level_.map) for (const auto& light:level_.map->lights) lights[light.id]=light.active();
                 auto audio = Json::object();
                 for (const auto& [id, emitter] : level_.audioSources) {
                     const auto playback = audio_.sourceStatus(id);
                     audio[id] = {{"enabled", emitter.active}, {"loop", emitter.source.loop},
+                                 {"volume",emitter.source.volume},{"bus",emitter.source.bus==cn::AudioBus::Ui?"ui":"sfx"},
                                  {"playing", playback.state == AudioSystem::State::Playing}, {"loops", playback.loops}};
                 }
                 const auto* story=textNovel_?&textNovel_->frame():nullptr;
+                auto canvases=Json::array();
+                for (const auto& entry:openCanvases_) canvases.push_back(entry.id);
                 cn::writeJson(opts.stateFile,{{"audioSources",audio},{"scene",level_.id},{"novel",novel_},{"frame",frame},
                     {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
                     {"novelBlock",block_},{"novelLine",line_},
-                    {"novelText",story?story->text:std::string{}},{"novelChoices",story?story->choices:std::vector<std::string>{}},
+                    {"novelText",story?translateNovel(story->text):std::string{}},
+                    {"novelChoices",story?translatedChoices(*story):std::vector<std::string>{}},
                     {"novelBackground",story?story->background:std::string{}},{"novelSprites",story?Json(story->sprites):Json::array()},
                     {"novelSpriteLift",{spriteLift(0),spriteLift(1),spriteLift(2)}},
                     {"menu",menu_==Menu::Save?"save":menu_==Menu::Load?"load":menu_==Menu::Settings?"settings":
@@ -888,8 +1147,16 @@ public:
                     {"novelCanSkip",canSkipLine_},{"novelCanRollback",!novelRollback_.empty()},{"novelHistory",historyData()},
                     {"menuNotice",menuNotice_},{"textSize",textSize_},{"masterVolume",masterVolume_},
                     {"novelVoicePlaying",audio_.dialogueState() == AudioSystem::State::Playing},
-                    {"gameVariables",gameVariables_},{"sceneVariables",sceneVariables_.at(level_.id)},{"doors",doors},
+                    {"gameVariables",gameVariables_},{"sceneVariables",sceneVariables_.at(level_.id)},{"doors",doors},{"openCanvases",canvases},
+                    {"objectStates",level_.objectStates},
+                    {"itemContainers",containers_.save()},{"clock",clock_.snapshot()},{"lights",lights},{"crafting",crafting_.save()},
+                    {"questProgress",quests_.save()},
+                    {"npcPositions",npcPositions(level_)},
+                    {"animations",animationState()},
+                    {"particles",effects_.count()},
+                    {"debugResult",debugResult_},
                     {"mapObjects",mapObjectPositions()},
+                    {"grabbedProp",grabbedProp_},
                     {"combat",combat_?combat_->state():Json{}},{"inventory",inventory_.save()},{"health",combatHealth_},
                     {"inventoryOpen",inventoryOpen_},{"inventoryFocus",inventoryFocus_},
                     {"inventorySelected",inventorySelected_},{"inventoryNotice",inventoryNotice_},{"speedBoost",speedBoost_}});
@@ -898,7 +1165,12 @@ public:
             if (!lastFrame) {
                 if (!paused_) ++frame;
                 cn::ProfileTimer delayTimer(profile?&sample.delayMs:nullptr);
-                SDL_Delay(paused_?30:12);
+                if (paused_) SDL_Delay(30);
+                else {
+                    constexpr auto frameInterval=SDL_NS_PER_SECOND/cn::simulationTicksPerSecond;
+                    const auto work=SDL_GetTicksNS()-frameStarted;
+                    if (work<frameInterval) SDL_DelayPrecise(frameInterval-work);
+                }
             }
             frameTimer.stop();
             if (profile) {
@@ -924,12 +1196,16 @@ private:
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window_;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> previewSurface_{nullptr,SDL_DestroySurface};
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer_;
+    std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)> scanlineTexture_{nullptr,SDL_DestroyTexture};
+    std::optional<std::pair<cn::CrtScanlines,int>> scanlineMask_;
     std::unique_ptr<TTF_Font, decltype(&TTF_CloseFont)> font_, heading_;
-    std::string language_;
+    std::string language_,defaultLanguage_;
     cn::UiSources uiOverrides_,novelSources_;
     cn::ScriptSources scriptSources_;
     std::unique_ptr<cn::ResponsiveUi> ui_;
     std::string uiNovel_;
+    struct OpenCanvas { std::string id; bool dismissOnEscape; };
+    std::vector<OpenCanvas> openCanvases_;
     AudioSystem audio_;
     Level level_;
     std::optional<Level> background_;
@@ -937,7 +1213,6 @@ private:
     std::string gameId_;
     enum class Menu { None, Save, Load, Settings, History };
     Menu menu_=Menu::None;
-    static constexpr int saveSlotCount=3;
     int overwriteSlot_=0,textSize_=100,masterVolume_=100;
     std::string menuNotice_;
     std::vector<cn::UiListRow> saveSlots_;
@@ -965,17 +1240,45 @@ private:
     std::map<std::string,Json> sceneVariables_;
     MapProgressTable mapProgress_;
     Json mapProps_=Json::object();
+    Json scriptState_=Json::object();
+    Json objectStates_=Json::object();
+    Json npcProgress_=Json::object();
     struct GameplayInstance {
         std::string object,asset;
         std::unique_ptr<LuaGameplay> script;
+        cn::ScriptTimers timers;
+        cn::ScriptSubscriptions subscriptions;
     };
     std::vector<GameplayInstance> gameplay_;
     std::unique_ptr<cn::CombatWorld> combat_;
     std::vector<cn::MapSprite> actorSprites_;
     double worldTime_=0.;
     std::optional<std::uint32_t> simulationSeed_;
+    PlayerInput playerInput_;
+    std::string grabbedProp_;
+    bool debugEnabled_=false,debugOpen_=false;
+    std::string debugInput_,debugResult_;
     int combatHealth_=5;
     cn::ItemCatalog items_;
+    cn::ContainerCatalog containerCatalog_=cn::readContainerCatalog(project_);
+    cn::ItemContainers containers_{containerCatalog_};
+    cn::GameClock clock_{project_.data};
+    cn::CraftingCatalog craftingCatalog_=cn::readCraftingCatalog(project_.data,containerCatalog_);
+    cn::Crafting crafting_{craftingCatalog_};
+    cn::QuestCatalog questCatalog_=cn::readQuestCatalog(project_.data,containerCatalog_);
+    cn::QuestBook quests_{questCatalog_};
+    using GameplayNotice=std::pair<std::string,Json>;
+    std::deque<GameplayNotice> notices_;
+    std::deque<cn::ScriptEvent> scriptEvents_;
+    cn::WorldEffects effects_;
+    struct DeferredInteraction {
+        std::vector<cn::InteractionAction> actions;
+        std::string source;
+        bool onEnter;
+        unsigned ticks;
+    };
+    std::vector<DeferredInteraction> deferredInteractions_;
+    std::optional<std::pair<std::string,int>> itemMenu_;
     cn::Inventory inventory_;
     bool inventoryOpen_=false;
     int inventoryFocus_=0,inventorySelected_=-1;
@@ -1046,7 +1349,7 @@ private:
 
     void refreshSlots() {
         saveSlots_.clear();
-        for (int slot=1;slot<=saveSlotCount;++slot) {
+        for (int slot=1;slot<=cn::manualSaveSlotCount;++slot) {
             const auto number=std::to_string(slot);
             cn::UiListRow row;
             row.id="slot-"+number;
@@ -1058,9 +1361,26 @@ private:
             row.selected=slot==overwriteSlot_;
             row.text=translate("Empty");
             if (occupied) {
+                row.deleteAction="saves.delete "+number;
                 try {
                     const auto saved=cn::readJson(slotFile(slot));
                     row.text=saved.at("caption");
+                    if (const auto metadata=saved.find("metadata");metadata!=saved.end() && metadata->is_object()) {
+                        if (const auto stamp=metadata->find("savedAtUnix");stamp!=metadata->end() &&
+                            stamp->is_number_integer() && *stamp>=0 && *stamp<=SDL_MAX_SINT64/SDL_NS_PER_SECOND) {
+                            SDL_DateTime date{};
+                            if (SDL_TimeToDateTime(stamp->get<Sint64>()*SDL_NS_PER_SECOND,&date,true)) {
+                                char formatted[32];
+                                std::snprintf(formatted,sizeof(formatted),"%04d-%02d-%02d %02d:%02d",
+                                    date.year,date.month,date.day,date.hour,date.minute);
+                                row.text+=" · "+std::string(formatted);
+                            }
+                        }
+                        if (const auto day=metadata->find("day");day!=metadata->end() && day->is_number_integer())
+                            row.text+=" · "+translate("Day")+" "+day->dump();
+                        if (const auto quality=metadata->find("quality");quality!=metadata->end() && quality->is_number_integer())
+                            row.text+=" · "+translate("Quality")+" "+quality->dump();
+                    }
                 } catch (const std::exception&) {
                     row.text=translate("Unreadable save");
                 }
@@ -1124,12 +1444,7 @@ private:
                 overwriteSlot_=slot;
                 menuNotice_=translate("Select the same slot again to overwrite it");
             } else {
-                auto saved=saveData();
-                if (level_.saveNovel && textNovel_) {
-                    const auto& frame=textNovel_->frame();
-                    saved["caption"]=frame.wait==cn::NovelFrame::Wait::Choice?translate("Open choice"):translate(frame.text);
-                } else saved["caption"]=translate(level_.name);
-                cn::writeDurableText(file,saved.dump(2)+'\n');
+                writeGameSave(file,saveCaption());
                 overwriteSlot_=0;
                 menuNotice_=translate("Game saved");
             }
@@ -1140,18 +1455,52 @@ private:
         }
     }
 
+    std::string saveCaption() const {
+        if (level_.saveNovel && textNovel_) {
+            const auto& frame=textNovel_->frame();
+            return frame.wait==cn::NovelFrame::Wait::Choice?translate("Open choice"):translateNovel(frame.text);
+        }
+        return translateKey("scene."+level_.id+".name",level_.name);
+    }
+
+    bool runSlotRequest(const cn::SaveSlotRequest& request) {
+        using Kind=cn::SaveSlotRequest::Kind;
+        if (profile_.empty()) return false;
+        const auto generation=sceneGeneration_;
+        try {
+            const auto file=slotFile(request.slot);
+            if (request.kind==Kind::Load) {
+                if (!resume(file)) menuNotice_=translate("Could not load this save");
+            } else if (request.kind==Kind::Delete) {
+                const auto removed=fs::remove(file);
+                if (menu_==Menu::Save || menu_==Menu::Load) {
+                    if (overwriteSlot_==request.slot) overwriteSlot_=0;
+                    menuNotice_=translate(removed?"Save deleted":"Empty");
+                    refreshSlots();
+                }
+            } else if (canSaveGame()) writeGameSave(file,saveCaption());
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Save slot operation failed: %s",error.what());
+            if (menu_!=Menu::None) menuNotice_=translate("Could not change this save");
+        }
+        return sceneGeneration_!=generation;
+    }
+
     bool runMenuAction(std::string_view command) {
         if (command=="settings.open") showMenu(Menu::Settings);
         else if (command=="novel.history") showMenu(Menu::History);
         else if (command=="saves.open save") showMenu(Menu::Save);
         else if (command=="saves.open load") showMenu(Menu::Load);
         else if (command=="menu.back") closeMenu();
-        else if (command.starts_with("saves.slot ")) {
-            const auto value=command.substr(11);
+        else if (command.starts_with("saves.slot ") || command.starts_with("saves.delete ")) {
+            const bool remove=command.starts_with("saves.delete ");
+            const auto value=command.substr(remove?13:11);
             int slot=0;
             const auto parsed=std::from_chars(value.data(),value.data()+value.size(),slot);
-            if (parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && slot>=1 && slot<=saveSlotCount)
-                useSlot(slot);
+            if (parsed.ec==std::errc{} && parsed.ptr==value.data()+value.size() && slot>=1 && slot<=cn::manualSaveSlotCount) {
+                if (!remove) useSlot(slot);
+                else if (menu_==Menu::Save || menu_==Menu::Load) runSlotRequest({cn::SaveSlotRequest::Kind::Delete,slot});
+            }
         } else if (command.starts_with("settings.")) {
             if (menu_!=Menu::Settings || profile_.empty()) return true;
             int size=textSize_,volume=masterVolume_;
@@ -1195,6 +1544,14 @@ private:
         Json props=Json::object();
         MapProgressTable maps;
         int health=5;
+        Json scripts=Json::object();
+        Json objectStates=Json::object();
+        std::optional<cn::ItemContainers> containers;
+        std::optional<cn::GameClock> clock;
+        std::optional<cn::Crafting> crafting;
+        std::optional<cn::QuestBook> quests;
+        std::deque<cn::ScriptEvent> globalEvents;
+        Json npcs=Json::object();
     };
 
     struct PreparedScene {
@@ -1203,12 +1560,27 @@ private:
         std::optional<Level> background;
         std::optional<fs::path> music;
         float musicFade=0.f;
+        cn::AudioLoop musicLoop;
         std::vector<GameplayInstance> gameplay;
         std::unique_ptr<cn::CombatWorld> combat;
+        std::vector<std::pair<cn::InteractionAction::Kind,std::string>> canvasActions;
+        std::vector<GameplayNotice> notices;
+        std::deque<cn::ScriptEvent> scriptEvents;
     };
 
     SceneState sceneState() const {
-        return {gameVariables_,sceneVariables_,mapProps_,mapProgress_,combatHealth_};
+        SceneState state{gameVariables_,sceneVariables_,mapProps_,mapProgress_,combatHealth_,scriptState_,
+            objectStates_,containers_,clock_,crafting_,quests_};
+        state.npcs=currentNpcProgress();
+        for (const auto& event:scriptEvents_)
+            if (event.scope==cn::ScriptEventScope::Global) state.globalEvents.push_back(event);
+        return state;
+    }
+
+    Json currentNpcProgress() const {
+        auto result=npcProgress_;
+        if (!level_.npcs.empty()) result[level_.id][level_.mapId]=npcPositions(level_);
+        return result;
     }
 
     static Json restoreVariables(Json variables,const Json& saved) {
@@ -1216,6 +1588,37 @@ private:
         for (const auto& [name,value]:saved.items())
             if (variables.contains(name)) cn::setVariable({cn::VariableRef::Scope::Game,name},variables,variables,value);
         return variables;
+    }
+
+    static const Json& scriptData(const Json& scripts,std::string_view scene,std::string_view object) {
+        static const auto empty=Json::object();
+        const auto entries=scripts.find(scene);
+        if (entries!=scripts.end()) {
+            const auto entry=entries->find(object);
+            if (entry!=entries->end()) return *entry;
+        }
+        return empty;
+    }
+
+    static Json restoreScriptData(const Json& save) {
+        const auto envelope=save.find("scriptState");
+        if (envelope==save.end()) return Json::object();
+        if (!envelope->at("version").is_number_integer() || envelope->at("version")!=1)
+            throw std::runtime_error("Unsupported saved script state version");
+        const auto& scenes=envelope->at("scenes");
+        if (!scenes.is_object()) throw std::runtime_error("Invalid saved script state");
+        const auto validate=[](auto& self,const Json& value,int depth)->void {
+            if (depth>17) throw std::runtime_error("Saved script value is nested too deeply");
+            if (value.is_structured()) for (const auto& entry:value) self(self,entry,depth+1);
+        };
+        for (const auto& scene:scenes) {
+            if (!scene.is_object()) throw std::runtime_error("Invalid saved script scene");
+            for (const auto& state:scene) {
+                if (!state.is_object() || state.dump().size()>65536) throw std::runtime_error("Invalid saved script data");
+                validate(validate,state,0);
+            }
+        }
+        return scenes;
     }
 
     void applyScriptVariables(const cn::ScriptChanges& changes,Json& game,Json& local) const {
@@ -1248,25 +1651,49 @@ private:
     }
 
     bool runGameplay(GameplayInstance& instance,LuaGameplay::Callback callback,
-                     std::string_view event={},float dt=0.f) {
+                     std::string_view event={},float dt=0.f,const Json& payload=nullptr,
+                     std::string_view source={}) {
         if (!instance.script || !instance.script->has(callback)) return false;
         std::optional<PreparedScene> next;
         try {
             auto& local=sceneVariables_.at(level_.id);
             cn::MapPropEdit world(project_,level_.map?&*level_.map:nullptr,level_.objectIds,level_.player,combat_.get());
-            const auto changes=instance.script->run(callback,gameVariables_,local,event,dt,&world);
+            const auto changes=instance.script->run(callback,gameVariables_,local,{
+                .event=event,.source=source,.payload=&payload,.world=&world,.dt=dt,
+                .canvases=[this](std::string_view id)->std::optional<bool> {
+                    if (!canvas(id)) return std::nullopt;
+                    return canvasOpen(id);
+                },
+                .entities=[this](std::string_view id,std::string_view desired) { return objectState(level_,id,desired); },
+                .savedState=&scriptData(scriptState_,level_.id,instance.object),.slotsAvailable=!profile_.empty(),
+                .inventory=&containers_,.clock=&clock_,.timers=&instance.timers,.crafting=&crafting_,.quests=&quests_,
+                .eventsAvailable=true,.audioSource=[this](std::string_view id) { return level_.audioSources.contains(std::string(id)); },
+                .entityQuery=[this,&world](std::string_view selector,bool tag) { return queryEntities(level_,selector,tag,&world,combat_.get()); },
+                .animation=[this](std::string_view id,std::string_view clip) { return hasAnimation(level_,id,clip); }
+            });
             const bool worldChanged=world.changed();
             const bool variablesChanged=!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty();
             if (!changes.loadScene.empty()) {
+                if (changes.slot || changes.entityState || !changes.animations.empty())
+                    throw std::runtime_error("A Lua callback cannot combine a scene transition with a slot, state or animation change");
                 auto state=sceneState();
                 applyScriptVariables(changes,state.game,state.variables.at(level_.id));
+                if (changes.scriptState) state.scripts[level_.id][instance.object]=*changes.scriptState;
+                if (changes.inventory) state.containers=*changes.inventory;
+                if (changes.clock) state.clock=*changes.clock;
+                if (changes.crafting) state.crafting=*changes.crafting;
+                if (changes.quests) state.quests=*changes.quests;
+                queueScriptEvents(state.globalEvents,changes.events,true);
                 if (worldChanged) world.remember(state.props[level_.id][level_.mapId]);
                 next=prepareScene(changes.loadScene,std::move(state));
             } else {
-                if (variablesChanged) {
-                    auto game=gameVariables_;
-                    auto scene=local;
+                if (changes.entityState && worldChanged)
+                    throw std::runtime_error("A Lua callback cannot combine object state and map prop edits");
+                if (variablesChanged || changes.entityState) {
+                    auto game=gameVariables_,scene=local;
                     applyScriptVariables(changes,game,scene);
+                    if (changes.entityState && !setObjectState(changes.entityState->first,changes.entityState->second,game,scene))
+                        return false;
                     gameVariables_=std::move(game);
                     local=std::move(scene);
                 }
@@ -1274,10 +1701,28 @@ private:
                     world.remember(mapProps_[level_.id][level_.mapId]);
                     world.apply();
                 }
-                if (variablesChanged || worldChanged) {
-                    syncWorld();
-                    if (callback==LuaGameplay::Callback::Event) checkpoint();
+                for (const auto& [operation,id]:changes.canvases) setCanvas(operation,id);
+                if (changes.scriptState) scriptState_[level_.id][instance.object]=*changes.scriptState;
+                if (changes.inventory) containers_=*changes.inventory;
+                if (changes.crafting) crafting_=*changes.crafting;
+                if (changes.quests) quests_=*changes.quests;
+                queueNotices(changes.inventoryEvents);
+                queueNotices(changes.questEvents);
+                for (const auto& name:changes.subscriptions) if (instance.subscriptions.size()<64) instance.subscriptions.insert(name);
+                queueScriptEvents(scriptEvents_,changes.events);
+                if (changes.clock) {
+                    const auto previousDay=clock_.day();
+                    const auto previousPhase=std::string(clock_.phase());
+                    clock_=*changes.clock;
+                    clockChanged(previousDay,previousPhase);
                 }
+                if (changes.timers) instance.timers=*changes.timers;
+                if (variablesChanged || worldChanged || changes.entityState) syncWorld();
+                for (const auto& [id,clip]:changes.animations) playAnimation(level_,id,clip);
+                for (const auto& edit:changes.audio) applyAudioEdit(edit);
+                if (changes.slot && runSlotRequest(*changes.slot)) return true;
+                if ((variablesChanged || worldChanged || changes.scriptState || changes.entityState || changes.inventory || changes.clock) &&
+                    callback!=LuaGameplay::Callback::FixedUpdate && source.empty()) checkpoint();
             }
         } catch (const std::exception& error) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"%s (%s): %s",instance.object.c_str(),instance.asset.c_str(),error.what());
@@ -1289,6 +1734,17 @@ private:
         return true;
     }
 
+    bool scriptEvent(std::string_view object,std::string_view event,const Json& payload,
+                     LuaGameplay::Callback callback,std::string_view source) {
+        const auto target=std::ranges::find(gameplay_,object,&GameplayInstance::object);
+        if (target!=gameplay_.end() && target->script) {
+            if (!target->script->has(callback)) callback=LuaGameplay::Callback::Event;
+            return runGameplay(*target,callback,event,0.f,payload,source);
+        }
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"No active gameplay script on %.*s",int(object.size()),object.data());
+        return false;
+    }
+
     bool scriptEvent(std::string_view argument) {
         const auto separator=argument.find(' ');
         if (separator==std::string_view::npos || separator==0 || separator+1==argument.size()) {
@@ -1296,44 +1752,153 @@ private:
             return false;
         }
         const auto object=argument.substr(0,separator);
-        const auto target=std::ranges::find(gameplay_,object,&GameplayInstance::object);
-        if (target!=gameplay_.end())
-            return runGameplay(*target,LuaGameplay::Callback::Event,argument.substr(separator+1));
-        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"No active gameplay script on %.*s",int(object.size()),object.data());
-        return false;
+        auto event=argument.substr(separator+1);
+        Json payload;
+        if (const auto end=event.find(' ');end!=std::string_view::npos && end!=0) {
+            const auto remainder=event.substr(end+1);
+            auto parsed=Json::parse(remainder,nullptr,false);
+            if (!parsed.is_discarded()) {
+                payload=std::move(parsed);
+                event=event.substr(0,end);
+            }
+        }
+        return scriptEvent(object,event,payload,LuaGameplay::Callback::Event,{});
     }
 
     bool stepGameplay(float dt) {
-        for (auto& entry:gameplay_)
+        for (auto& entry:gameplay_) {
+            if (entry.script && !entry.timers.empty()) {
+                for (const auto id:entry.timers.step())
+                    if (const auto event=entry.timers.take(id);event &&
+                        runGameplay(entry,LuaGameplay::Callback::Event,event->name,0.f,event->payload))
+                        return true;
+            }
             if (runGameplay(entry,LuaGameplay::Callback::FixedUpdate,{},dt)) return true;
+        }
         return false;
+    }
+
+    void queueNotices(const std::vector<GameplayNotice>& events) {
+        for (const auto& event:events) {
+            if (notices_.size()>=256) break;
+            notices_.push_back(event);
+        }
+    }
+
+    bool dispatchNotices() {
+        using Callback=LuaGameplay::Callback;
+        const auto count=std::min<std::size_t>(notices_.size(),64);
+        for (std::size_t index=0;index<count;++index) {
+            const auto [name,payload]=std::move(notices_.front());
+            notices_.pop_front();
+            const auto callback=name=="on_item_added"?Callback::ItemAdded:
+                                name=="on_item_removed"?Callback::ItemRemoved:
+                                name=="on_day_changed"?Callback::DayChanged:
+                                name=="on_phase_changed"?Callback::PhaseChanged:
+                                name=="quest.stage_changed"?Callback::QuestStageChanged:
+                                name=="quest.completed"?Callback::QuestCompleted:Callback::InventoryFull;
+            for (auto& instance:gameplay_)
+                if (runGameplay(instance,callback,name,0.f,payload)) return true;
+        }
+        return false;
+    }
+
+    static void queueScriptEvents(std::deque<cn::ScriptEvent>& destination,const auto& events,bool globalOnly=false) {
+        for (const auto& event:events) {
+            if (destination.size()>=256) break;
+            if (!globalOnly || event.scope==cn::ScriptEventScope::Global) destination.push_back(event);
+        }
+    }
+
+    bool dispatchScriptEvents() {
+        const auto count=std::min<std::size_t>(scriptEvents_.size(),64);
+        for (std::size_t i=0;i<count;++i) {
+            const auto [name,payload,scope]=std::move(scriptEvents_.front());
+            scriptEvents_.pop_front();
+            if (questAction(name,false)) { syncWorld(); checkpoint(); }
+            for (auto& instance:gameplay_)
+                if (instance.subscriptions.contains({scope,name}) &&
+                    runGameplay(instance,LuaGameplay::Callback::Event,name,0.f,payload)) return true;
+        }
+        return false;
+    }
+
+    void clockChanged(int previousDay,std::string_view previousPhase) {
+        if (clock_.day()!=previousDay) queueNotices({{"on_day_changed",clock_.snapshot()}});
+        if (clock_.phase()!=previousPhase) {
+            queueNotices({{"on_phase_changed",clock_.snapshot()}});
+            syncWorld();
+        }
     }
 
     std::string startGameplay(PreparedScene& prepared,bool restoring) {
         auto& next=prepared.level;
         auto& game=prepared.state.game;
         auto& local=prepared.state.variables.at(next.id);
-        for (auto& entry:prepared.gameplay) {
-            if (!entry.script->has(LuaGameplay::Callback::Start)) continue;
-            try {
-                cn::MapPropEdit world(project_,next.map.get(),next.objectIds,next.player,prepared.combat.get());
-                const auto changes=entry.script->run(LuaGameplay::Callback::Start,game,local,{},0.f,&world);
-                if (restoring) {
-                    // Set up the new VM's private state while keeping the checkpoint authoritative.
-                    auto checkedGame=game,checkedLocal=local;
-                    applyScriptVariables(changes,checkedGame,checkedLocal);
-                    if (!changes.loadScene.empty()) throw std::runtime_error("on_start cannot change the scene while restoring a save");
-                    continue;
+        prepared.canvasActions.clear();
+        prepared.notices.clear();
+        prepared.scriptEvents.clear();
+        const auto canvasLookup=[&](std::string_view id)->std::optional<bool> {
+            using Kind=cn::InteractionAction::Kind;
+            if (std::ranges::none_of(next.ui,[&](const auto& entry){ return entry.first==id; })) return std::nullopt;
+            auto open=!next.closedCanvases.contains(id);
+            for (const auto& [operation,target]:prepared.canvasActions)
+                if (target==id) open=operation==Kind::ToggleUi?!open:operation==Kind::OpenUi;
+            return open;
+        };
+        using Callback=LuaGameplay::Callback;
+        for (const auto callback:{Callback::Start,Callback::Load}) {
+            if (callback==Callback::Load && !restoring) break;
+            for (auto& entry:prepared.gameplay) {
+                if (!entry.script->has(callback)) continue;
+                try {
+                    cn::MapPropEdit world(project_,next.map.get(),next.objectIds,next.player,prepared.combat.get());
+                    const auto changes=entry.script->run(callback,game,local,{
+                        .world=&world,.canvases=canvasLookup,
+                        .entities=[&](std::string_view id,std::string_view desired)->std::optional<std::string> {
+                            return desired.empty()?objectState(next,id,desired):std::nullopt;
+                        },
+                        .savedState=&scriptData(prepared.state.scripts,next.id,entry.object),
+                        .inventory=&*prepared.state.containers,.clock=&*prepared.state.clock,.timers=&entry.timers,
+                        .crafting=&*prepared.state.crafting,.quests=&*prepared.state.quests,.eventsAvailable=true,
+                        .entityQuery=[&](std::string_view selector,bool tag) {
+                            return queryEntities(next,selector,tag,&world,prepared.combat.get());
+                        },
+                        .animation=[&](std::string_view id,std::string_view clip) { return hasAnimation(next,id,clip); }
+                    });
+                    if (restoring && !changes.loadScene.empty())
+                        throw std::runtime_error("A Lua hook cannot change the scene while restoring a save");
+                    if (changes.timers) entry.timers=*changes.timers;
+                    entry.subscriptions.insert(changes.subscriptions.begin(),changes.subscriptions.end());
+                    if (restoring && callback==Callback::Start) {
+                        // Prepare the VM's private state while keeping the checkpoint authoritative.
+                        auto checkedGame=game,checkedLocal=local;
+                        applyScriptVariables(changes,checkedGame,checkedLocal);
+                        continue;
+                    }
+                    applyScriptVariables(changes,game,local);
+                    if (changes.scriptState) prepared.state.scripts[next.id][entry.object]=*changes.scriptState;
+                    if (changes.inventory) prepared.state.containers=*changes.inventory;
+                    if (changes.clock) prepared.state.clock=*changes.clock;
+                    if (changes.crafting) prepared.state.crafting=*changes.crafting;
+                    if (changes.quests) prepared.state.quests=*changes.quests;
+                    prepared.notices.insert(prepared.notices.end(),changes.questEvents.begin(),changes.questEvents.end());
+                    queueScriptEvents(prepared.scriptEvents,changes.events);
+                    prepared.notices.insert(prepared.notices.end(),changes.inventoryEvents.begin(),changes.inventoryEvents.end());
+                    if (world.changed()) {
+                        world.remember(prepared.state.props[next.id][next.mapId]);
+                        world.apply();
+                    }
+                    projectVariableStates(next,game,local,prepared.state.objectStates.value(next.id,Json::object()),
+                        prepared.state.props,prepared.state.clock->phase(),prepared.combat.get(),false);
+                    for (const auto& [id,clip]:changes.animations) playAnimation(next,id,clip);
+                    prepared.canvasActions.insert(prepared.canvasActions.end(),changes.canvases.begin(),changes.canvases.end());
+                    if (projectConditions(next,game,local,false,prepared.state.clock->phase()) && prepared.combat)
+                        prepared.combat->obstaclesChanged();
+                    if (!changes.loadScene.empty()) return changes.loadScene;
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(entry.object+" ("+entry.asset+"): "+error.what());
                 }
-                applyScriptVariables(changes,game,local);
-                if (world.changed()) {
-                    world.remember(prepared.state.props[next.id][next.mapId]);
-                    world.apply();
-                }
-                if (projectConditions(next,game,local,false) && prepared.combat) prepared.combat->obstaclesChanged();
-                if (!changes.loadScene.empty()) return changes.loadScene;
-            } catch (const std::exception& error) {
-                throw std::runtime_error(entry.object+" ("+entry.asset+"): "+error.what());
             }
         }
         return {};
@@ -1343,9 +1908,16 @@ private:
                                std::optional<SDL_FPoint> savedPlayer={}) {
         PreparedScene prepared;
         prepared.state=std::move(state);
+        if (!prepared.state.containers) prepared.state.containers.emplace(containerCatalog_);
+        if (!prepared.state.clock) prepared.state.clock.emplace(project_.data);
+        if (!prepared.state.crafting) prepared.state.crafting.emplace(craftingCatalog_);
+        if (!prepared.state.quests) prepared.state.quests.emplace(questCatalog_);
         for (int hop=sceneOpenDepth_;hop<32;++hop) {
             prepared.combat.reset();
-            prepared.level=load(project_,id,uiOverrides_,novelSources_,items_,map);
+            const auto variables=prepared.state.variables.find(id);
+            prepared.level=load(project_,id,uiOverrides_,novelSources_,items_,map,
+                prepared.state.objectStates.value(id,Json::object()),&prepared.state.game,
+                variables==prepared.state.variables.end()?nullptr:&variables->second);
             auto& next=prepared.level;
             auto& game=prepared.state.game;
             auto [entry,inserted]=prepared.state.variables.try_emplace(id,next.variables);
@@ -1360,14 +1932,19 @@ private:
             if (next.music.mode==cn::MusicMode::Stop) {
                 prepared.music=fs::path{};
                 prepared.musicFade=next.music.fadeSeconds;
+                prepared.musicLoop={};
             } else if (!next.music.asset.empty() && (next.music.mode==cn::MusicMode::Replace ||
                        (level_.id.empty() && hop==sceneOpenDepth_))) {
                 prepared.music=project_.asset(next.music.asset);
                 prepared.musicFade=next.music.fadeSeconds;
+                prepared.musicLoop=next.music.loop;
             }
             prepared.background.reset();
             if (!next.backgroundScene.empty()) {
-                prepared.background=load(project_,next.backgroundScene,uiOverrides_,novelSources_,items_,next.backgroundMap);
+                const auto variables=prepared.state.variables.find(next.backgroundScene);
+                prepared.background=load(project_,next.backgroundScene,uiOverrides_,novelSources_,items_,next.backgroundMap,
+                    prepared.state.objectStates.value(next.backgroundScene,Json::object()),&prepared.state.game,
+                    variables==prepared.state.variables.end()?nullptr:&variables->second);
                 auto& background=*prepared.background;
                 restoreProps(background,prepared.state.props);
                 if (background.map && !next.backgroundSpawn.empty())
@@ -1375,7 +1952,7 @@ private:
             }
             if (next.map) {
                 auto& progress=prepared.state.maps[{id,next.mapId}];
-                cn::applyLightConditions(*next.map,game,local);
+                cn::applyLightConditions(*next.map,game,local,prepared.state.clock->phase());
                 prepared.combat=std::make_unique<cn::CombatWorld>(project_,*next.map,next.combatNodes,progress.combat,
                     scriptSources_,prepared.state.health,maxHealth(game),simulationSeed_);
                 if (!prepared.combat->active()) prepared.combat.reset();
@@ -1385,12 +1962,14 @@ private:
                 }
             }
             next.combatNodes.clear();
-            projectConditions(next,game,local,true);
+            projectConditions(next,game,local,true,prepared.state.clock->phase());
             if (savedPlayer && next.map && cn::canWalk(*next.map,cn::playerBody(*next.map,*savedPlayer)) &&
                 (!prepared.combat || prepared.combat->playerCanMove(*savedPlayer,*savedPlayer))) {
                 next.player=*savedPlayer;
-                projectConditions(next,game,local,true);
+                projectConditions(next,game,local,true,prepared.state.clock->phase());
             }
+            if (!next.npcs.empty())
+                restoreNpcPositions(next,prepared.state.npcs.value(id,Json::object()).value(next.mapId,Json::object()));
             prepared.gameplay=loadGameplay(next);
             const auto redirect=startGameplay(prepared,savedPlayer.has_value());
             if (redirect.empty()) {
@@ -1399,6 +1978,7 @@ private:
                     if (novel.program) cn::validateNovel(*novel.program,project_,novel.mode,game,local,novel.entry);
                 return prepared;
             }
+            queueScriptEvents(prepared.state.globalEvents,prepared.scriptEvents,true);
             id=redirect;
             spawn={};
             map={};
@@ -1434,7 +2014,22 @@ private:
         level_ = std::move(prepared.level);
         combat_=std::move(prepared.combat);
         gameplay_=std::move(prepared.gameplay);
-        if (prepared.music) audio_.transitionMusic(*prepared.music,prepared.musicFade);
+        scriptState_=std::move(prepared.state.scripts);
+        objectStates_=std::move(prepared.state.objectStates);
+        npcProgress_=std::move(prepared.state.npcs);
+        containers_=std::move(*prepared.state.containers);
+        clock_=std::move(*prepared.state.clock);
+        crafting_=std::move(*prepared.state.crafting);
+        quests_=std::move(*prepared.state.quests);
+        notices_.clear();
+        scriptEvents_=std::move(prepared.state.globalEvents);
+        deferredInteractions_.clear();
+        grabbedProp_.clear();
+        effects_.reset(simulationSeed_.value_or(0));
+        itemMenu_.reset();
+        queueNotices(prepared.notices);
+        queueScriptEvents(scriptEvents_,prepared.scriptEvents);
+        if (prepared.music) audio_.transitionMusic(*prepared.music,prepared.musicFade,prepared.musicLoop);
         worldTime_=0.;
         strikeRequested_=false;
         inventoryOpen_=false;
@@ -1447,7 +2042,12 @@ private:
         press_.clear();
         block_.clear();
         focus_ = -1;
+        openCanvases_.clear();
+        std::ranges::stable_sort(level_.ui,{},[](const auto& layer){ return layer.second.order; });
+        for (const auto& [id,document]:level_.ui)
+            if (!level_.closedCanvases.contains(id)) openCanvases_.push_back({id,false});
         reloadUi();
+        for (const auto& [operation,id]:prepared.canvasActions) setCanvas(operation,id);
         restoreWorldPresentation();
         if (startAutoplay && !level_.autoplay.empty()) showNovel(level_.autoplay);
         if (save) checkpoint();
@@ -1455,15 +2055,71 @@ private:
 
     bool hasModalInterface() const {
         return pauseMenuOpen_ || menu_!=Menu::None ||
-            std::ranges::any_of(level_.ui, [](const auto& layer) { return layer.second.modal; });
+            std::ranges::any_of(openCanvases_,[&](const auto& entry) { return canvas(entry.id)->modal; });
+    }
+
+    const cn::UiDocument* canvas(std::string_view id) const {
+        const auto layer=std::ranges::find_if(level_.ui,[&](const auto& item){ return item.first==id; });
+        return layer==level_.ui.end()?nullptr:&layer->second;
+    }
+
+    void showCanvas(const OpenCanvas& entry,bool modalBelow) {
+        auto document=*canvas(entry.id);
+        if (entry.dismissOnEscape) {
+            // Documents opened by gameplay sit above the authored HUD and below the system menus.
+            constexpr int top=std::numeric_limits<int>::max()-2;
+            document.order=top;
+            document.modal=document.modal || modalBelow;
+        }
+        ui().open("hud:"+entry.id,document,entry.dismissOnEscape);
+    }
+
+    bool canvasOpen(std::string_view id) const {
+        return std::ranges::find(openCanvases_,id,&OpenCanvas::id)!=openCanvases_.end();
+    }
+
+    void refreshCanvasModality() {
+        bool modalBelow=false;
+        for (const auto& entry:openCanvases_) {
+            const auto modal=canvas(entry.id)->modal;
+            if (entry.dismissOnEscape) ui_->setModal("hud:"+entry.id,modal || modalBelow);
+            modalBelow=modalBelow || modal;
+        }
+    }
+
+    void setCanvas(cn::InteractionAction::Kind operation,const std::string& id) {
+        using Kind=cn::InteractionAction::Kind;
+        if (!canvas(id)) throw std::runtime_error("Unknown scene Canvas "+id);
+        const auto found=std::ranges::find(openCanvases_,id,&OpenCanvas::id);
+        if (operation==Kind::OpenUi || (operation==Kind::ToggleUi && found==openCanvases_.end())) {
+            if (found!=openCanvases_.end()) return;
+            const OpenCanvas entry{id,true};
+            ui().setVariables(gameVariables_,sceneVariables_.at(level_.id));
+            const auto modalBelow=std::ranges::any_of(openCanvases_,[&](const auto& open){ return canvas(open.id)->modal; });
+            showCanvas(entry,modalBelow);
+            openCanvases_.push_back(entry);
+        } else {
+            if (found==openCanvases_.end()) return;
+            ui_->close("hud:"+id);
+            openCanvases_.erase(found);
+            refreshCanvasModality();
+        }
+        if (previewHost_) previewHost_->clearKeys();
+        worldPress_.reset();
+        press_.clear();
+        strikeRequested_=false;
+        itemMenu_.reset();
     }
 
     void reloadUi() {
         uiNovel_.clear();
         if (ui_) { ui_->clear(); ui_->setLanguage(language_); }
-        if (ui_ || !level_.ui.empty()) ui().setVariables(gameVariables_,sceneVariables_.at(level_.id));
-        std::ranges::stable_sort(level_.ui,{},[](const auto& layer){ return layer.second.order; });
-        for (const auto& [key,document] : level_.ui) ui().open("hud:"+key,document);
+        if (ui_ || !openCanvases_.empty()) ui().setVariables(gameVariables_,sceneVariables_.at(level_.id));
+        bool modalBelow=false;
+        for (const auto& entry:openCanvases_) {
+            showCanvas(entry,modalBelow);
+            modalBelow=modalBelow || canvas(entry.id)->modal;
+        }
         if (setupUi_) setupUi_(level_.id,ui());
     }
 
@@ -1500,6 +2156,80 @@ private:
         if (!ui_ || ui_->empty()) return false;
         cn::UiState state;
         state.title=project_.name();
+        state.gameDay=clock_.day();
+        state.dayPhase=clock_.phase();
+        state.daySeconds=clock_.seconds();
+        for (const auto& [id,definition]:questCatalog_) {
+            const auto progress=quests_.status(id);
+            if (!progress.at("unlocked").get<bool>()) continue;
+            for (const auto& goal:progress.at("objectives")) {
+                const auto title=translateKey("quest."+id+".title",definition.title)+" · "+
+                    translateKey("quest."+id+"."+progress.at("stage").get<std::string>()+"."+goal.at("id").get<std::string>(),
+                                 goal.at("title"));
+                const auto count=goal.at("count").dump()+"/"+goal.at("target").dump();
+                state.questObjectives.push_back({id+"/"+goal.at("id").get<std::string>(),title,count,{},
+                    progress.at("ready").get<bool>()?"quest.claim "+id:std::string{}});
+            }
+        }
+        for (const auto& [id,recipe]:craftingCatalog_.recipes) {
+            cn::UiListRow row{id,translateKey("recipe."+id+".name",recipe.name),recipe.station,{},"craft.start "+id};
+            row.disabled=!crafting_.canCraft(id,containers_,gameVariables_);
+            state.recipes.push_back(std::move(row));
+        }
+        for (const auto& [id,station]:craftingCatalog_.stations) {
+            const auto orders=crafting_.queue(id);
+            for (std::size_t i=0;i<orders.size();++i) {
+                const auto recipe=orders[i].at("recipe").get<std::string>();
+                const auto number=std::to_string(i+1);
+                const auto seconds=static_cast<int>(std::ceil(orders[i].at("seconds").get<double>()));
+                state.craftQueue.push_back({id+"-"+number,translateKey("recipe."+recipe+".name",craftingCatalog_.recipes.at(recipe).name),
+                    id+" · "+std::to_string(seconds)+" s",{},"craft.cancel "+id+" "+number});
+            }
+        }
+        for (const auto& [container,definition]:containerCatalog_.containers) {
+            state.itemContainers.push_back({container,container,{},{},"items.sort "+container});
+            for (int index=1;index<=definition.capacity;++index) {
+                cn::UiItemSlot slot;
+                slot.index=index;
+                slot.container=container;
+                slot.dropKey=container+" "+std::to_string(index);
+                slot.action="items.select "+slot.dropKey;
+                slot.selected=containers_.selected(container)==index;
+                if (const auto* stack=containers_.stack(container,index)) {
+                    slot.id=stack->item;
+                    slot.count=stack->count;
+                    slot.quality=stack->quality;
+                    const auto& item=containerCatalog_.items.at(slot.id);
+                    slot.name=translateKey("item."+stack->item+".name",item.name);
+                    slot.description=translateKey("item."+stack->item+".description",item.description);
+                    slot.icon=item.icon;
+                    slot.category=item.category;
+                    slot.weight=item.weight;
+                    if (itemMenu_ && itemMenu_->first==container && itemMenu_->second==index) {
+                        slot.contextMenu=true;
+                        if (!item.useEvent.empty())
+                            state.itemMenu.push_back({"item-menu-use",translate("Use"),{},{},"items.use "+slot.dropKey});
+                        bool split=false,merge=false;
+                        const auto limit=std::min(item.stackLimit,definition.stackLimit);
+                        for (int other=1;other<=definition.capacity;++other) {
+                            if (other==index) continue;
+                            const auto* destination=containers_.stack(container,other);
+                            if (!destination) split=split || slot.count>1;
+                            else if (destination->item==slot.id && destination->quality==slot.quality && destination->count<limit)
+                                merge=true;
+                        }
+                        if (split) state.itemMenu.push_back({"item-menu-split",translate("Split in half"),{},{},"items.half "+slot.dropKey});
+                        if (merge) state.itemMenu.push_back({"item-menu-merge",translate("Merge stacks"),{},{},"items.collect "+slot.dropKey});
+                        for (const auto& [target,rules]:containerCatalog_.containers) {
+                            if (target==container || !containers_.canAdd(target,slot.id,slot.count,slot.quality)) continue;
+                            state.itemMenu.push_back({"item-menu-move-"+target,translate("Move to")+" "+target,{}, {},
+                                                      "items.relocate "+slot.dropKey+" "+target});
+                        }
+                    }
+                } else slot.name=translate("Empty");
+                state.itemSlots.push_back(std::move(slot));
+            }
+        }
         cn::applyRpgUiVariables(state,gameVariables_,sceneVariables_.at(level_.id),translate("Encounter"));
         if (combat_ && combat_->engaged() && !cn::combatSafeAt(*level_.map,level_.player)) {
             state.hasLives=true;
@@ -1529,29 +2259,29 @@ private:
         state.masterVolume=masterVolume_;
         if (textNovel_) {
             const auto& frame=textNovel_->frame();
-            cn::applyNovelFrame(state,project_,frame,novel->mode,[this](const auto& text){ return translate(text); });
+            cn::applyNovelFrame(state,project_,frame,novel->mode,[this](const auto& text){ return translateNovel(text); });
             state.novelLeftLift=spriteLift(0);
             state.novelCenterLift=spriteLift(1);
             state.novelRightLift=spriteLift(2);
             constexpr std::size_t recentMessages=4;
             const auto count=std::min(history_.size(),recentMessages);
             for (auto line=history_.end()-count;line!=history_.end();++line)
-                state.novelMessages.push_back({translate(line->speaker),translate(line->text),line->choice});
+                state.novelMessages.push_back({translateNovel(line->speaker),translateNovel(line->text),line->choice});
             if (state.novelMessages.empty() && frame.wait==cn::NovelFrame::Wait::Line)
                 state.novelMessages.push_back({state.speaker,state.text});
         } else if (document) {
             const auto& lines=novelLines_;
             if (line_<int(lines.size())) {
                 const auto& line=lines.at(line_);
-                state.speaker=translate(line.value("speaker",std::string{}));
-                state.text=translate(line.at("text"));
+                state.speaker=translateNovel(line.value("speaker",std::string{}));
+                state.text=translateNovel(line.at("text"));
                 const auto portrait=line.value("portrait",std::string{});
                 if (!portrait.empty()) state.portrait=project_.asset(portrait).generic_string();
                 state.canContinue=true;
             } else {
                 const auto options=choices(*novel);
                 for (std::size_t i=0;i<options.size();++i)
-                    state.choices.push_back({int(i),translate(options[i]->at("text"))});
+                    state.choices.push_back({int(i),translateNovel(options[i]->at("text"))});
                 state.canContinue=options.empty();
             }
         }
@@ -1570,8 +2300,8 @@ private:
             if (command.starts_with("ui.language ")) {
                 const auto language=command.substr(12);
                 try {
-                    const auto strings=cn::uiTranslations(project_.root(),language);
-                    if (language=="en" || !strings.empty()) {
+                    if (language=="en" || !cn::uiTranslations(project_.root(),language).empty()) {
+                        const auto strings=cn::uiTranslations(project_.root(),language,defaultLanguage_);
                         language_=language;
                         strings_=strings;
                         const bool restorePause=pauseMenuOpen_;
@@ -1638,7 +2368,7 @@ private:
         return runUiActions() || consumed;
     }
 
-    Json saveData() const {
+    Json saveData(const Json& scripts) const {
         Json save={{"saveVersion",1},{"scene",level_.id},{"map",level_.mapId},{"player",{level_.player.x,level_.player.y}},
             {"game",gameVariables_},{"scenes",sceneVariables_},{"mapState",saveMapProgress(mapProgress_)},{"health",combatHealth_},
             {"inventory",inventory_.save()},{"speedBoost",speedBoost_}};
@@ -1649,6 +2379,13 @@ private:
         }
         if (!historyLayout_.empty()) save["novelHistory"]=historyData();
         if (!mapProps_.empty()) save["mapObjects"]=mapProps_;
+        if (!scripts.empty()) save["scriptState"]={{"version",1},{"scenes",scripts}};
+        if (!objectStates_.empty()) save["objectStates"]=objectStates_;
+        if (auto npcs=currentNpcProgress();!npcs.empty()) save["npcPositions"]=std::move(npcs);
+        if (!containerCatalog_.containers.empty()) save["itemContainers"]=containers_.save();
+        if (clock_.enabled()) save["clock"]=clock_.save();
+        if (!craftingCatalog_.stations.empty()) save["crafting"]=crafting_.save();
+        if (!questCatalog_.empty()) save["questProgress"]=quests_.save();
         return save;
     }
 
@@ -1659,10 +2396,35 @@ private:
         return result;
     }
 
-    bool checkpoint() const {
+    void writeGameSave(const fs::path& file,const std::optional<std::string>& caption={}) {
+        auto scripts=scriptState_;
+        for (auto& entry:gameplay_) {
+            if (!entry.script || !entry.script->has(LuaGameplay::Callback::Save)) continue;
+            const auto changes=entry.script->run(LuaGameplay::Callback::Save,gameVariables_,sceneVariables_.at(level_.id),
+                {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&clock_});
+            if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
+                throw std::runtime_error("on_save may only change script save data: "+entry.object);
+            if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;
+        }
+        auto data=saveData(scripts);
+        if (caption) {
+            data["caption"]=*caption;
+            data["metadata"]={{"savedAtUnix",std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count()},{"scene",level_.id}};
+            if (clock_.enabled()) data["metadata"]["day"]=clock_.day();
+            else if (const auto value=gameVariables_.find("day");value!=gameVariables_.end() && value->is_number_integer())
+                data["metadata"]["day"]=*value;
+            if (const auto value=gameVariables_.find("quality");value!=gameVariables_.end() && value->is_number_integer())
+                data["metadata"]["quality"]=*value;
+            cn::writeDurableText(file,data.dump(2)+'\n');
+        } else cn::writeJson(file,data);
+        scriptState_=std::move(scripts);
+    }
+
+    bool checkpoint() {
         if (saveFile_.empty() || (!level_.map && !level_.saveNovel)) return true;
         try {
-            cn::writeJson(saveFile_,saveData());
+            writeGameSave(saveFile_);
             return true;
         } catch (const std::exception& error) {
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Could not save: %s", error.what());
@@ -1691,6 +2453,34 @@ private:
             state.game=restoreVariables(cn::variableDefaults(project_.data),save.at("game"));
             state.variables=save.at("scenes").get<decltype(sceneVariables_)>();
             state.maps=readMapProgress(project_,save);
+            state.scripts=restoreScriptData(save);
+            if (save.contains("itemContainers"))
+                state.containers=cn::ItemContainers::restore(containerCatalog_,save.at("itemContainers"));
+            if (save.contains("clock")) {
+                state.clock.emplace(project_.data);
+                state.clock->restore(save.at("clock"));
+            }
+            if (save.contains("crafting")) state.crafting=cn::Crafting::restore(craftingCatalog_,save.at("crafting"));
+            if (save.contains("questProgress")) state.quests=cn::QuestBook::restore(questCatalog_,save.at("questProgress"));
+            state.objectStates=save.value("objectStates",Json::object());
+            if (!state.objectStates.is_object()) throw std::runtime_error("Invalid saved object states");
+            for (const auto& states:state.objectStates) {
+                if (!states.is_object() || std::ranges::any_of(states,[](const auto& state){return !state.is_string();}))
+                    throw std::runtime_error("Invalid saved object state");
+            }
+            state.npcs=save.value("npcPositions",Json::object());
+            if (!state.npcs.is_object()) throw std::runtime_error("Invalid saved NPCs");
+            for (const auto& scene:state.npcs) {
+                if (!scene.is_object()) throw std::runtime_error("Invalid saved NPC scene");
+                for (const auto& map:scene) {
+                    if (!map.is_object()) throw std::runtime_error("Invalid saved NPC map");
+                    for (const auto& position:map)
+                        if (!position.is_array() || position.size()!=2 || !position.at(0).is_number() ||
+                            !position.at(1).is_number() || !std::isfinite(position.at(0).get<float>()) ||
+                            !std::isfinite(position.at(1).get<float>()))
+                            throw std::runtime_error("Invalid saved NPC position");
+                }
+            }
             const auto& player = save.at("player");
             if (!player.is_array() || player.size()!=2) throw std::runtime_error("Invalid saved player position");
             const SDL_FPoint point{player.at(0),player.at(1)};
@@ -1837,7 +2627,24 @@ private:
         return std::ranges::all_of(all,set) && std::ranges::none_of(none,set);
     }
 
-    bool meets(const Json& conditions) const { return meets(conditions,gameVariables_); }
+    bool meets(const Json& conditions) const {
+        if (!meets(conditions,gameVariables_)) return false;
+        if (const auto phase=conditions.find("phase");phase!=conditions.end() && *phase!=clock_.phase()) return false;
+        if (const auto quest=conditions.find("quest");quest!=conditions.end()) {
+            const auto status=quests_.status(quest->at("id").get_ref<const std::string&>());
+            if (status.is_null() || !status.at("unlocked")) return false;
+            for (const auto* key:{"stage","completed"})
+                if (quest->contains(key) && quest->at(key)!=status.at(key)) return false;
+        }
+        for (const auto& item:conditions.value("items",Json::array())) {
+            const auto quality=item.find("quality");
+            if (containers_.count(item.at("container").get_ref<const std::string&>(),
+                                  item.at("item").get_ref<const std::string&>(),
+                                  quality==item.end()?std::nullopt:std::optional{quality->get<int>()})
+                <item.value("count",1)) return false;
+        }
+        return true;
+    }
 
     bool playerUpgrade(std::string_view stat,const Json& variables) const {
         const auto config=project_.data.find("playerUpgrades");
@@ -1869,7 +2676,27 @@ private:
 
     void playSource(const std::string& id, const Level::Emitter& emitter) {
         if (!emitter.active || emitter.source.asset.empty()) return;
-        audio_.playSource(id, project_.asset(emitter.source.asset), emitter.source.loop, sourceGain(emitter), emitter.source.bus);
+        audio_.playSource(id,project_.asset(emitter.source.asset),emitter.source.loop,sourceGain(emitter),
+                          emitter.source.bus,emitter.source.loopPoints);
+    }
+
+    void applyAudioEdit(const cn::AudioEdit& edit) {
+        using Kind=cn::AudioEdit::Kind;
+        const auto found=level_.audioSources.find(edit.source);
+        if (found==level_.audioSources.end()) return;
+        auto& emitter=found->second;
+        switch (edit.kind) {
+        case Kind::Play: playSource(edit.source,emitter); break;
+        case Kind::Stop: audio_.stopSource(edit.source); break;
+        case Kind::Volume:
+            emitter.source.volume=edit.volume;
+            audio_.setSourceGain(edit.source,sourceGain(emitter));
+            break;
+        case Kind::Bus:
+            emitter.source.bus=edit.bus;
+            audio_.setSourceBus(edit.source,edit.bus);
+            break;
+        }
     }
 
     static bool audioSourceActive(const Level::Emitter& emitter,const Json& game,const Json& local) {
@@ -2000,11 +2827,16 @@ private:
         const auto& frame=textNovel_->frame();
         for (std::size_t i=0;i<novelHops_.size();++i)
             if (actors[i]!=frame.actors[i] || frame.sprites[i].empty()) novelHops_[i]=0.f;
+        for (const auto& [operation,id]:frame.canvases) {
+            if (canvas(id)) setCanvas(operation,id);
+            else if (level_.id!=cn::novelPreviewScene)
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Unavailable scene Canvas %s",id.c_str());
+        }
         presentTextNovel(novel);
     }
 
     float autoLineDelay(const cn::NovelFrame& frame) const {
-        const auto length=std::ranges::count_if(translate(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
+        const auto length=std::ranges::count_if(translateNovel(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
         return frame.seconds>0.f?frame.seconds:std::clamp(.85f+float(length)*.021f,1.3f,6.f);
     }
 
@@ -2083,7 +2915,7 @@ private:
         } else if (frame.wait==Wait::Line) {
             if (!still && playback_!=Playback::Skip && !frame.voice.empty()) audio_.playDialogue(project_.asset(frame.voice));
             if (novel.mode==cn::NovelMode::Overlay) {
-                const auto length=std::ranges::count_if(translate(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
+                const auto length=std::ranges::count_if(translateNovel(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
                 toastTimeout_=frame.seconds>0.f?frame.seconds:std::clamp(1.3f+float(length)*.045f,2.f,8.f);
             }
         }
@@ -2160,14 +2992,94 @@ private:
             enterScene(std::move(*prepared),true,true);
         } else if (kind == "load_scene") open(param);
         else if (kind == "main_menu") open(project_.startupScene());
-        else if (kind == "dismiss_ui") {
-            std::erase_if(level_.ui, [&](const auto& layer) { return layer.first == param; });
-            if (ui_) ui_->close("hud:"+param);
-            if (previewHost_) previewHost_->clearKeys();
-            worldPress_.reset();
+        else if (const auto operation=cn::canvasAction(kind)) setCanvas(*operation,param);
+        else if (kind=="quest.signal" || kind=="quest.claim") {
+            if (questAction(param,kind=="quest.claim")) { syncWorld(); checkpoint(); }
         }
+        else if (kind=="set_time" || kind=="teleport") {
+            std::istringstream input(param);
+            std::string extra;
+            bool applied=false;
+            if (kind=="set_time") {
+                int day;
+                double seconds;
+                if ((input>>day>>seconds) && !(input>>extra)) applied=setGameTime(day,seconds);
+            } else {
+                SDL_FPoint point{};
+                if ((input>>point.x>>point.y) && !(input>>extra)) applied=teleportPlayer(point);
+            }
+            if (applied) { syncWorld(); checkpoint(); }
+        }
+        else if (kind=="craft.start") {
+            if (crafting_.start(param,containers_,gameVariables_)) { syncWorld(); checkpoint(); }
+        } else if (kind=="craft.cancel") {
+            const auto separator=param.rfind(' ');
+            if (separator!=std::string::npos) {
+                const auto first=param.data()+separator+1,end=param.data()+param.size();
+                int index=0;
+                const auto parsed=std::from_chars(first,end,index);
+                if (parsed.ec==std::errc{} && parsed.ptr==end &&
+                    crafting_.cancel(std::string_view(param).substr(0,separator),index,containers_,gameVariables_)) {
+                    syncWorld();
+                    checkpoint();
+                }
+            }
+        }
+        else if (kind.starts_with("items.")) {
+            std::istringstream input(param);
+            std::string container,target,extra;
+            int slot=0,to=0,count=0;
+            bool changed=false;
+            if (kind=="items.context.close") {
+                itemMenu_.reset();
+            } else if (kind=="items.context") {
+                if ((input>>container>>slot) && !(input>>extra) && containers_.stack(container,slot)) itemMenu_.emplace(container,slot);
+                else itemMenu_.reset();
+            } else if (kind=="items.half" || kind=="items.collect" || kind=="items.use") {
+                if ((input>>container>>slot) && !(input>>extra)) {
+                    if (kind=="items.half") changed=containers_.splitHalf(container,slot);
+                    else if (kind=="items.collect") changed=containers_.mergeStack(container,slot);
+                    else if (const auto* stack=containers_.stack(container,slot)) {
+                        const auto& use=containerCatalog_.items.at(stack->item).useEvent;
+                        if (!use.empty()) queueScriptEvents(scriptEvents_,std::array{cn::ScriptEvent{use,
+                            {{"container",container},{"slot",slot},{"item",stack->item},{"quality",stack->quality}}}});
+                    }
+                }
+                itemMenu_.reset();
+            } else if (kind=="items.relocate") {
+                if ((input>>container>>slot>>target) && !(input>>extra)) changed=containers_.relocate(container,slot,target);
+                itemMenu_.reset();
+            } else if (kind=="items.sort") {
+                if ((input>>container) && !(input>>extra)) changed=containers_.sort(container);
+            } else if (kind=="items.select") {
+                if ((input>>container>>slot) && !(input>>extra)) changed=containers_.select(container,slot);
+            }
+            else if (kind=="items.move" || kind=="items.split" || kind=="items.merge") {
+                if (input>>container>>slot>>target>>to) {
+                    input>>std::ws;
+                    if (input.eof() || ((input>>count) && !(input>>extra))) {
+                        using Transfer=cn::ItemContainers::Transfer;
+                        const auto mode=kind=="items.move"?Transfer::Move:kind=="items.split"?Transfer::Split:Transfer::Merge;
+                        changed=containers_.transfer(container,slot,target,to,count,mode);
+                    }
+                }
+            }
+            if (changed) {
+                itemMenu_.reset();
+                checkpoint();
+            }
+        }
+        else if (kind == "dismiss_ui") { if (canvas(param)) setCanvas(cn::InteractionAction::Kind::CloseUi,param); }
         else if (kind == "start_novel") showNovel(param);
         else if (kind == "script_event") scriptEvent(param);
+        else if (kind == "set_state") {
+            const auto separator=param.find(' ');
+            if (separator==std::string::npos) throw std::runtime_error("Expected set_state <object ID> <state ID>");
+            if (setObjectState(param.substr(0,separator),param.substr(separator+1),gameVariables_,sceneVariables_.at(level_.id))) {
+                syncWorld();
+                checkpoint();
+            }
+        }
         else if (kind == "toggle_light") {
             if (!level_.map) return;
             auto& lights = level_.map->lights;
@@ -2193,11 +3105,12 @@ private:
     }
 
     bool available(const Level::Trigger& trigger) const {
-        return meets(trigger.conditions) && (!trigger.require ||
+        return meets(trigger.conditions) && (trigger.actions.empty() ||
+            std::ranges::any_of(trigger.actions,[&](const auto& entry){ return meets(entry.conditions); })) && (!trigger.require ||
             cn::variable(*trigger.require, gameVariables_, sceneVariables_.at(level_.id)).get<bool>());
     }
 
-    static bool projectConditions(Level& level,const Json& game,const Json& local,bool entering) {
+    static bool projectConditions(Level& level,const Json& game,const Json& local,bool entering,std::string_view phase) {
         if (!level.map) return false;
         const auto player=cn::playerBody(*level.map,level.player);
         bool collisionChanged=false;
@@ -2205,7 +3118,7 @@ private:
             const bool active=cn::variable(entry.activeWhen,game,local).get<bool>()==entry.activeWhenValue;
             collisionChanged|=std::exchange(entry.active,active)!=active;
         }
-        cn::applyLightConditions(*level.map,game,local);
+        cn::applyLightConditions(*level.map,game,local,phase);
         for (auto& light:level.map->lights) {
             const auto condition=level.visibility.find(light.id);
             if (condition!=level.visibility.end()) light.conditionMet=light.conditionMet && meets(condition->second,game);
@@ -2220,42 +3133,213 @@ private:
     }
 
     void syncWorld() {
-        const bool changed=projectConditions(level_,gameVariables_,sceneVariables_.at(level_.id),false);
+        auto& local=sceneVariables_.at(level_.id);
+        syncStateVariables(local);
+        const bool changed=projectConditions(level_,gameVariables_,local,false,clock_.phase());
         if (changed && combat_) combat_->obstaclesChanged();
         syncAudio();
     }
 
+    static std::optional<std::string> objectState(const Level& level,std::string_view id,std::string_view desired) {
+        const auto choice=level.stateChoices.find(id);
+        if (choice==level.stateChoices.end() || (!desired.empty() && !choice->second.contains(desired))) return std::nullopt;
+        return level.objectStates.at(std::string(id)).get<std::string>();
+    }
+
+    static Json queryEntities(const Level& level,std::string_view selector,bool byTag,const cn::MapPropEdit* world,
+                              const cn::CombatWorld* combat) {
+        const auto find=[&](std::string_view id,const Level::Entity* entity) {
+            auto position=world?world->position(id):std::nullopt;
+            if (!position && level.map && level.map->playerObjectId==id) position=level.player;
+            if (!position && combat) position=combat->actorPosition(id);
+            if (!position && entity) position=entity->position;
+            if (!position && !entity) return Json(nullptr);
+            Json item={{"id",id},{"tag",entity?entity->tag:"Untagged"}};
+            if (position) {
+                item["x"]=position->x;
+                item["y"]=position->y;
+            }
+            if (const auto state=objectState(level,id,{})) item["state"]=*state;
+            return item;
+        };
+        if (!byTag) {
+            const auto entity=level.entities.find(selector);
+            return find(selector,entity==level.entities.end()?nullptr:&entity->second);
+        }
+        auto entities=Json::array();
+        for (const auto& [id,entity]:level.entities)
+            if (selector.empty() || entity.tag==selector) entities.push_back(find(id,&entity));
+        if (level.map && (selector.empty() || selector=="Untagged"))
+            for (const auto& [id,prop]:level.map->props)
+                if (!level.entities.contains(id)) entities.push_back(find(id,nullptr));
+        return entities;
+    }
+
+    void rebuildObjectStates(Level& level,const Json& game,const Json& local,const Json& requested,const Json& props,
+                             std::string_view phase,cn::CombatWorld* combat,bool active) {
+        auto next=load(project_,level.id,uiOverrides_,novelSources_,items_,level.mapId,requested,&game,&local);
+        restoreProps(next,props);
+        next.player=level.player;
+        if (level.map && next.map) {
+            next.map->lamp=level.map->lamp;
+            for (auto& door:next.map->doors) {
+                const auto previous=std::ranges::find(level.map->doors,door.id,&cn::MapDoor::id);
+                if (previous!=level.map->doors.end()) door.open=previous->open;
+            }
+            for (auto& light:next.map->lights) {
+                const auto previous=std::ranges::find(level.map->lights,light.id,&cn::MapLight::id);
+                if (previous!=level.map->lights.end()) light.enabled=previous->enabled;
+            }
+            projectConditions(next,game,local,false,phase);
+            restoreNpcPositions(next,npcPositions(level));
+            if (cn::canWalk(*level.map,cn::playerBody(*level.map,level.player)) &&
+                !cn::canWalk(*next.map,cn::playerBody(*next.map,level.player)))
+                throw std::runtime_error("New collider overlaps the player");
+            *level.map=std::move(*next.map);
+            if (combat) combat->obstaclesChanged();
+        }
+        level.visibility=std::move(next.visibility);
+        level.triggers=std::move(next.triggers);
+        level.npcs=std::move(next.npcs);
+        level.entities=std::move(next.entities);
+        for (auto& [id,animation]:next.animations) {
+            const auto prior=level.animations.find(id);
+            if (prior!=level.animations.end() && level.objectStates.value(id,std::string{})==
+                next.objectStates.value(id,std::string{})) {
+                animation.clip=prior->second.clip;
+                animation.frame=prior->second.frame;
+                animation.ticks=prior->second.ticks;
+            }
+        }
+        level.animations=std::move(next.animations);
+        level.cameraTarget=std::move(next.cameraTarget);
+        level.cameraTargetPosition=next.cameraTargetPosition;
+        for (const auto& [id,state]:next.objectStates.items()) {
+            if (state==level.objectStates.at(id)) continue;
+            if (level.audioSources.erase(id) && active) audio_.stopSource(id);
+            if (const auto emitter=next.audioSources.find(id);emitter!=next.audioSources.end())
+                level.audioSources.emplace(id,std::move(emitter->second));
+        }
+        level.objectStates=std::move(next.objectStates);
+    }
+
+    void projectVariableStates(Level& level,const Json& game,const Json& local,const Json& requested,
+                               const Json& props,std::string_view phase,cn::CombatWorld* combat,bool active) {
+        if (std::ranges::any_of(level.stateVariables,[&](const auto& binding) {
+                return cn::variable(binding.second,game,local)!=level.objectStates.at(binding.first);
+            })) rebuildObjectStates(level,game,local,requested,props,phase,combat,active);
+    }
+
+    void syncStateVariables(Json& local) {
+        if (level_.stateVariables.empty()) return;
+        try {
+            projectVariableStates(level_,gameVariables_,local,objectStates_.value(level_.id,Json::object()),
+                mapProps_,clock_.phase(),combat_.get(),true);
+        } catch (const std::exception& error) {
+            for (const auto& [id,ref]:level_.stateVariables)
+                cn::setVariable(ref,gameVariables_,local,level_.objectStates.at(id));
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot apply state variables: %s",error.what());
+        }
+    }
+
+    bool setObjectState(const std::string& object,const std::string& state,Json& game,Json& local) {
+        const auto choice=level_.stateChoices.find(object);
+        if (choice==level_.stateChoices.end() || !choice->second.contains(state)) return false;
+        const auto binding=level_.stateVariables.find(object);
+        const bool bound=binding!=level_.stateVariables.end();
+        const auto previous=bound?cn::variable(binding->second,game,local):level_.objectStates.at(object);
+        if (previous==state && level_.objectStates.at(object)==state) return true;
+        try {
+            auto requested=objectStates_.value(level_.id,Json::object());
+            if (bound) cn::setVariable(binding->second,game,local,state);
+            else requested[object]=state;
+            rebuildObjectStates(level_,game,local,requested,mapProps_,clock_.phase(),combat_.get(),true);
+            if (!bound) objectStates_[level_.id]=std::move(requested);
+            return true;
+        } catch (const std::exception& error) {
+            if (bound) cn::setVariable(binding->second,game,local,previous);
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot set state of %s: %s",object.c_str(),error.what());
+            return false;
+        }
+    }
+
+    bool questAction(std::string_view target,bool claim,int amount=1) {
+        cn::QuestBook::Events events;
+        const auto changed=claim?quests_.claim(target,containers_,gameVariables_,events):
+            quests_.signal(target,amount,containers_,gameVariables_,events);
+        queueNotices(events);
+        return changed;
+    }
+
+    bool setGameTime(int day,double seconds) {
+        const auto previousDay=clock_.day();
+        const auto previousPhase=clock_.phase();
+        if (!clock_.setTime(day,seconds)) return false;
+        clockChanged(previousDay,previousPhase);
+        return true;
+    }
+
+    bool teleportPlayer(SDL_FPoint point) {
+        if (!level_.map || !std::isfinite(point.x) || !std::isfinite(point.y) ||
+            !cn::canWalk(*level_.map,playerBody(point.x,point.y)) ||
+            (combat_ && !combat_->playerCanMove(point,point))) return false;
+        grabbedProp_.clear();
+        level_.player=point;
+        level_.walkTime=0.f;
+        return true;
+    }
+
     void perform(const Level::Trigger& trigger) {
         if (trigger.actions.empty()) { action(trigger.legacy); return; }
-        // A scene transition replaces the current objects, so the sequence owns its data.
-        const auto actions = trigger.actions;
-        using Kind = cn::InteractionAction::Kind;
+        using Kind=cn::InteractionAction::Kind;
+        const auto conditionalDialogue=std::ranges::any_of(trigger.actions,[](const auto& entry) {
+            return entry.kind==Kind::StartNovel && !entry.conditions.empty();
+        });
+        std::vector<cn::InteractionAction> actions;
+        bool selectedDialogue=false;
+        for (const auto& entry:trigger.actions) if (meets(entry.conditions)) {
+            if (entry.kind==Kind::StartNovel && conditionalDialogue) {
+                if (selectedDialogue) continue;
+                selectedDialogue=true;
+            }
+            actions.push_back(entry);
+        }
+        if (actions.empty()) return;
+        performActions(actions,trigger.id,trigger.onEnter);
+    }
+
+    void performActions(const std::vector<cn::InteractionAction>& actions,std::string source,bool onEnter) {
+        using Kind=cn::InteractionAction::Kind;
         const auto variableAction=[](const cn::InteractionAction& entry,Json& game,Json& local) {
             if (entry.kind==Kind::SetVariable) cn::setVariable(entry.variable,game,local,entry.value);
             else if (entry.kind==Kind::ToggleVariable)
                 cn::setVariable(entry.variable,game,local,!cn::variable(entry.variable,game,local).get<bool>());
         };
         std::optional<PreparedScene> destination;
-        // A novel starts its own action sequence, which may change the state or scene first.
+        // Novels and scripts can apply their own changes or transition before the final action.
         if (const auto& last=actions.back();last.kind==Kind::LoadScene && std::ranges::none_of(actions,
-                [](const auto& entry){ return entry.kind==Kind::StartNovel; })) {
+                [](const auto& entry){ return entry.kind==Kind::StartNovel || entry.kind==Kind::ScriptEvent ||
+                    entry.kind==Kind::SetState || entry.kind==Kind::QuestSignal ||
+                    entry.kind==Kind::SetTime || entry.kind==Kind::Teleport || entry.kind==Kind::Wait; })) {
             try {
                 auto state=sceneState();
                 auto& local=state.variables.at(level_.id);
                 for (const auto& entry:actions) variableAction(entry,state.game,local);
                 destination=prepareScene(last.target,std::move(state),last.spawn,last.map);
             } catch (const std::exception& error) {
-                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Could not transition from %s: %s",trigger.id.c_str(),error.what());
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Could not transition from %s: %s",source.c_str(),error.what());
                 return;
             }
         }
         const auto generation=sceneGeneration_;
-        for (const auto& entry : actions) {
+        for (auto current=actions.begin();current!=actions.end();++current) {
+            const auto& entry=*current;
             auto& local = sceneVariables_.at(level_.id);
             switch (entry.kind) {
             case Kind::SetVariable:
             case Kind::ToggleVariable:
                 variableAction(entry,gameVariables_,local);
+                syncStateVariables(local);
                 break;
             case Kind::StartNovel: showNovel(entry.target); break;
             case Kind::LoadScene:
@@ -2275,6 +3359,45 @@ private:
                 level_.audioSources.at(entry.target).source.enabled = entry.value.get<bool>();
                 syncAudio();
                 break;
+            case Kind::ScriptEvent:
+                scriptEvent(entry.target,entry.event,entry.value,onEnter?
+                    LuaGameplay::Callback::EnterTrigger:LuaGameplay::Callback::Interact,source);
+                break;
+            case Kind::OpenUi: case Kind::CloseUi: case Kind::ToggleUi:
+                setCanvas(entry.kind,entry.target);
+                break;
+            case Kind::SetState:
+                if (!setObjectState(entry.target,entry.value.get_ref<const std::string&>(),gameVariables_,local)) return;
+                break;
+            case Kind::QuestSignal:
+                questAction(entry.target,false,entry.value.get<int>());
+                break;
+            case Kind::SetTime:
+                if (!setGameTime(entry.value.at(0),entry.value.at(1))) return;
+                break;
+            case Kind::Teleport:
+                if (!teleportPlayer({entry.value.at(0),entry.value.at(1)})) return;
+                break;
+            case Kind::PlayAnimation:
+                playAnimation(level_,entry.target,entry.value.get_ref<const std::string&>());
+                break;
+            case Kind::SpawnParticles: {
+                auto point=level_.player;
+                if (const auto trigger=std::ranges::find(level_.triggers,source,&Level::Trigger::id);
+                    trigger!=level_.triggers.end())
+                    point={trigger->bounds.x+trigger->bounds.w*.5f,trigger->bounds.y+trigger->bounds.h*.5f};
+                effects_.burst(point,*entry.particles);
+                break;
+            }
+            case Kind::Wait:
+                if (std::next(current)!=actions.end() && deferredInteractions_.size()<64)
+                    deferredInteractions_.push_back({
+                        {std::next(current),actions.end()},source,onEnter,
+                        static_cast<unsigned>(std::ceil(entry.value.get<double>()*cn::simulationTicksPerSecond))
+                    });
+                syncWorld();
+                checkpoint();
+                return;
             }
             if (sceneGeneration_!=generation) return;
         }
@@ -2288,6 +3411,7 @@ private:
         if (area.follow || (!area.cameraTarget.empty() && area.cameraTarget==map.playerObjectId)) center=area.player;
         else if (!area.cameraTarget.empty()) {
             center=area.cameraTargetPosition;
+            if (const auto npc=area.npcs.find(area.cameraTarget);npc!=area.npcs.end()) center=npc->second.position;
             if (&area==&level_ && combat_)
                 if (const auto live=combat_->actorPosition(area.cameraTarget)) center=*live;
         }
@@ -2461,8 +3585,47 @@ private:
         return lights;
     }
 
-    void handle(const SDL_Event& event) {
+    void gamepadButton(SDL_GamepadButton button,bool pressed) {
+        const auto binding=playerInput_.padmap.find(button);
+        auto key=binding==playerInput_.padmap.end()?SDL_SCANCODE_UNKNOWN:binding->second;
+        SDL_Keymod modifier=SDL_KMOD_NONE;
+        if (key==SDL_SCANCODE_UNKNOWN && (!level_.map || !worldRunning() || pauseMenuOpen_ || menu_!=Menu::None)) {
+            if (button==SDL_GAMEPAD_BUTTON_DPAD_DOWN || button==SDL_GAMEPAD_BUTTON_DPAD_RIGHT)
+                key=inventoryOpen_?(button==SDL_GAMEPAD_BUTTON_DPAD_DOWN?SDL_SCANCODE_DOWN:SDL_SCANCODE_RIGHT):SDL_SCANCODE_TAB;
+            if (button==SDL_GAMEPAD_BUTTON_DPAD_UP || button==SDL_GAMEPAD_BUTTON_DPAD_LEFT) {
+                key=inventoryOpen_?(button==SDL_GAMEPAD_BUTTON_DPAD_UP?SDL_SCANCODE_UP:SDL_SCANCODE_LEFT):SDL_SCANCODE_TAB;
+                if (!inventoryOpen_) modifier=SDL_KMOD_SHIFT;
+            }
+        }
+        if (key==SDL_SCANCODE_UNKNOWN) return;
+        SDL_Event virtualKey{};
+        virtualKey.type=pressed?SDL_EVENT_KEY_DOWN:SDL_EVENT_KEY_UP;
+        virtualKey.key.scancode=key;
+        virtualKey.key.mod=modifier;
+        if ((!ui_ || ui_->empty()) && !inventoryOpen_ && key==SDL_SCANCODE_TAB && modifier==SDL_KMOD_SHIFT) {
+            if (pressed && !level_.elements.empty()) {
+                for (std::size_t i=0;i<level_.elements.size();++i) {
+                    focus_=(std::max(focus_,0)+static_cast<int>(level_.elements.size())-1)%static_cast<int>(level_.elements.size());
+                    if (level_.elements[focus_].tag=="button" && visible(level_.elements[focus_])) break;
+                }
+            }
+        } else handle(virtualKey,true);
+    }
+
+    void handle(const SDL_Event& original,bool gamepad=false) {
+        if (original.type==SDL_EVENT_GAMEPAD_ADDED) { playerInput_.add(original.gdevice.which); return; }
+        if (original.type==SDL_EVENT_GAMEPAD_REMOVED) { playerInput_.devices.erase(original.gdevice.which); return; }
+        if (original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN || original.type==SDL_EVENT_GAMEPAD_BUTTON_UP) {
+            gamepadButton(static_cast<SDL_GamepadButton>(original.gbutton.button),original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            return;
+        }
+        auto event=original;
+        if (!gamepad && !debugOpen_ && (event.type==SDL_EVENT_KEY_DOWN || event.type==SDL_EVENT_KEY_UP) &&
+            !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
+            if (const auto binding=playerInput_.keymap.find(event.key.scancode);binding!=playerInput_.keymap.end())
+                event.key.scancode=binding->second;
         if (event.type == SDL_EVENT_QUIT) { quit_ = true; return; }
+        if (debugEnabled_ && handleDebugConsole(event)) return;
         if (event.type==SDL_EVENT_WINDOW_FOCUS_LOST && previewHost_) {
             worldPress_.reset();
             press_.clear();
@@ -2489,6 +3652,16 @@ private:
         if (inventoryOpen_) {
             if (event.type==SDL_EVENT_KEY_DOWN) inventoryKey(event.key.scancode,event.key.repeat);
             else handleUi(event);
+            return;
+        }
+        if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_ESCAPE && itemMenu_) {
+            itemMenu_.reset();
+            return;
+        }
+        if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_ESCAPE &&
+            !openCanvases_.empty() && openCanvases_.back().dismissOnEscape) {
+            const auto id=openCanvases_.back().id;
+            setCanvas(cn::InteractionAction::Kind::CloseUi,id);
             return;
         }
         if (!pauseLayout_.empty() && (!novelBlocksGameplay() || textNovel_) &&
@@ -2642,6 +3815,7 @@ private:
             if (novelBlocksGameplay()) { nextLine(); return; }
             interact();
         }
+        if (key==SDL_SCANCODE_G && level_.map && !novelBlocksGameplay()) grabProp();
         if (key == SDL_SCANCODE_F && level_.map) {
             if (items_.layout.empty()) level_.map->lamp = !level_.map->lamp;
             else if (!novelBlocksGameplay()) {
@@ -2656,22 +3830,130 @@ private:
             (!combat_ || combat_->playerCanMove(level_.player,{x,y}));
     }
 
+    void grabProp() {
+        if (!grabbedProp_.empty()) {
+            grabbedProp_.clear();
+            checkpoint();
+            return;
+        }
+        auto nearest=std::numeric_limits<float>::max();
+        for (const auto& [id,data]:level_.portable) {
+            const auto& bounds=level_.map->furniture.at(id).footprint;
+            const auto gap=distanceTo(bounds);
+            if (gap<=data.reach && gap<nearest) {
+                nearest=gap;
+                grabbedProp_=id;
+            }
+        }
+    }
+
+    bool movePlayerAxis(SDL_FPoint point) {
+        if (point.x==level_.player.x && point.y==level_.player.y) return false;
+        if (!walk(point.x,point.y)) return false;
+        if (!grabbedProp_.empty()) {
+            cn::MapPropEdit edit(project_,level_.map.get(),level_.objectIds,point,combat_.get());
+            const auto position=level_.map->props.at(grabbedProp_).position;
+            if (edit.move(grabbedProp_,{position.x+point.x-level_.player.x,position.y+point.y-level_.player.y})) return false;
+            if (edit.changed()) {
+                edit.remember(mapProps_[level_.id][level_.mapId]);
+                edit.apply();
+            }
+        }
+        level_.player=point;
+        return true;
+    }
+
     bool worldRunning() const {
         // A mapless scene can run its own script-driven UI under a modal Canvas.
-        return !inventoryOpen_ && !novelPausesWorld() && (!level_.map || !hasModalInterface());
+        return !debugOpen_ && !inventoryOpen_ && !novelPausesWorld() && (!level_.map || !hasModalInterface());
+    }
+
+    void debugCommand(std::string_view line) {
+        std::istringstream input{std::string(line)};
+        std::string command;
+        input>>command;
+        const auto done=[&] { return (input>>std::ws).eof(); };
+        try {
+            std::string container,id;
+            bool changed=false;
+            if (command=="teleport") {
+                SDL_FPoint point{};
+                changed=bool(input>>point.x>>point.y) && done() && teleportPlayer(point);
+            } else if (command=="give") {
+                int count=1,quality=0;
+                bool valid=bool(input>>container>>id);
+                if (valid && !done()) valid=bool(input>>count);
+                if (valid && !done()) valid=bool(input>>quality);
+                changed=valid && done() && count>=1 && count<=100000 && quality>=0 && quality<=100 &&
+                    containers_.add(container,id,count,quality);
+            } else if (command=="time") {
+                if (done()) { debugResult_=clock_.snapshot().dump(); return; }
+                int day;
+                double seconds;
+                changed=bool(input>>day>>seconds) && done() && setGameTime(day,seconds);
+            } else if (command=="quest") {
+                if (input>>id && done()) { debugResult_=quests_.status(id).dump(); return; }
+            } else if (command=="quest.signal" || command=="quest.claim") {
+                int count=1;
+                const auto claim=command=="quest.claim";
+                bool valid=bool(input>>id);
+                if (valid && !claim && !done()) valid=bool(input>>count);
+                changed=valid && done() && count>=1 && count<=100000 && questAction(id,claim,count);
+            } else if (command=="help") {
+                debugResult_="teleport x y | give container item [count quality] | time [day seconds] | quest id | quest.signal event | quest.claim id";
+                return;
+            }
+            debugResult_=changed?"OK":"Command rejected. Enter help for syntax.";
+            if (changed) { syncWorld(); checkpoint(); }
+        } catch (const std::exception& error) { debugResult_=error.what(); }
+    }
+
+    bool handleDebugConsole(const SDL_Event& event) {
+        const auto key=event.type==SDL_EVENT_KEY_DOWN?event.key.scancode:SDL_SCANCODE_UNKNOWN;
+        if ((key==SDL_SCANCODE_F2 || (debugOpen_ && key==SDL_SCANCODE_ESCAPE)) && !event.key.repeat) {
+            debugOpen_=!debugOpen_;
+            if (window_) {
+                if (debugOpen_) SDL_StartTextInput(window_.get());
+                else SDL_StopTextInput(window_.get());
+            }
+            return true;
+        }
+        if (!debugOpen_) return false;
+        if (event.type==SDL_EVENT_TEXT_INPUT && event.text.text &&
+            debugInput_.size()+std::string_view(event.text.text).size()<=512)
+            debugInput_+=event.text.text;
+        if (key==SDL_SCANCODE_BACKSPACE && !debugInput_.empty()) {
+            auto at=debugInput_.size()-1;
+            while (at>0 && (static_cast<unsigned char>(debugInput_[at])&0xc0)==0x80) --at;
+            debugInput_.resize(at);
+        }
+        if (key==SDL_SCANCODE_RETURN && !event.key.repeat) {
+            debugCommand(debugInput_);
+            debugInput_.clear();
+        }
+        return event.type==SDL_EVENT_KEY_DOWN || event.type==SDL_EVENT_KEY_UP ||
+            event.type==SDL_EVENT_TEXT_INPUT || event.type==SDL_EVENT_MOUSE_BUTTON_DOWN ||
+            event.type==SDL_EVENT_MOUSE_BUTTON_UP || event.type==SDL_EVENT_MOUSE_MOTION;
+    }
+
+    void drawDebugConsole() {
+        restoreWorldPresentation();
+        fill({0.f,0.f,float(level_.width),std::min(86.f,float(level_.height))},{24,27,34,255});
+        text("F2  "+debugResult_,8.f,6.f,level_.width-16.f);
+        text("> "+debugInput_,8.f,58.f,level_.width-16.f);
     }
 
     SDL_FPoint worldInput() const {
         const bool* keys=SDL_GetKeyboardState(nullptr);
         const auto down=[&](SDL_Scancode key){ return previewHost_?previewHost_->held(key):keys[key]; };
-        return {static_cast<float>(down(SDL_SCANCODE_D) || down(SDL_SCANCODE_RIGHT))-
-                    static_cast<float>(down(SDL_SCANCODE_A) || down(SDL_SCANCODE_LEFT)),
-                static_cast<float>(down(SDL_SCANCODE_S) || down(SDL_SCANCODE_DOWN))-
-                    static_cast<float>(down(SDL_SCANCODE_W) || down(SDL_SCANCODE_UP))};
+        const auto active=[&](std::size_t direction){ return int(std::ranges::any_of(playerInput_.movement[direction],down)); };
+        const SDL_FPoint keyboard{float(active(1)-active(0)),float(active(3)-active(2))};
+        return keyboard.x!=0.f || keyboard.y!=0.f?keyboard:playerInput_.analog();
     }
 
     void update(float elapsed,std::optional<unsigned> exactTicks) {
         audio_.update(elapsed);
+        if (dispatchScriptEvents() || dispatchNotices()) return;
         if (pauseMenuOpen_ || menu_!=Menu::None) { worldTime_=0.; return; }
         const auto generation=sceneGeneration_;
         for (auto& remaining:novelHops_) remaining=std::max(0.f,remaining-elapsed);
@@ -2690,7 +3972,7 @@ private:
         }
         if (sceneGeneration_!=generation || !worldRunning()) { worldTime_=0.; return; }
 
-        constexpr double step=1.0/60.0;
+        constexpr double step=1.0/cn::simulationTicksPerSecond;
         constexpr unsigned maximumCatchUp=4;
         unsigned ticks=exactTicks.value_or(0);
         if (!exactTicks) {
@@ -2706,7 +3988,27 @@ private:
     }
 
     void stepWorld(float dt,SDL_FPoint input) {
+        const auto generation=sceneGeneration_;
+        std::vector<DeferredInteraction> ready;
+        for (auto& pending:deferredInteractions_)
+            if (--pending.ticks==0) ready.push_back(std::move(pending));
+        std::erase_if(deferredInteractions_,[](const auto& pending){ return pending.ticks==0; });
+        for (const auto& pending:ready) {
+            performActions(pending.actions,pending.source,pending.onEnter);
+            if (sceneGeneration_!=generation) return;
+        }
+        if (!worldRunning()) return;
+        if (clock_.enabled()) {
+            const auto previousDay=clock_.day();
+            const auto previousPhase=clock_.phase();
+            clock_.step();
+            clockChanged(previousDay,previousPhase);
+        }
+        if (crafting_.step(containers_,gameVariables_)) { syncWorld(); checkpoint(); }
         if (stepGameplay(dt) || !level_.map) return;
+        effects_.step(dt,activeWeather(),level_.width,level_.height);
+        stepAnimations();
+        stepNpcs(dt);
         speedBoost_=std::max(0.f,speedBoost_-dt);
         if (combat_) {
             if (std::exchange(strikeRequested_,false)) combat_->strike(level_.player,level_.facing,1+int(playerUpgrade("heavyStrike")));
@@ -2725,8 +4027,120 @@ private:
         }
         const auto length=std::hypot(input.x,input.y);
         if (length == 0) { level_.walkTime = 0; return; }
-        const auto distance=dt*level_.map->playerSpeed*(speedBoost_>0.f?1.25f:1.f)*(playerUpgrade("lightBoots")?1.1f:1.f);
+        const auto drag=grabbedProp_.empty()?1.f:level_.portable.at(grabbedProp_).speedFactor;
+        const auto distance=dt*level_.map->playerSpeed*(speedBoost_>0.f?1.25f:1.f)*(playerUpgrade("lightBoots")?1.1f:1.f)*drag;
         move(input.x/length*distance,input.y/length*distance,dt);
+    }
+
+    const cn::Weather* activeWeather() const {
+        const auto& weather=level_.weather;
+        return weather.phases.empty() || std::ranges::find(weather.phases,clock_.phase())!=weather.phases.end()?
+            &weather:nullptr;
+    }
+
+    Json animationState() const {
+        auto result=Json::object();
+        for (const auto& [id,animation]:level_.animations)
+            if (!animation.clip.empty()) result[id]={{"clip",animation.clip},{"frame",animation.frame}};
+        return result;
+    }
+
+    void stepAnimations() {
+        for (auto& [id,animation]:level_.animations) {
+            if (animation.clip.empty()) continue;
+            const auto& clip=animation.data.clips.at(animation.clip);
+            auto& tick=animation.ticks;
+            auto& index=animation.frame;
+            if (tick==clip.frames[index].ticks) {
+                if (index+1<clip.frames.size()) ++index;
+                else if (clip.loop) index=0;
+                else continue;
+                tick=0;
+            }
+            const auto& frame=clip.frames[index];
+            if (tick++==0 && !frame.event.empty() && scriptEvents_.size()<256)
+                scriptEvents_.push_back({frame.event,{{"object",id},{"clip",animation.clip},
+                    {"frame",index},{"payload",frame.payload}}});
+        }
+    }
+
+    void submitAnimations(std::vector<std::string_view>& suppressed) {
+        const auto& map=*level_.map;
+        for (const auto& [id,animation]:level_.animations) {
+            if (animation.clip.empty() || std::ranges::find(suppressed,id)!=suppressed.end()) continue;
+            auto point=animation.anchor;
+            if (id==map.playerObjectId) point=level_.player;
+            else if (const auto geometry=map.furniture.find(id);geometry!=map.furniture.end()) {
+                const auto& bounds=geometry->second.footprint;
+                point={bounds.x+bounds.w*.5f,bounds.y+bounds.h};
+            } else if (const auto npc=level_.npcs.find(id);npc!=level_.npcs.end()) point=npc->second.position;
+            const auto& frame=animation.data.clips.at(animation.clip).frames[animation.frame];
+            for (const auto& layer:frame.layers) {
+                std::optional<SDL_FRect> source;
+                if (layer.source) {
+                    const auto& region=*layer.source;
+                    source=SDL_FRect{region[0],region[1],region[2],region[3]};
+                }
+                actorSprites_.push_back({{point.x+layer.offset[0],point.y+layer.offset[1],layer.size[0],layer.size[1]},
+                    layer.asset,point.y,source,false,id,animation.layer});
+            }
+            suppressed.push_back(id);
+        }
+    }
+
+    void stepNpcs(float dt) {
+        const auto phase=clock_.phase();
+        const auto& map=*level_.map;
+        bool moved=false;
+        for (auto& [id,npc]:level_.npcs) {
+            const auto& schedule=npc.routine.schedule;
+            auto selected=std::ranges::find(schedule,phase,&cn::NpcDestination::phase);
+            if (selected==schedule.end()) selected=std::ranges::find(schedule,"",&cn::NpcDestination::phase);
+            const auto* destination=selected==schedule.end()?nullptr:&*selected;
+            if (npc.destination!=destination) {
+                npc.destination=destination;
+                npc.route.clear();
+                npc.next=0;
+                npc.retry=0.f;
+            }
+            if (!destination) continue;
+            const auto follow=destination->followPlayer;
+            SDL_FPoint goal=level_.player;
+            if (destination->position) goal={destination->position->at(0),destination->position->at(1)};
+            else if (!destination->spawn.empty()) goal=map.spawns.at(destination->spawn);
+            const auto gap=std::hypot(goal.x-npc.position.x,goal.y-npc.position.y);
+            const auto stoppingDistance=follow?npc.routine.followDistance:0.f;
+            if (gap<=stoppingDistance+.01f) continue;
+            npc.retry=std::max(0.f,npc.retry-dt);
+            const auto pathChanged=npc.route.empty() ||
+                std::hypot(goal.x-npc.route.back().x,goal.y-npc.route.back().y)>4.f;
+            if (npc.retry==0.f && (npc.next>=npc.route.size() || pathChanged)) {
+                npc.route=cn::findRoute(map,npc.position,goal,npc.routine.footprint);
+                npc.next=0;
+                npc.retry=.25f;
+            }
+            auto remaining=std::min(npc.routine.speed*dt,gap-stoppingDistance);
+            auto point=npc.position;
+            while (npc.next<npc.route.size() && remaining>0.f) {
+                const auto waypoint=npc.route[npc.next];
+                const auto distance=std::hypot(waypoint.x-point.x,waypoint.y-point.y);
+                const auto ratio=distance<=remaining?1.f:remaining/distance;
+                const SDL_FPoint next{std::lerp(point.x,waypoint.x,ratio),std::lerp(point.y,waypoint.y,ratio)};
+                if (!cn::clearRoute(map,point,next,npc.routine.footprint)) {
+                    npc.route.clear();
+                    npc.next=0;
+                    break;
+                }
+                point=next;
+                remaining-=distance*ratio;
+                if (ratio==1.f) ++npc.next;
+            }
+            if (point.x!=npc.position.x || point.y!=npc.position.y) {
+                moveNpc(level_,id,npc,point);
+                moved=true;
+            }
+        }
+        if (moved) syncAudio();
     }
 
     bool move(float dx, float dy, float elapsed) {
@@ -2736,8 +4150,8 @@ private:
         const auto before = level_.player;
         const auto x = before.x + dx;
         const auto y = before.y + dy;
-        if (walk(x,level_.player.y)) level_.player.x = x;
-        if (walk(level_.player.x,y)) level_.player.y = y;
+        movePlayerAxis({x,level_.player.y});
+        movePlayerAxis({level_.player.x,y});
         level_.walkTime = before.x != level_.player.x || before.y != level_.player.y ? level_.walkTime + elapsed : 0.f;
         syncWorld();
         for (const auto& trigger : level_.triggers) {
@@ -2748,6 +4162,13 @@ private:
             }
         }
         return false;
+    }
+
+    void replayMovement(SDL_FPoint direction) {
+        if (!level_.map) throw std::runtime_error("Replay movement requires a map");
+        const auto steps=std::max(1,int(std::ceil(std::hypot(direction.x,direction.y))));
+        for (int step=0;step<steps;++step)
+            if (move(direction.x/steps,direction.y/steps,.016f)) break;
     }
 
     void fill(SDL_FRect rect, SDL_Color color) {
@@ -2761,6 +4182,21 @@ private:
     }
 
     std::string translate(const std::string& source) const { return strings_.value(source, source); }
+
+    std::string translateKey(const std::string& key,const std::string& source) const {
+        const auto found=strings_.find(key);
+        return found==strings_.end()?translate(source):found->get<std::string>();
+    }
+
+    std::string translateNovel(const std::string& source) const {
+        return source.empty()?source:translateKey("novel."+novel_+"."+source,source);
+    }
+
+    std::vector<std::string> translatedChoices(const cn::NovelFrame& frame) const {
+        auto choices=frame.choices;
+        for (auto& choice:choices) choice=translateNovel(choice);
+        return choices;
+    }
 
     SDL_FRect novelBox(const Novel& novel) const {
         auto box = novel.box;
@@ -2790,6 +4226,39 @@ private:
         SDL_RenderTexture(renderer_.get(), texture, nullptr, &box);
     }
 
+    void drawScanlines(bool drewUi) {
+        if (!level_.scanlines || !level_.scanlines->enabled || level_.scanlines->opacity==0.) return;
+        const auto& settings=*level_.scanlines;
+        auto* renderer=renderer_.get();
+        SDL_FRect presentation{};
+        if (!SDL_GetRenderLogicalPresentationRect(renderer,&presentation) || presentation.h<1.f) return;
+        const auto height=static_cast<int>(std::lround(presentation.h));
+        const auto mask=std::pair{settings,height};
+        if (scanlineMask_!=mask) {
+            std::vector<std::uint32_t> pixels(height);
+            // Average each physical row over the pattern defined for a 1080p frame.
+            const auto rowHeight=1080./height;
+            auto previous=scanlineIntegral(0.,settings);
+            for (int row=0;row<height;++row) {
+                const auto next=scanlineIntegral((row+1)*rowHeight,settings);
+                const auto coverage=std::clamp((next-previous)/rowHeight,0.,1.);
+                const auto alpha=std::lround(coverage*(settings.opacity/100.)*255.);
+                pixels[row]=static_cast<std::uint32_t>(alpha)<<24;
+                previous=next;
+            }
+            std::unique_ptr<SDL_Texture,decltype(&SDL_DestroyTexture)> texture(
+                SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STATIC,1,height),SDL_DestroyTexture);
+            if (!texture || !SDL_UpdateTexture(texture.get(),nullptr,pixels.data(),sizeof(pixels.front())) ||
+                !SDL_SetTextureBlendMode(texture.get(),SDL_BLENDMODE_BLEND) ||
+                !SDL_SetTextureScaleMode(texture.get(),SDL_SCALEMODE_NEAREST))
+                throw std::runtime_error(SDL_GetError());
+            scanlineTexture_=std::move(texture);
+            scanlineMask_=mask;
+        }
+        const SDL_FRect camera{0.f,0.f,float(level_.width),float(level_.height)};
+        SDL_RenderTexture(renderer,scanlineTexture_.get(),nullptr,drewUi?nullptr:&camera);
+    }
+
     void draw(cn::FrameProfile* profile) {
         cn::ProfileTimer worldTimer(profile?&profile->worldMs:nullptr);
         SDL_SetRenderDrawColor(renderer_.get(),32,25,32,255);
@@ -2807,10 +4276,12 @@ private:
             std::vector<std::string_view> picked;
             for (const auto& id : inventory_.pickups(level_.id)) picked.push_back(id);
             for (const auto& [id,condition] : level_.visibility) if (!meets(condition)) picked.push_back(id);
+            submitAnimations(picked);
             std::ranges::sort(picked);
             world_.draw(renderer_.get(),map,{origin,level_.width,level_.height,1.f,level_.visibleLayers,{},picked},
                         level_.player,level_.facing,true,level_.walkTime,actorSprites_,playerLights(),profile);
             if (combat_) combat_->drawEffects(renderer_.get(),origin);
+            effects_.draw(renderer_.get(),activeWeather(),origin,level_.width,level_.height);
         }
         worldTimer.stop();
         cn::ProfileTimer uiTimer(profile?&profile->legacyUiMs:nullptr);
@@ -2864,14 +4335,14 @@ private:
                 const auto portrait = line.value("portrait", std::string{});
                 const auto left = box.x + (portrait.empty() ? 9.f : 74.f);
                 if (!portrait.empty()) picture(portrait, {box.x+5,box.y+5,64,box.h-10}, true);
-                text(translate(line.value("speaker", std::string{})), left, box.y+6, box.w+box.x-left-9);
-                text(translate(line.at("text")), left, box.y+28, box.w+box.x-left-9);
+                text(translateNovel(line.value("speaker", std::string{})), left, box.y+6, box.w+box.x-left-9);
+                text(translateNovel(line.at("text")), left, box.y+28, box.w+box.x-left-9);
             } else if (!novel->ui) {
                 const auto options = choices(*novel);
                 for (std::size_t i = 0; i < options.size(); ++i) {
                     const auto rect = choiceBounds(*novel, i, options.size());
                     fill(rect, {62,47,49,255});
-                    text(std::to_string(i+1) + ". " + translate(options[i]->at("text")), rect.x+6, rect.y+3, rect.w-12);
+                    text(std::to_string(i+1) + ". " + translateNovel(options[i]->at("text")), rect.x+6, rect.y+3, rect.w-12);
                 }
             }
         }

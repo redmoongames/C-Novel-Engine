@@ -136,6 +136,7 @@ Json newEditableMapAsset(const std::string& owner) {
 }
 
 Json makeTopDownMechanic(const std::string& id,Json map,int tileSize) {
+    readTileSize(tileSize);
     Json player={{"id",id+"/player"},{"name","Player"},{"type","Object"},{"player",{{"orientation","front"}}},
                  {"sprite",Json::object()},{"movement",{{"speed",86}}},
                  {"x",4*tileSize+tileSize/2},{"y",4*tileSize+tileSize/2}};
@@ -410,7 +411,7 @@ void setObjectComponent(const Project& project, Document& document, const std::s
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     if (key!="sprite" && key!="collider" && key!="audioSource" && key!="lightSource" && key!="wall" && key!="on_interaction" &&
         key!="itemPickup" && key!="tileLayer" && key!="smartTile" && key!="camera" && key!="player" && key!="movement" &&
-        key!="mapItems" && key!="followObject" && !isCombatComponent(key))
+        key!="mapItems" && key!="followObject" && key!="crtScanlines" && !isCombatComponent(key))
         throw std::runtime_error("Неизвестный компонент Object: "+key);
     document.change([&](Json& data) {
         auto* node=cn::findNode(data.at("objects"),idName);
@@ -423,15 +424,25 @@ void setObjectComponent(const Project& project, Document& document, const std::s
             }
             return;
         }
-        if (!node || (node->at("type")!="Object" && !(key=="followObject" && hasCameraComponent(*node))))
+        if (!node || (node->at("type")!="Object" &&
+            !((key=="followObject" || key=="crtScanlines") && hasCameraComponent(*node))))
             throw std::runtime_error("Выберите Object на карте");
         if (isTileObject(*node)) throw std::runtime_error("Выберите объект без компонента Tile 2D");
+        if (key=="crtScanlines") {
+            if (value.is_null()) node->erase(key);
+            else {
+                (*node)[key]=value;
+                readCrtScanlines(*node);
+            }
+            return;
+        }
         if (key=="camera" || key=="player" || key=="movement" || key=="mapItems" || key=="followObject") {
             if (!value.is_null() && !value.is_object()) throw std::runtime_error("Ожидались настройки компонента");
             if (value.is_null()) {
                 node->erase(key);
                 if (key=="camera") {
                     node->erase("followObject");
+                    node->erase("crtScanlines");
                     for (auto& root:data.at("objects"))
                         if (sceneObjectType(root)=="TopDownMechanic" && root.contains("mainCamera") && root.at("mainCamera")==idName)
                             root["mainCamera"]="";

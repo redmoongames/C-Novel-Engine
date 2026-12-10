@@ -1385,6 +1385,34 @@ void canvasCreationWorkflow() {
     require(nodes.size()==2 && nodes.front().at("id")==created && nodes.front().at("asset")=="Assets/UI/Canvas.ui" &&
             nodes.back().at("type")=="Interface" && nodes.back().at("asset")=="Assets/UI/Canvas-2.ui" &&
             cn::Project::open(root).validate().empty(),"Both saved Canvas objects must link to their new UI documents");
+
+    tree->setCurrentItem(tree->topLevelItem(0));
+    QMetaObject::invokeMethod(menu,"aboutToShow");
+    auto* createCamera=menu->findChild<QAction*>("createSceneCamera");
+    require(createCamera && createCamera->isEnabled(),"A scene without a map must offer a camera");
+    createCamera->trigger();
+    const auto cameraId=tree->currentItem()->data(0,Qt::UserRole).toString().toStdString();
+    auto* addComponent=inspector->widget()->findChild<QPushButton*>("inspectorAddComponent");
+    require(addComponent,"The scene camera must support components");
+    QTimer::singleShot(0,&studio,[addComponent]{
+        if (auto* popup=addComponent->findChild<QMenu*>()) {
+            auto* add=popup->findChild<QAction*>("addCrtScanlines");
+            popup->close();
+            if (add) add->trigger();
+        }
+    });
+    addComponent->click();
+    auto* pitch=inspector->widget()->findChild<QDoubleSpinBox*>("inspector.crtScanlines.pitch");
+    require(pitch && pitch->value()==12.,"Adding CRT Scanlines must show the reference pitch");
+    pitch->setValue(3.);
+    QMetaObject::invokeMethod(pitch,"editingFinished");
+    studio.findChild<QAction*>("saveScene")->trigger();
+    const auto savedScene=cn::readJson(sceneFile);
+    const auto* camera=cn::findNode(savedScene.at("objects"),cameraId);
+    const auto scanlines=camera?cn::readCrtScanlines(*camera):std::nullopt;
+    require(scanlines && scanlines->pitch==3. && camera->at("crtScanlines").at("thickness")==3. &&
+            cn::Project::open(root).validate().empty(),
+            "The scene must save the camera effect and fit its thickness to the new pitch");
 }
 
 void deleteMapAfterFirstClick(const fs::path& starter) {
@@ -2625,19 +2653,38 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         selectInspectorMenuAction(*button("inspectorAddComponent"),QStringLiteral("Collider 2D"));
         require(canvas->world()->furniture.contains(worldItemId),
                 "The map renderer and placement system load items from the sibling branch");
+        auto* statesButton=button("editObjectStates");
+        require(statesButton,"A map object exposes the state editor");
+        bool editedState=false;
+        QTimer::singleShot(0,&studio,[&] {
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* editor=dialog->findChild<QPlainTextEdit*>();
+            auto* controls=dialog->findChild<QDialogButtonBox*>();
+            if (!editor || !controls) { dialog->reject(); return; }
+            editor->setPlainText(R"({"state":"hidden","states":[{"id":"visible"},{"id":"hidden","visibility":false}]})");
+            editedState=true;
+            controls->button(QDialogButtonBox::Save)->click();
+        });
+        statesButton->click();
+        require(editedState && !canvas->world()->furniture.contains(worldItemId),
+                "The state inspector previews hidden objects without their collider");
+        studio.findChild<QAction*>("undoScene")->trigger();
+        require(canvas->world()->furniture.contains(worldItemId),"Undo restores the initial object state");
+        studio.findChild<QAction*>("redoScene")->trigger();
+        require(!canvas->world()->furniture.contains(worldItemId),"Redo restores the hidden state preview");
+        studio.findChild<QAction*>("undoScene")->trigger();
         const auto itemAt=inspectorPosition(studio);
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
         auto* mechanicGrid=inspector->widget()->findChild<QComboBox*>("inspector..tileSize");
         require(mechanicGrid,"The mechanic exposes the shared grid");
-        mechanicGrid->setCurrentIndex(2);
-        QMetaObject::invokeMethod(mechanicGrid,"activated",Qt::DirectConnection,Q_ARG(int,2));
+        const auto grid48=mechanicGrid->findText(QStringLiteral("48 × 48"));
+        require(grid48>=0,"The mechanic offers a 48 px grid");
+        mechanicGrid->setCurrentIndex(grid48);
+        QMetaObject::invokeMethod(mechanicGrid,"activated",Qt::DirectConnection,Q_ARG(int,grid48));
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,worldItemId));
-        require(canvas->world()->tileWidth==32 && inspectorPosition(studio)==itemAt*2,
+        require(canvas->world()->tileWidth==48 && inspectorPosition(studio)==itemAt*3,
                 "Map Items keep their cell positions when the parent grid changes");
-        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
-        mechanicGrid=inspector->widget()->findChild<QComboBox*>("inspector..tileSize");
-        mechanicGrid->setCurrentIndex(1);
-        QMetaObject::invokeMethod(mechanicGrid,"activated",Qt::DirectConnection,Q_ARG(int,1));
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,itemsId));
         QMetaObject::invokeMethod(addMenu,"aboutToShow");
         addMenu->findChild<QAction*>("createMapObject")->trigger();
@@ -2701,15 +2748,17 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
             action->trigger();
         };
         brush->setValue(1);
-        const auto target=visual->mapToCanvas({24,24}).toPoint();
+        const QPointF cellCenter{72,72},adjacentCenter{120,72};
+        const auto target=visual->mapToCanvas(cellCenter).toPoint();
         require(visual->rect().contains(target),"The new map's target tile should be visible");
         QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,target);
         const auto tileId=layerId+"/1,1";
         require(hierarchyItem(*hierarchy,tileId) &&
                 canvas->world()->back.at(canvas->world()->back.size()-2).cells[33]==1 && canvas->world()->wallCollision.size()==1 &&
+                canvas->world()->wallCollision.front().x==48 && canvas->world()->wallCollision.front().w==48 &&
                 cn::readJson(sceneFile)==original && cn::readJson(project.asset(second))==secondMap,
                 "A brush stroke creates an unsaved Tile 2D in the hierarchy and the rendered layer");
-        const auto adjacent=visual->mapToCanvas({40,24}).toPoint();
+        const auto adjacent=visual->mapToCanvas(adjacentCenter).toPoint();
         chooseTool("visualToolRectangle");
         QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,target);
         QTest::mouseMove(visual,adjacent);
@@ -2742,7 +2791,7 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,target);
         QTest::mouseMove(visual,target+QPoint(15,12));
         QTest::mouseRelease(visual,Qt::LeftButton,Qt::NoModifier,target+QPoint(15,12));
-        require(visual->mapToCanvas({24,24}).toPoint()!=target && hierarchyItem(*hierarchy,tileId),
+        require(visual->mapToCanvas(cellCenter).toPoint()!=target && hierarchyItem(*hierarchy,tileId),
                 "The hand tool pans the view independently of map edits");
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,tileId));
         require(inspector->widget()->findChild<QPushButton*>("inspectorTileTexture"),
@@ -2778,9 +2827,9 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         require(configured,"The smart tile editor supports neighbor conditions and the atlas picker");
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,layerId));
         chooseTool("visualToolSample");
-        QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,visual->mapToCanvas({24,24}).toPoint());
+        QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,visual->mapToCanvas(cellCenter).toPoint());
         chooseTool("visualToolBrush");
-        QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,visual->mapToCanvas({40,24}).toPoint());
+        QTest::mouseClick(visual,Qt::LeftButton,Qt::NoModifier,visual->mapToCanvas(adjacentCenter).toPoint());
         require(canvas->world()->back.at(canvas->world()->back.size()-2).displayedTile(33,0)==2,
                 "The visual editor updates the original tile after painting its neighbor");
         undo->trigger();
@@ -2832,7 +2881,7 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
     auto* tree=reopened.findChild<QTreeWidget*>("sceneHierarchy");
     tree->setCurrentItem(hierarchyItem(*tree,mapId));
     const auto& reopenedWorld=*sceneCanvas(reopened,"interactions")->world();
-    require(reopenedWorld.columns==36 && reopenedWorld.rows==28 &&
+    require(reopenedWorld.columns==36 && reopenedWorld.rows==28 && reopenedWorld.tileWidth==48 &&
         reopenedWorld.back.at(reopenedWorld.back.size()-2).cells[reopenedWorld.columns+1]==1,
             "Opening the saved scene should reload the native map contents");
 }
@@ -2858,9 +2907,12 @@ void componentFilesWorkflow(const fs::path& starter) {
     inspector->widget()->findChild<QPushButton*>("addInspectorTopDownMechanic")->click();
     const auto owner=cn::readMapFile(project,"Assets/Map/Map2D.map").at("object").at("id").get<std::string>();
     auto* grid=base()->findChild<QComboBox*>("inspector..tileSize");
-    require(grid && grid->count()==4,"Top Down Mechanic exposes all four grid sizes");
-    grid->setCurrentIndex(3);
-    QMetaObject::invokeMethod(grid,"activated",Qt::DirectConnection,Q_ARG(int,3));
+    require(grid && grid->count()==cn::maxTileSize-cn::minTileSizeOverride+2,
+            "Top Down Mechanic exposes the supported sizes and the map default");
+    const auto grid64=grid->findText(QStringLiteral("64 × 64"));
+    require(grid64>=0,"The mechanic offers a 64 px grid");
+    grid->setCurrentIndex(grid64);
+    QMetaObject::invokeMethod(grid,"activated",Qt::DirectConnection,Q_ARG(int,grid64));
     auto* world=sceneCanvas(studio,sceneId);
     require(world->world() && world->world()->tileWidth==64,"Changing the mechanic's grid updates the map");
     auto* color=base()->findChild<QLineEdit*>("inspector..gridColor");

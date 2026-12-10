@@ -9,7 +9,7 @@ namespace cn {
 class LuaVm;
 
 struct LuaGameplayModule {
-    std::array<int,3> callbacks;
+    std::array<int,14> callbacks;
     int self;
 };
 

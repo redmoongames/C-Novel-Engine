@@ -25,7 +25,8 @@ bool isTextNovel(std::string_view source);
 Json readLegacyNovel(std::string_view source);
 
 struct NovelInstruction {
-    enum class Kind { Say, Scene, Show, Pose, Hop, Hide, Portrait, Voice, Set, ModuleAction, If, Menu, Jump, Call, Return, LoadScene };
+    enum class Kind { Say, Scene, Show, Pose, Hop, Hide, Portrait, Voice, Set, ModuleAction, If, Menu, Jump, Call, Return,
+                      LoadScene, CanvasAction };
     struct Option { std::string text; std::size_t target; };
 
     Kind kind;
@@ -62,6 +63,7 @@ struct NovelFrame {
     std::array<std::string,3> sprites, actors;
     std::array<bool,3> hops{};
     std::vector<std::string> choices;
+    std::vector<std::pair<InteractionAction::Kind,std::string>> canvases;
 };
 
 class NovelSession {

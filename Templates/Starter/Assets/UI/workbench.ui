@@ -1,0 +1,25 @@
+<rml version="2" role="rpg" input="modal" focus="workbench-close">
+  <head>
+    <title>Станция крафта</title>
+    <style>
+      .workbench { position: absolute; top: 12%; left: 21%; width: 58%; max-height: 76%; padding: 18dp;
+                   overflow: auto; box-sizing: border-box; background-color: #222830; color: #f0efe6; }
+      button { display: block; margin: 4dp 0; padding: 6dp; color: #f0efe6; background-color: #394550; }
+      button:disabled { color: #b1b8c0; }
+      h1 { font-size: 23dp; margin: 0 0 12dp; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <section class="workbench" data-input="capture">
+      <h1>Рецепты</h1>
+      <button data-for="recipe : recipes" data-attr-data-action="recipe.action" data-attrif-disabled="recipe.disabled">
+        {{ recipe.title }} · {{ recipe.text }}
+      </button>
+      <div data-for="order : craft_queue">
+        <span>{{ order.title }} · {{ order.text }}</span>
+        <button data-attr-data-action="order.action">Отменить заказ</button>
+      </div>
+      <button id="workbench-close" data-action="close_ui workbench">Закрыть</button>
+    </section>
+  </body>
+</rml>

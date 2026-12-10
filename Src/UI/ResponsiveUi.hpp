@@ -30,12 +30,17 @@ struct UiItemSlot {
     int index=0, count=0;
     std::string id, name, label, icon;
     bool focused=false, selected=false, destination=false;
+    bool contextMenu=false;
+    std::string container, dropKey, action, description, category;
+    int quality=0;
+    double weight=0.;
     bool operator==(const UiItemSlot&) const = default;
 };
 
 struct UiListRow {
     std::string id, title, text, image, action;
     bool selected=false, disabled=false;
+    std::string deleteAction;
     bool operator==(const UiListRow&) const = default;
 };
 
@@ -64,8 +69,15 @@ struct UiState {
     bool savingSlots=false, canSaveNovel=false;
     int textSize=100, masterVolume=100;
     std::vector<UiItemSlot> carriedItems,equipment;
+    std::vector<UiItemSlot> itemSlots;
+    std::vector<UiListRow> itemContainers;
+    std::vector<UiListRow> itemMenu;
+    std::vector<UiListRow> recipes,craftQueue,questObjectives;
     bool inventoryAvailable=false,inventoryOpen=false,inventoryCanUse=false;
     std::string inventoryDescription,inventoryNotice;
+    int gameDay=0;
+    std::string dayPhase;
+    double daySeconds=0.;
 };
 
 void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const std::string& encounterName);
@@ -73,7 +85,7 @@ void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& fra
                      const std::function<std::string(const std::string&)>& translate);
 void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
                       const std::function<std::string(const std::string&)>& translate);
-Json uiTranslations(const std::filesystem::path& root,const std::string& language);
+Json uiTranslations(const std::filesystem::path& root,const std::string& language,const std::string& fallback={});
 std::filesystem::path bundledUiFonts();
 
 using UiSources=std::map<std::filesystem::path,std::string>;
@@ -83,7 +95,8 @@ public:
     ResponsiveUi(SDL_Renderer* renderer,const std::filesystem::path& root,const std::filesystem::path& fonts={});
     ~ResponsiveUi();
 
-    void open(std::string id,const UiDocument& document);
+    void open(std::string id,const UiDocument& document,bool takeFocus=false);
+    void setModal(const std::string& id,bool modal);
     void close(const std::string& id);
     void clear();
     bool empty() const;

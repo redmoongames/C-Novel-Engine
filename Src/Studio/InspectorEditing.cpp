@@ -179,6 +179,20 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 continue;
             }
             const auto type=sceneObjectType(*node);
+            if (edit.section=="states") {
+                if (!edit.value.is_object()) throw std::runtime_error("Состояния должны быть объектом JSON");
+                node->erase("states");
+                node->erase("state");
+                const auto scene=variableDefaults(data);
+                if (edit.value.contains("states")) {
+                    (*node)["states"]=edit.value.at("states");
+                    if (edit.value.contains("state")) (*node)["state"]=edit.value.at("state");
+                    readInitialObjectState(*node,&game,&scene);
+                }
+                if (const auto* owner=sceneOwner(data.at("objects"),id);owner && sceneObjectType(*owner)=="Map2D")
+                    loadSceneMap2D(project,data.at("objects"),*owner,{}, {},&scene);
+                continue;
+            }
             if (type=="Map2D" && edit.section.empty() && edit.field=="spawnPoints")
                 validateMapSpawnPoints(edit.value);
             if (type=="TopDownMechanic" && edit.section.empty() && edit.field=="mainCamera") {
@@ -203,24 +217,37 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 resizeMechanicMap(project,data.at("objects"),*node,edit);
                 continue;
             }
-            if (type=="TopDownMechanic" && edit.section.empty() && edit.field=="tileSize") {
-                if (!edit.value.is_number_integer() ||
-                    (edit.value!=8 && edit.value!=16 && edit.value!=32 && edit.value!=64))
-                    throw std::runtime_error("Выберите размер сетки 8, 16, 32 или 64 px");
-                const auto previous=node->at("tileSize").get<double>();
-                const auto next=edit.value.get<double>();
-                if (previous==next) continue;
-                const auto scale=next/previous;
-                const auto resizePositions=[scale](auto& self,Json& object)->void {
+            if ((type=="TopDownMechanic" || type=="Map2D") && edit.section.empty() && edit.field=="tileSize") {
+                const auto* child=type=="TopDownMechanic"?mechanicMember(*node,"Map2D"):node;
+                const auto forced=[&](const Json& value) {
+                    if (value.is_null()) {
+                        if (!child) return MapTilePixels{16,16};
+                        if (child!=node) return mapTilePixels(project,*child);
+                        auto source=*child;
+                        source.erase("tileSize");
+                        return mapTilePixels(project,source);
+                    }
+                    const auto size=readTileSize(value);
+                    return MapTilePixels{size,size};
+                };
+                const auto previous=forced(node->value("tileSize",Json(nullptr)));
+                const auto next=forced(edit.value);
+                if (edit.value.is_null()) node->erase("tileSize");
+                else (*node)["tileSize"]=next.width;
+                const auto resizePositions=[&](auto& self,Json& object)->void {
                     if (sceneObjectType(object)=="Map2D") return;
                     for (const auto* axis:{"x","y","shadow_origin_y"})
-                        if (object.contains(axis)) object[axis]=object.at(axis).template get<double>()*scale;
+                        if (object.contains(axis)) {
+                            const bool horizontal=std::string_view(axis)=="x";
+                            const auto scale=horizontal?double(next.width)/previous.width:double(next.height)/previous.height;
+                            if (scale!=1.) object[axis]=object.at(axis).get<double>()*scale;
+                        }
                     if (object.contains("children"))
                         for (auto& child:object.at("children")) self(self,child);
                 };
-                for (auto& child:node->at("children")) resizePositions(resizePositions,child);
-                (*node)["tileSize"]=edit.value;
-                if (const auto* child=mechanicMember(*node,"Map2D")) loadSceneMap2D(project,data.at("objects"),*child);
+                if (type=="TopDownMechanic")
+                    for (auto& member:node->at("children")) resizePositions(resizePositions,member);
+                if (child) loadSceneMap2D(project,data.at("objects"),*child);
                 continue;
             }
             const bool mapSource=edit.section.empty() && edit.field=="asset" && (type=="Map2D" || type=="TileMap2D");
@@ -260,10 +287,13 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 target["orderInLayers"]=static_cast<int>(order);
                 target.erase("foreground");
             } else setProperty(target,edit);
-            if (sceneObjectType(*node)=="Map2D" && edit.section.empty() && edit.field=="tileSize") {
-                auto& source=mapTileSource(*node);
-                if (source.contains("roomLayout")) source.at("roomLayout")["cellSize"]=edit.value;
-                loadMap2D(project,*node);
+            if (edit.section=="crtScanlines") {
+                const auto scanlines=readCrtScanlines(*node);
+                if (edit.field=="pitch") {
+                    target["thickness"]=scanlines->thickness;
+                    target["offset"]=scanlines->offset;
+                }
+                if (edit.field=="pitch" || edit.field=="thickness") target["softness"]=scanlines->softness;
             }
             if (sceneObjectType(*node)=="Map2D" && edit.field=="enabled" && edit.value==false &&
                 data.value("defaultMap",std::string{})==id) data.erase("defaultMap");

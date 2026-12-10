@@ -23,14 +23,15 @@ void AudioSystem::Playback::collectFinished() {
 
 float AudioSystem::outputGain(cn::AudioBus bus, float gain) const {
     return gain * masterGain_ * busGains_[static_cast<std::size_t>(cn::AudioBus::Master)] *
-           busGains_[static_cast<std::size_t>(bus)];
+           busGains_[static_cast<std::size_t>(bus)] * (bus==cn::AudioBus::Music?musicDuckGain_:1.f);
 }
 
-void AudioSystem::play(Playback& playback, const std::filesystem::path& path, cn::AudioBus bus, bool loop, float gain) {
+void AudioSystem::play(Playback& playback,const std::filesystem::path& path,cn::AudioBus bus,bool loop,float gain,
+                       const cn::AudioLoop& points) {
     const auto effectiveGain = outputGain(bus, gain);
     const bool paused = studioPaused_ || (menuPaused_ && bus != cn::AudioBus::Ui);
-    auto voice = bus == cn::AudioBus::Music ? mixer_.playMusic(path, effectiveGain, paused) :
-                                             mixer_.play(path, loop, effectiveGain, paused);
+    auto voice=bus==cn::AudioBus::Music?mixer_.playMusic(path,effectiveGain,paused,points):
+                                      mixer_.play(path,loop,effectiveGain,paused,points);
     if (!voice) {
         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "Could not play audio %s: %s", path.string().c_str(), SDL_GetError());
         if (playback.currentState() != State::Playing) {
@@ -45,8 +46,9 @@ void AudioSystem::play(Playback& playback, const std::filesystem::path& path, cn
     playback.bus = bus;
 }
 
-void AudioSystem::playSource(const std::string& id, const std::filesystem::path& path, bool loop, float gain, cn::AudioBus bus) {
-    play(sources_[id], path, bus, loop, gain);
+void AudioSystem::playSource(const std::string& id,const std::filesystem::path& path,bool loop,float gain,cn::AudioBus bus,
+                             const cn::AudioLoop& points) {
+    play(sources_[id],path,bus,loop,gain,points);
 }
 
 void AudioSystem::stopSource(std::string_view id) {
@@ -57,6 +59,14 @@ void AudioSystem::setSourceGain(std::string_view id, float gain) {
     if (const auto found = sources_.find(id); found != sources_.end() && found->second.voice) {
         found->second.gain = gain;
         found->second.voice->setGain(outputGain(found->second.bus, gain));
+    }
+}
+
+void AudioSystem::setSourceBus(std::string_view id,cn::AudioBus bus) {
+    if (const auto found=sources_.find(id);found!=sources_.end() && found->second.voice) {
+        found->second.bus=bus;
+        found->second.voice->setGain(outputGain(bus,found->second.gain));
+        found->second.voice->setPaused(studioPaused_ || (menuPaused_ && bus!=cn::AudioBus::Ui));
     }
 }
 
@@ -84,14 +94,18 @@ AudioSystem::State AudioSystem::dialogueState() const {
     return dialogue_.currentState();
 }
 
-void AudioSystem::transitionMusic(const std::filesystem::path& path, float fadeSeconds) {
+void AudioSystem::transitionMusic(const std::filesystem::path& path,float fadeSeconds,const cn::AudioLoop& points) {
     const auto target = path.lexically_normal();
-    if (target == musicTarget_) return;
-    if (!target.empty() && !music_.contains(target)) {
+    const auto previous=music_.find(target);
+    const auto sameLoop=previous!=music_.end() && previous->second.points==points;
+    if (target==musicTarget_ && (target.empty() || sameLoop)) return;
+    if (!target.empty() && !sameLoop) {
         MusicTrack track;
-        play(track.playback, target, cn::AudioBus::Music, true, fadeSeconds > 0.f ? 0.f : 1.f);
+        track.points=points;
+        play(track.playback,target,cn::AudioBus::Music,true,previous!=music_.end()?previous->second.playback.gain:
+             fadeSeconds>0.f?0.f:1.f,points);
         if (!track.playback.voice) return;
-        music_.emplace(target, std::move(track));
+        music_.insert_or_assign(target,std::move(track));
     }
     musicTarget_ = target;
     for (auto& [asset, track] : music_) {
@@ -139,6 +153,10 @@ void AudioSystem::setBusGains(const cn::AudioBusGains& gains) {
     refreshGains();
 }
 
+void AudioSystem::setMusicDucking(float factor) {
+    musicDucking_=factor;
+}
+
 void AudioSystem::refreshGains() {
     const auto apply = [this](const Playback& playback) {
         if (playback.voice) playback.voice->setGain(outputGain(playback.bus, playback.gain));
@@ -159,7 +177,12 @@ void AudioSystem::update(float elapsed) {
     for (auto& [id, playback] : sources_) playback.collectFinished();
     sceneSound_.collectFinished();
     dialogue_.collectFinished();
-    if (fadeDuration_ > 0.f && !studioPaused_ && !menuPaused_) advanceMusic(elapsed);
+    if (studioPaused_ || menuPaused_) return;
+    const auto target=dialogue_.currentState()==State::Playing?musicDucking_:1.f;
+    const auto delta=std::max(0.f,elapsed)/(target<musicDuckGain_?.08f:.25f);
+    const auto next=std::clamp(target,musicDuckGain_-delta,musicDuckGain_+delta);
+    if (std::exchange(musicDuckGain_,next)!=next) refreshGains();
+    if (fadeDuration_>0.f) advanceMusic(elapsed);
 }
 
 }

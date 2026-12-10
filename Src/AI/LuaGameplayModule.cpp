@@ -12,7 +12,9 @@ extern "C" {
 namespace cn {
 namespace {
 
-constexpr std::array callbackNames{"on_start","on_event","fixed_update"};
+constexpr std::array callbackNames{"on_start","on_event","fixed_update","on_interact","on_enter_trigger","on_save","on_load",
+                                   "on_item_added","on_item_removed","on_inventory_full","on_day_changed","on_phase_changed",
+                                   "on_quest_stage_changed","on_quest_completed"};
 
 void openLibraries(lua_State* state) {
     luaL_requiref(state,LUA_GNAME,luaopen_base,1);
@@ -55,7 +57,7 @@ LuaGameplayModule loadLuaGameplayModule(LuaVm& vm,const std::filesystem::path& p
     lua_pushlightuserdata(state,&module);
     if (LuaVm::call(state,2,0)!=LUA_OK) throw std::runtime_error(LuaVm::error(state));
     if (std::ranges::all_of(module.callbacks,[](int ref){ return ref==LUA_REFNIL; }))
-        throw std::runtime_error("A gameplay script needs on_start, on_event or fixed_update");
+        throw std::runtime_error("A gameplay script needs at least one callback");
     return module;
 }
 

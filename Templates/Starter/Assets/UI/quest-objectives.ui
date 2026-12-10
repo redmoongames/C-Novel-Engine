@@ -1,0 +1,17 @@
+<rml version="2" role="rpg" input="overlay">
+  <head>
+    <title>Цели заданий</title>
+    <style>
+      .objectives { position: absolute; top: 5%; right: 4%; max-width: 35%; color: #f0efe6; }
+      .goal { padding: 5dp 8dp; margin-bottom: 4dp; background-color: #222830df; }
+    </style>
+  </head>
+  <body data-model="ui">
+    <aside class="objectives">
+      <div class="goal" data-for="goal : quest_objectives">
+        {{ goal.title }} · {{ goal.text }}
+        <button data-if="goal.action != ''" data-attr-data-action="goal.action">Получить награду</button>
+      </div>
+    </aside>
+  </body>
+</rml>

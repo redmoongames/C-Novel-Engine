@@ -93,6 +93,187 @@ def camera_roles(run, yard_path, mapless_path):
     expect(mapless_path, mapless, "", [704, 376])
 
 
+def canvas_actions(run, exact_ticks, assets, yard_path, yard):
+    yard["objects"][1].pop("canvas", None)
+    yard["variables"].update(received=0, entered=False)
+    (assets / "Scripts/canvas-actions.lua").write_text("""
+return {
+    on_interact = function(self, context, event, payload)
+        assert(event == "inspect" and context.event_source == "workbench-trigger")
+        return {scene={received=payload.items[2].count}}
+    end,
+    on_enter_trigger = function(self, context, event, payload)
+        assert(event == "zone" and context.event_source == "entry-zone" and payload == true)
+        return {scene={entered=true}}
+    end,
+    on_event = function(self, context, event, payload)
+        assert(event == "nested" and payload.number == 2)
+        assert(context.ui.is_open("workbench"))
+        assert(context.ui.is_open("details") == false)
+        assert(context.ui.open("details"))
+        assert(context.ui.is_open("details"))
+    end,
+}
+""", encoding="utf-8")
+    (assets / "UI/workbench.ui").write_text(
+        '<rml version="2" role="rpg" input="modal"><body>'
+        '<button id="details-button" data-action=\'script_event canvas-controller nested {"number":2}\'>Details</button>'
+        '<button id="close-workbench" data-action="close_ui workbench">Close</button>'
+        '</body></rml>', encoding="utf-8")
+    (assets / "UI/details.ui").write_text(
+        '<rml version="2" role="rpg" input="modal"><body><div>Details</div></body></rml>', encoding="utf-8")
+    (assets / "UI/notice.ui").write_text(
+        '<rml version="2" role="rpg" input="overlay"><body><div>Notice</div></body></rml>', encoding="utf-8")
+    (assets / "Novels").mkdir(exist_ok=True)
+    (assets / "Novels/canvas.novel").write_text(
+        'label start:\n    action toggle_ui "notice"\n    "Ready"\n', encoding="utf-8")
+    yard["objects"].extend([
+        {"id": "canvas-controller", "type": "Object",
+         "script": {"asset": "Assets/Scripts/canvas-actions.lua", "mode": "gameplay"}},
+        {"id": "workbench-trigger", "type": "Trigger", "x": 96, "y": 184, "on_interaction": [
+            {"type": "script_event", "target": "canvas-controller", "event": "inspect",
+             "payload": {"items": [{"count": 3}, {"count": 7}]}},
+            {"type": "open_ui", "target": "workbench"},
+        ]},
+        {"id": "entry-zone", "type": "Trigger", "x": 101, "y": 176, "width": 24, "height": 16,
+         "on_enter": [{"type": "script_event", "target": "canvas-controller", "event": "zone", "payload": True}]},
+        *[{"id": identifier, "type": "Interface", "asset": f"Assets/UI/{identifier}.ui",
+           "canvas": {"openOnStart": False}} for identifier in ("workbench", "details", "notice")],
+        {"id": "canvas-novel", "type": "VisualNovel", "asset": "Assets/Novels/canvas.novel", "mode": "overlay"},
+    ])
+    write(yard_path, yard)
+    opened = ("interact:workbench-trigger",)
+    workbench = exact_ticks("workbench", 2, inputs=opened)
+    assert workbench["sceneVariables"]["received"] == 7 and workbench["openCanvases"] == ["yard-controls", "workbench"], workbench
+    assert workbench["scene"] == "yard" and workbench["player"] == [96, 184] and workbench["sceneVariables"]["ticks_seen"] == 0, workbench
+    nested, _ = run(inputs=(*opened, "activate:details-button"))
+    assert nested["openCanvases"] == ["yard-controls", "workbench", "details"], nested
+    closed, _ = run(inputs=(*opened, "activate:details-button", "key:Escape"))
+    assert closed["openCanvases"] == ["yard-controls", "workbench"] and closed["player"] == [96, 184], closed
+    resumed = exact_ticks("workbench-closed", 2, inputs=(*opened, "activate:close-workbench"))
+    assert resumed["openCanvases"] == ["yard-controls"] and resumed["player"][1] < 184, resumed
+    crossed, _ = run("--move", "16,0")
+    assert crossed["sceneVariables"]["entered"], crossed
+    overlay, _ = run("--novel", "canvas-novel", "--ticks", "24")
+    assert overlay["openCanvases"] == ["yard-controls", "notice"] and overlay["sceneVariables"]["ticks_seen"] == 24, overlay
+
+
+def script_saves(run, assets, yard_path, yard, slots):
+    yard["variables"]["readback"] = 0
+    (assets / "Scripts/script-save.lua").write_text("""
+return {
+    on_interact = function(self, context, event)
+        if event == "write" then
+            local cycle = {}
+            cycle.self = cycle
+            assert(not context.save.set("cycle", cycle))
+            assert(context.save.set("progress", {items={1, 2, 3}, ready=true}))
+            assert(context.save.get("progress").items[2] == 2)
+            assert(context.save.save(2))
+        elseif event == "read" then
+            assert(context.save.load(2))
+        elseif event == "delete" then
+            assert(context.save.delete(2))
+        end
+    end,
+    on_save = function(self, context)
+        local state = context.save.get("progress")
+        if state then assert(context.save.set("packed", {count=state.items[3]})) end
+    end,
+    on_load = function(self, context)
+        local state = context.save.get("packed")
+        return {scene={readback=state and state.count or 0}}
+    end,
+}
+""", encoding="utf-8")
+    yard["objects"].append({"id": "save-controller", "type": "Object",
+                            "script": {"asset": "Assets/Scripts/script-save.lua", "mode": "gameplay"}})
+    for event in ("write", "read", "delete"):
+        yard["objects"].append({"id": f"save-{event}", "type": "Trigger", "x": 96, "y": 184, "reach": 48,
+                                "on_interaction": [{"type": "script_event", "target": "save-controller", "event": event}]})
+    write(yard_path, yard)
+    slot = slots / "slot-2.json"
+    original, _ = run(inputs=("interact:save-write",))
+    data = read(slot)
+    assert data["metadata"]["scene"] == "yard" and data["metadata"]["savedAtUnix"] > 0, data
+    saved = data["scriptState"]["scenes"]["yard"]["save-controller"]
+    assert saved == {"progress": {"items": [1, 2, 3], "ready": True}, "packed": {"count": 3}}, saved
+    loaded, _ = run("--move", "0,-12", inputs=("interact:save-read",))
+    assert loaded["sceneVariables"]["readback"] == 3 and loaded["player"] == original["player"], loaded
+    write(slot, {**data, "scriptState": {**data["scriptState"], "version": 999}})
+    rejected, stderr = run("--move", "0,-12", inputs=("interact:save-read",))
+    assert "Unsupported saved script state version" in stderr, stderr
+    assert rejected["sceneVariables"]["readback"] == 0 and rejected["player"] != original["player"], rejected
+    data.pop("scriptState")
+    write(slot, data)
+    migrated, _ = run(inputs=("interact:save-read",))
+    assert migrated["player"] == original["player"] and migrated["sceneVariables"]["readback"] == 0, migrated
+    run(inputs=("interact:save-delete",))
+    assert not slot.exists()
+
+
+def object_states(run, exact_ticks, assets, yard_path, yard, slots):
+    yard["variables"]["checked_marker"] = False
+    yard["variables"]["bound_state"] = "visible"
+    (assets / "Scripts/marker.lua").write_text("""
+return {
+    on_interact = function(self, context)
+        assert(context.entities.state("marker") == "repaired")
+        assert(context.entities.set_state("marker", "hidden"))
+        assert(context.entities.state("marker") == "hidden")
+    end,
+}
+""", encoding="utf-8")
+    map_items = next(item for item in yard["objects"][2]["children"] if item["id"] == "map-items")
+    map_items["children"].append({
+        "id": "marker", "type": "Object", "x": 83, "y": 153, "width": 26, "height": 16, "reach": 48,
+        "state": "broken", "states": [
+            {"id": "broken", "collider": True, "audio": {"asset": "Assets/tone.wav", "loop": True, "playOnAwake": True},
+             "sprite": {"asset": "Assets/Art/player.png", "width": 26, "height": 16},
+             "interaction": [{"type": "set_state", "target": "marker", "state": "repaired"}]},
+            {"id": "repaired", "collider": False, "interaction": [
+                {"type": "set_variable", "variable": {"scope": "scene", "name": "checked_marker"}, "value": True}]},
+            {"id": "hidden", "visibility": False},
+        ],
+    })
+    binding = {"scope": "scene", "name": "bound_state"}
+    map_items["children"].append({
+        "id": "bound-marker", "type": "Object", "x": 128, "y": 120,
+        "state": binding, "states": [{"id": "visible"}, {"id": "hidden", "visibility": False}],
+    })
+    yard["objects"].extend([
+        {"id": "marker-controller", "type": "Object",
+         "script": {"asset": "Assets/Scripts/marker.lua", "mode": "gameplay"}},
+        {"id": "hide-marker", "type": "Trigger", "x": 96, "y": 184, "on_interaction": [
+            {"type": "script_event", "target": "marker-controller", "event": "hide"}]},
+    ])
+    for identifier, action in (
+        ("hide-bound", {"type": "set_variable", "variable": binding, "value": "hidden"}),
+        ("show-bound", {"type": "set_state", "target": "bound-marker", "state": "visible"}),
+        ("unknown-bound", {"type": "set_variable", "variable": binding, "value": "unknown"}),
+    ):
+        yard["objects"].append({"id": identifier, "type": "Trigger", "x": 96, "y": 184, "on_interaction": [action]})
+    write(yard_path, yard)
+    broken = exact_ticks("broken-marker", 2)
+    assert broken["objectStates"]["marker"] == "broken" and broken["audioSources"]["marker"]["playing"], broken
+    repaired = exact_ticks("repaired-marker", 2, inputs=("interact:marker", "interact:marker"))
+    assert repaired["objectStates"]["marker"] == "repaired" and repaired["sceneVariables"]["checked_marker"], repaired
+    assert repaired["player"][1] < broken["player"][1] and "marker" not in repaired["audioSources"], repaired
+    hidden, _ = run(inputs=("interact:marker", "interact:hide-marker", "interact:save-write"))
+    assert hidden["objectStates"]["marker"] == "hidden" and not hidden["sceneVariables"]["checked_marker"], hidden
+    saved = read(slots / "slot-2.json")
+    assert saved["objectStates"]["yard"] == {"marker": "hidden"}, saved
+    loaded, _ = run(inputs=("interact:save-read",))
+    assert loaded["objectStates"]["marker"] == "hidden" and "marker" not in loaded["audioSources"], loaded
+    bound, _ = run(inputs=("interact:hide-bound", "interact:unknown-bound", "interact:save-write"))
+    assert bound["objectStates"]["bound-marker"] == bound["sceneVariables"]["bound_state"] == "hidden", bound
+    bound, _ = run(inputs=("interact:save-read",))
+    assert bound["objectStates"]["bound-marker"] == "hidden", bound
+    bound, _ = run(inputs=("interact:save-read", "interact:show-bound"))
+    assert bound["objectStates"]["bound-marker"] == bound["sceneVariables"]["bound_state"] == "visible", bound
+    run(inputs=("interact:save-delete",))
+
+
 def main(player, tutorial, font):
     with tempfile.TemporaryDirectory(prefix="cne-runtime-transactions-") as temporary:
         scratch = Path(temporary)
@@ -241,6 +422,9 @@ def main(player, tutorial, font):
               "objects": [clock, {"id": "focus", "type": "Interface", "asset": "Assets/UI/pause.ui"}]})
         mapless, _ = run("--scene", "destination", "--ticks", "24", "--seed", "42")
         assert mapless["map"] == "" and mapless["sceneVariables"]["ticks_seen"] == 24, mapless
+        canvas_actions(run, exact_ticks, assets, yard_path, yard)
+        script_saves(run, assets, yard_path, yard, slot.parent)
+        object_states(run, exact_ticks, assets, yard_path, yard, slot.parent)
         camera_roles(run, yard_path, assets / "Scenes/destination.scene")
 
 

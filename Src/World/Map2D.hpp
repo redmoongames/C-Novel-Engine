@@ -3,10 +3,12 @@
 #include "Core/Project.hpp"
 #include "Core/Gameplay.hpp"
 #include "Core/ObjectMetadata.hpp"
+#include "Core/TileChunks.hpp"
 #include "World/Lighting.hpp"
 #include "World/Rooms.hpp"
 
 #include <map>
+#include <list>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -20,6 +22,7 @@ struct TileAtlas {
     std::uint32_t first;
     int count, columns, width, height, spacing, margin;
     fs::path image, definition;
+    std::optional<SDL_FRect> tileBounds;
 };
 
 struct TileLayer {
@@ -35,6 +38,16 @@ struct TileLayer {
     std::string role;
     int orderInLayers=0;
     std::unordered_map<std::size_t,Appearance> appearances;
+    struct Stream {
+        TileChunkLayer definition;
+        struct CachedChunk {
+            std::pair<int,int> cell;
+            std::vector<std::uint32_t> tiles;
+        };
+        mutable std::list<CachedChunk> cache;
+        std::uint32_t tile(int x,int y) const;
+    };
+    std::shared_ptr<Stream> streamed;
 
     std::uint32_t displayedTile(std::size_t slot,std::uint64_t timeMs) const;
 };
@@ -86,6 +99,8 @@ struct MapLight {
     int layer = 0;
     bool conditionMet = true;
     std::optional<SDL_FRect> combatSafeArea;
+    std::vector<std::string> phases;
+    float flicker=0.f,flickerHz=7.f;
 
     void translate(SDL_FPoint delta);
     bool active() const { return enabled && conditionMet; }
@@ -165,13 +180,13 @@ const Json* sceneMap(const Json& scene,std::string_view requested={});
 const Json* editingMap(const Document& document);
 std::optional<bool> wallFace(const Map2D& map,int column,int row);
 Map2D loadMap2D(const Project& project,const Json& mapNode,std::string_view omittedObject={},
-                const std::set<std::string>& hidden={});
+                const std::set<std::string>& hidden={},const Json* sceneVariables=nullptr);
 Json sceneMapChildren(const Json& nodes,const Json& map);
 Map2D loadSceneMap2D(const Project& project,const Json& nodes,const Json& map,std::string_view omittedObject={},
-                     const std::set<std::string>& hidden={});
+                     const std::set<std::string>& hidden={},const Json* sceneVariables=nullptr);
 MapLight readMapLight(const Json& node);
 MapLight readObjectLight(const Json& object);
-void applyLightConditions(Map2D& map, const Json& game, const Json& scene);
+void applyLightConditions(Map2D& map, const Json& game, const Json& scene,std::string_view phase={});
 bool combatSafeAt(const Map2D& map,SDL_FPoint position);
 SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
 MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);

@@ -106,6 +106,20 @@ int main(int argc,char** argv) {
                 ui.takeActions()==std::vector<std::string>{"ui.continue"},
                 "Player pointer input must dispatch the modal document's action");
         ui.close("dialog");
+        require(ui.append("hud","hud-bar","button",{{"id","slot-context"},{"data-inventory-slot","bag 2"}},"Slot"),
+                "Inventory slots expose a context target");
+        frame(960,540);
+        const auto slot=*ui.bounds("slot-context");
+        down.button.button=SDL_BUTTON_RIGHT;
+        require(ui.pointer(down,{slot.x+slot.w/2,slot.y+slot.h/2}) &&
+                ui.takeActions()==std::vector<std::string>{"items.context bag 2"},
+                "Right click opens the context menu on the hit inventory slot");
+        SDL_Event menu{};
+        menu.type=SDL_EVENT_KEY_DOWN;
+        menu.key.scancode=SDL_SCANCODE_F10;
+        menu.key.mod=SDL_KMOD_SHIFT;
+        require(ui.key(menu) && ui.takeActions()==std::vector<std::string>{"items.context bag 2"},
+                "Shift+F10 opens the focused slot's context menu");
         ui.open("radio",radio);
         frame(960,540);
         require(ui.bounds("counters").has_value() && ui.bounds("radio-panel").has_value(),

@@ -481,11 +481,17 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         row.RegisterMember("text",&UiListRow::text);
         row.RegisterMember("image",&UiListRow::image);
         row.RegisterMember("action",&UiListRow::action);
+        row.RegisterMember("delete_action",&UiListRow::deleteAction);
         row.RegisterMember("selected",&UiListRow::selected);
         row.RegisterMember("disabled",&UiListRow::disabled);
         data.RegisterArray<std::vector<UiListRow>>();
         data.Bind("rows",&state.rows);
         data.Bind("save_slots",&state.saveSlots);
+        data.Bind("item_containers",&state.itemContainers);
+        data.Bind("item_menu",&state.itemMenu);
+        data.Bind("recipes",&state.recipes);
+        data.Bind("craft_queue",&state.craftQueue);
+        data.Bind("quest_objectives",&state.questObjectives);
         auto history=data.RegisterStruct<UiNovelHistoryEntry>();
         history.RegisterMember("speaker",&UiNovelHistoryEntry::speaker);
         history.RegisterMember("text",&UiNovelHistoryEntry::text);
@@ -513,9 +519,21 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         slot.RegisterMember("focused",&UiItemSlot::focused);
         slot.RegisterMember("selected",&UiItemSlot::selected);
         slot.RegisterMember("destination",&UiItemSlot::destination);
+        slot.RegisterMember("context_menu",&UiItemSlot::contextMenu);
+        slot.RegisterMember("container",&UiItemSlot::container);
+        slot.RegisterMember("drop_key",&UiItemSlot::dropKey);
+        slot.RegisterMember("action",&UiItemSlot::action);
+        slot.RegisterMember("description",&UiItemSlot::description);
+        slot.RegisterMember("category",&UiItemSlot::category);
+        slot.RegisterMember("quality",&UiItemSlot::quality);
+        slot.RegisterMember("weight",&UiItemSlot::weight);
         data.RegisterArray<std::vector<UiItemSlot>>();
         data.Bind("carried_items",&state.carriedItems);
         data.Bind("equipment",&state.equipment);
+        data.Bind("item_slots",&state.itemSlots);
+        data.Bind("game_day",&state.gameDay);
+        data.Bind("day_phase",&state.dayPhase);
+        data.Bind("day_seconds",&state.daySeconds);
         data.Bind("inventory_available",&state.inventoryAvailable);
         data.Bind("inventory_open",&state.inventoryOpen);
         data.Bind("inventory_can_use",&state.inventoryCanUse);
@@ -557,6 +575,7 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         });
         model=data.GetModelHandle();
         context->AddEventListener("click",this);
+        context->AddEventListener("dragdrop",this);
     }
     ~Impl() override {
         Rml::RemoveContext(contextId);
@@ -565,6 +584,19 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
 
     void ProcessEvent(Rml::Event& event) override {
         if (disabledAction(event.GetTargetElement())) return;
+        if (event.GetType()=="dragdrop") {
+            const auto slot=[](Rml::Element* element) {
+                for (;element;element=element->GetParentNode()) {
+                    const auto key=element->GetAttribute<Rml::String>("data-inventory-slot",{});
+                    if (!key.empty()) return key;
+                }
+                return Rml::String{};
+            };
+            const auto from=slot(static_cast<Rml::Element*>(event.GetParameter<void*>("drag_element",nullptr)));
+            const auto to=slot(event.GetTargetElement());
+            if (!from.empty() && !to.empty() && from!=to) actions.push_back("items.move "+from+" "+to);
+            return;
+        }
         for (auto* element=event.GetTargetElement();element;element=element->GetParentNode()) {
             const auto action=element->GetAttribute<Rml::String>("data-action",{});
             if (!action.empty() && element->IsVisible() && !element->HasAttribute("disabled")) {
@@ -572,6 +604,18 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
                 break;
             }
         }
+    }
+
+    bool itemContext(Rml::Element* element) {
+        if (disabledAction(element)) return false;
+        for (;element;element=element->GetParentNode()) {
+            const auto key=element->GetAttribute<Rml::String>("data-inventory-slot",{});
+            if (key.empty() || !element->IsVisible(true)) continue;
+            element->Focus();
+            actions.push_back("items.context "+key);
+            return true;
+        }
+        return false;
     }
 
     std::vector<Rml::ElementDocument*> layers() const {
@@ -647,12 +691,29 @@ void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const
     state.encounter=encounter.is_string()?encounter.get<std::string>():encounterName;
 }
 
-Json uiTranslations(const fs::path& root,const std::string& language) {
-    if (language.empty()) return Json::object();
-    if (language.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-")!=std::string::npos)
-        throw std::runtime_error("Invalid locale");
-    const auto path=root/"Assets/Locales"/(language+".json");
-    return fs::is_regular_file(path) && containsPath(root,path)?readJson(path):Json::object();
+Json uiTranslations(const fs::path& root,const std::string& language,const std::string& fallback) {
+    auto result=Json::object();
+    const auto load=[&](const std::string& tag) {
+        const auto path=root/"Assets/Locales"/(tag+".json");
+        if (!fs::is_regular_file(path) || !containsPath(root,path)) return;
+        const auto strings=readJson(path);
+        if (!strings.is_object()) throw std::runtime_error("Locale must contain a string map: "+tag);
+        for (const auto& [key,value]:strings.items()) {
+            if (!value.is_string()) throw std::runtime_error("Invalid translation for "+key+" in "+tag);
+            result[key]=value;
+        }
+    };
+    const auto add=[&](const std::string& tag) {
+        if (tag.empty()) return;
+        if (tag.size()>63 || tag.front()=='-' || tag.back()=='-' || tag.find("--")!=tag.npos ||
+            tag.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::string::npos)
+            throw std::runtime_error("Invalid locale");
+        for (auto split=tag.find('-');split!=tag.npos;split=tag.find('-',split+1)) load(tag.substr(0,split));
+        load(tag);
+    };
+    if (fallback!=language) add(fallback);
+    add(language);
+    return result;
 }
 
 fs::path bundledUiFonts() {
@@ -669,13 +730,13 @@ ResponsiveUi::ResponsiveUi(SDL_Renderer* renderer,const fs::path& root,const fs:
     :impl_(std::make_unique<Impl>(renderer,root,font)) {}
 ResponsiveUi::~ResponsiveUi()=default;
 
-void ResponsiveUi::open(std::string id,const UiDocument& document) {
+void ResponsiveUi::open(std::string id,const UiDocument& document,bool takeFocus) {
     auto& ui=*impl_;
     const FileScope files(ui.root,ui.sources,ui.diagnostics);
     auto* loaded=ui.context->LoadDocumentFromMemory(renderableUiMarkup(document),utf8(fs::weakly_canonical(document.path)));
     if (!loaded) throw std::runtime_error("RmlUi could not open "+utf8(document.path));
     close(id);
-    const auto focusDocument=ui.documents.empty() || document.modal;
+    const auto focusDocument=takeFocus || ui.documents.empty() || document.modal;
     ui.documents.emplace(std::move(id),loaded);
     loaded->SetProperty("z-index",std::to_string(document.order));
     if (!ui.language.empty() && !loaded->HasAttribute("lang")) loaded->SetAttribute("lang",ui.language);
@@ -703,6 +764,12 @@ void ResponsiveUi::close(const std::string& id) {
     if (found==ui.documents.end()) return;
     found->second->Close();
     ui.documents.erase(found);
+}
+
+void ResponsiveUi::setModal(const std::string& id,bool modal) {
+    const auto found=impl_->documents.find(id);
+    if (found!=impl_->documents.end() && found->second->IsModal()!=modal)
+        found->second->Show(modal?Rml::ModalFlag::Modal:Rml::ModalFlag::None,Rml::FocusFlag::None);
 }
 
 void ResponsiveUi::clear() {
@@ -765,6 +832,15 @@ void ResponsiveUi::setState(const UiState& state) {
     set("choices",ui.state.choices,state.choices);
     set("rows",ui.state.rows,state.rows);
     set("save_slots",ui.state.saveSlots,state.saveSlots);
+    set("item_containers",ui.state.itemContainers,state.itemContainers);
+    set("item_menu",ui.state.itemMenu,state.itemMenu);
+    set("recipes",ui.state.recipes,state.recipes);
+    set("craft_queue",ui.state.craftQueue,state.craftQueue);
+    set("quest_objectives",ui.state.questObjectives,state.questObjectives);
+    set("item_slots",ui.state.itemSlots,state.itemSlots);
+    set("game_day",ui.state.gameDay,state.gameDay);
+    set("day_phase",ui.state.dayPhase,state.dayPhase);
+    set("day_seconds",ui.state.daySeconds,state.daySeconds);
     set("novel_history",ui.state.novelHistory,state.novelHistory);
     set("novel_messages",ui.state.novelMessages,state.novelMessages);
     set("novel_playback_available",ui.state.novelPlaybackAvailable,state.novelPlaybackAvailable);
@@ -884,6 +960,8 @@ bool ResponsiveUi::pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod
     if (event.type==SDL_EVENT_WINDOW_MOUSE_LEAVE) { ui.context->ProcessMouseLeave(); return false; }
     ui.context->ProcessMouseMove(int(position.x),int(position.y),flags);
     auto* hit=ui.context->GetElementAtPoint({position.x,position.y});
+    if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button==SDL_BUTTON_RIGHT &&
+        hit && ui.itemContext(hit)) return true;
     auto consumed=false;
     for (auto* element=hit;element;element=element->GetParentNode())
         if (inputControl(element) || element->GetAttribute<Rml::String>("data-input",{})=="capture") { consumed=true; break; }
@@ -902,6 +980,9 @@ bool ResponsiveUi::key(const SDL_Event& event) {
     if (event.type==SDL_EVENT_TEXT_INPUT)
         return !ui.context->ProcessTextInput(event.text.text);
     if (event.type!=SDL_EVENT_KEY_DOWN && event.type!=SDL_EVENT_KEY_UP) return false;
+    if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        (event.key.scancode==SDL_SCANCODE_APPLICATION || (event.key.scancode==SDL_SCANCODE_F10 && (event.key.mod & SDL_KMOD_SHIFT))) &&
+        ui.context->GetFocusElement() && ui.itemContext(ui.context->GetFocusElement())) return true;
     if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
         const auto shortcut=SDL_GetScancodeName(event.key.scancode);

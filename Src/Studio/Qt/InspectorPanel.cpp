@@ -34,6 +34,7 @@
 #include <memory>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QStandardItemModel>
@@ -488,9 +489,15 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     if (document && selected.size()==1 && ids.front()=="scene") snapshot.push_back(document->path.generic_string());
     if (tileSource) snapshot.push_back({tileSource->at("id"),tileSource->value("asset",std::string{})});
     if (mechanic) {
-        snapshot.push_back(mechanic->at("tileSize"));
-        if (const auto* childMap=mechanicMember(*mechanic,"Map2D"))
-            snapshot.push_back(mapTileSource(*childMap).value("asset",std::string{}));
+        snapshot.push_back(mechanic->value("tileSize",Json(nullptr)));
+        if (const auto* childMap=mechanicMember(*mechanic,"Map2D")) {
+            const auto& source=mapTileSource(*childMap);
+            const auto grid=source.find("tileGrid");
+            snapshot.push_back({source.value("asset",std::string{}),childMap->value("tileSize",Json(nullptr)),
+                grid==source.end()?0:grid->value("tilewidth",grid->value("tileSize",0)),
+                grid==source.end()?0:grid->value("tileheight",0),
+                source.value("roomLayout",Json::object()).value("cellSize",0)});
+        }
     }
     const auto referenceChoices=[&](const Json& roots,const auto& accepts) {
         std::vector<ObjectReferenceChoice> result;
@@ -606,15 +613,17 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         auto* icons=form.choose(tr("Иконка гизмо"),"editorIcon",choices,common<std::string>(selected,objectGizmo));
         for (int i=1;i<icons->count();++i) icons->setItemIcon(i,gizmoIcon(choices[i].second.get_ref<const std::string&>()));
     }
-    const auto gridFields=[&](const Json& settings,const Json* source,int fallbackSize){
+    const auto gridFields=[&](const Json& settings,const Json* source){
         form.text(tr("Цвет сетки"),"gridColor",settings.value("gridColor",std::string{"#37A0AAB6"}),Form::InputKind::AlphaColor);
         form.number(tr("Толщина сетки, px"),"gridWidth",settings.value("gridWidth",1.),0,8,2);
-        const Choices sizes{{"8 × 8",8},{"16 × 16",16},{"32 × 32",32},{"64 × 64",64}};
-        auto* grid=form.choose(tr("Размер тайла"),"tileSize",sizes,settings.value("tileSize",fallbackSize));
+        Choices sizes{{tr("Из карты"),nullptr}};
+        for (int size=minTileSizeOverride;size<=maxTileSize;++size)
+            sizes.emplace_back(QStringLiteral("%1 × %1").arg(size),size);
+        auto* grid=form.choose(tr("Размер тайла"),"tileSize",sizes,settings.value("tileSize",Json(nullptr)));
         if (source && source->contains("roomLayout")) try {
             const auto supported=readJson(project->asset(source->at("asset"))).at("cellSizes");
             auto* choices=qobject_cast<QStandardItemModel*>(grid->model());
-            for (int i=0;i<grid->count();++i)
+            for (int i=1;i<grid->count();++i)
                 if (std::ranges::find(supported,sizes.at(i).second)==supported.end()) {
                     choices->item(i)->setEnabled(false);
                     choices->item(i)->setToolTip(tr("Размер не поддерживается этим набором комнат"));
@@ -622,8 +631,16 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         } catch (const std::exception&) {}
     };
     const auto inheritedGrid=[&]{
-        const auto size=mechanic->at("tileSize").get<int>();
-        auto* label=new QLabel(tr("%1 × %1 px · Top Down Mechanic").arg(size),body);
+        auto labelText=tr("Из карты · Top Down Mechanic");
+        try {
+            auto pixels=MapTilePixels{16,16};
+            if (mechanic->contains("tileSize")) {
+                const auto size=readTileSize(mechanic->at("tileSize"));
+                pixels={size,size};
+            } else if (const auto* child=mechanicMember(*mechanic,"Map2D")) pixels=mapTilePixels(*project,*child);
+            labelText=tr("%1 × %2 px · Top Down Mechanic").arg(pixels.width).arg(pixels.height);
+        } catch (const std::exception&) {}
+        auto* label=new QLabel(labelText,body);
         label->setWordWrap(true);
         form.row(tr("Сетка"),label);
     };
@@ -654,7 +671,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         } catch (const std::exception&) {}
         form.axisFields(tr("Размеры карты"),"mapWidth","mapHeight",x,y,1,room?roomPlanLimit:maxMapCellsPerAxis,0,
             x.has_value(),room?tr("Размер области пола в клетках"):tr("Ширина и высота карты в клетках"));
-        gridFields(node,source,16);
+        gridFields(node,source);
         if (mechanic && !mechanicMember(*mechanic,"Map2D"))
             form.text(tr("Подключить карту"),"mapFile",std::string{},Form::InputKind::Asset);
     } else if (type=="MapItems" && mechanic && !node.contains("mapItems")) {
@@ -662,15 +679,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     } else if (type=="Map2D" && tileSource) {
         const auto colorKind=Form::InputKind::AlphaColor;
         std::string background="#FF000000";
-        int size=tileSource->value("roomLayout",Json::object()).value("cellSize",16);
         if (!tileSource->contains("roomLayout")) try {
             const auto file=tileSource->contains("tileGrid")?tileSource->at("tileGrid"):readJson(project->asset(tileSource->at("asset")));
-            size=file.value("tilewidth",file.value("tileSize",16));
             if (file.contains("tileSize") && !file.contains("tilewidth")) background=file.value("floor",std::string{"#403232"});
         } catch (const std::exception&) {}
         form.text(tr("Цвет фона"),"backgroundColor",node.value("backgroundColor",background),colorKind);
         if (mechanic) inheritedGrid();
-        else gridFields(node,tileSource,size);
+        else gridFields(node,tileSource);
         form.text(tr("Файл карты"),"mapFile",node.value("mapFile",std::string{}),Form::InputKind::Asset);
         form.flag(tr("Освещение 2D"),"lighting",node.value("lighting",true));
         form.button(tr("Точки появления…"),[this,points=node.value("spawnPoints",Json::object()),commit=form.submit("spawnPoints")]{
@@ -683,6 +698,51 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         file->setWordWrap(true);
         file->setTextInteractionFlags(Qt::TextSelectableByMouse);
         form.row(tr("Файл компонента"),file);
+    }
+    if (!multiple && type=="Object" && detail && detail->value("children",Json::array()).empty() &&
+        !detail->contains("health") && !detail->contains("itemPickup") && !detail->contains("spawner")) {
+        form.group(tr("Состояния объекта"),"states","states");
+        auto value=Json::object();
+        if (node.contains("states")) value["states"]=node.at("states");
+        if (node.contains("state")) value["state"]=node.at("state");
+        if (node.contains("states")) try {
+            const auto game=variableDefaults(project->data);
+            const auto scene=variableDefaults(document->data);
+            form.row(tr("Начальное состояние"),new QLabel(string(readInitialObjectState(*detail,&game,&scene)),body));
+        } catch (const std::exception& error) {
+            form.row(tr("Состояния"),new QLabel(QString::fromUtf8(error.what()),body));
+        }
+        form.button(tr("Редактировать состояния…"),[this,value,object=*detail,submit=form.submit("definition")] {
+            QDialog dialog(this);
+            dialog.setWindowTitle(tr("Состояния объекта"));
+            dialog.resize(520,360);
+            QVBoxLayout layout(&dialog);
+            QPlainTextEdit json(&dialog);
+            json.setPlainText(string((value.empty()?Json{{"state","default"},{"states",Json::array({{{"id","default"}}})}}:value).dump(2)));
+            layout.addWidget(&json);
+            QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel,&dialog);
+            layout.addWidget(&buttons);
+            connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+            connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&] {
+                try {
+                    auto edit=Json::parse(json.toPlainText().toStdString());
+                    if (!edit.is_object() || (!edit.empty() && !edit.contains("states")))
+                        throw std::runtime_error("Укажите states или используйте пустой объект");
+                    if (!edit.empty()) {
+                        auto candidate=object;
+                        candidate.erase("state");
+                        candidate["states"]=edit.at("states");
+                        if (edit.contains("state")) candidate["state"]=edit.at("state");
+                        readInitialObjectState(candidate);
+                    }
+                    submit(std::move(edit));
+                    dialog.accept();
+                } catch (const std::exception& error) {
+                    QMessageBox::warning(&dialog,tr("Состояния объекта"),QString::fromUtf8(error.what()));
+                }
+            });
+            dialog.exec();
+        })->setObjectName("editObjectStates");
     }
     if (!missing.empty()) {
         QStringList paths;
@@ -752,7 +812,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.choose(tr("При входе"),"mode",{{tr("Продолжить"),"continue"},{tr("Сменить"),"replace"},
                     {tr("Остановить"),"stop"}},musicMode);
         if (musicMode!="stop")
-            form.text(musicMode=="continue"?tr("Трек при запуске сцены (WAV)"):tr("Трек (WAV)"),"asset",
+            form.text(musicMode=="continue"?tr("Трек при запуске сцены"):tr("Трек (WAV, OGG, FLAC)"),"asset",
                       music.value("asset",std::string{}),Form::InputKind::Asset);
         form.number(tr("Переход, сек"),"fadeSeconds",music.value("fadeSeconds",1.),0,maxMusicFadeSeconds,2);
         form.group(tr("Корни сцены"),"sceneRoots");
@@ -795,6 +855,15 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         component(QStringLiteral("Follow Object"),"followObject");
         form.flag(tr("Включён"),"enabled",follow.value("enabled",true));
         form.reference(tr("Объект"),"target",scenePath,string(follow.value("target",std::string{})),std::move(followTargets));
+    }
+    if (const auto scanlines=readCrtScanlines(node)) {
+        component(QStringLiteral("CRT Scanlines"),"crtScanlines");
+        form.flag(tr("Включён"),"enabled",scanlines->enabled);
+        form.number(tr("Шаг полос, px"),"pitch",scanlines->pitch,2,80,2);
+        form.number(tr("Толщина, px"),"thickness",scanlines->thickness,.5,scanlines->pitch,2);
+        form.number(tr("Непрозрачность, %"),"opacity",scanlines->opacity,0,100,2);
+        form.number(tr("Мягкость краёв, px"),"softness",scanlines->softness,0,scanlines->thickness/2.,3);
+        form.number(tr("Смещение, px"),"offset",scanlines->offset,0,scanlines->pitch-.5,2);
     }
     if (node.contains("player")) {
         component(QStringLiteral("Player"),"player");
@@ -895,7 +964,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
     if (node.contains("audioSource")) {
         component("Audio Source","audioSource");
         const auto& audio=node.at("audioSource");
-        form.text(tr("Файл WAV"),"asset",audio.value("asset",std::string{}),Form::InputKind::Asset);
+        form.text(tr("Файл WAV, OGG или FLAC"),"asset",audio.value("asset",std::string{}),Form::InputKind::Asset);
         form.flag(tr("Audio Source включён"),"enabled",audio.value("enabled",true),true);
         form.flag(tr("Автозапуск"),"playOnAwake",audio.value("playOnAwake",false));
         form.flag(tr("По кругу"),"loop",audio.value("loop",false));
@@ -1010,6 +1079,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                         form.group(tr("Экземпляр Canvas"),"canvas");
                         form.choose(tr("Ввод"),"input",{{tr("Из документа"),""},{tr("Модальный"),"modal"},
                                     {tr("Поверх игры"),"overlay"}},canvas.value("input",std::string{}));
+                        if (doc.role==UiRole::Rpg) form.flag(tr("Открывать при входе"),"openOnStart",canvas.value("openOnStart",true));
                         form.number(tr("Порядок отрисовки"),"order",canvas.value("order",doc.order),-100000,100000,0);
                         form.text(tr("ID начального фокуса"),"focus",canvas.value("focus",doc.focus));
                         if (!canvas.empty())
@@ -1097,6 +1167,11 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 });
                 follow->setObjectName("addFollowObject");
                 follow->setEnabled(!node.contains("followObject"));
+                auto* scanlines=menu.addAction(QStringLiteral("CRT Scanlines"),&menu,[send]{
+                    send({"component","crtScanlines",Json::object()});
+                });
+                scanlines->setObjectName("addCrtScanlines");
+                scanlines->setEnabled(!node.contains("crtScanlines"));
             }
             if (node.value("type","")!="Object") {
                 menu.exec(add->mapToGlobal(QPoint(0,add->height())));

@@ -5,6 +5,7 @@
 #include "Core/Interface.hpp"
 #include "Core/Gameplay.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/ItemContainers.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -91,12 +92,48 @@ void checkDocumentHistory(const cn::fs::path& directory) {
     require(!branchRight.redo() && branchRight.data==initial,
             "A divergent branch must expire the whole linked Redo");
 }
+
+void checkContainers() {
+    using namespace cn;
+    ContainerCatalog catalog;
+    catalog.items["wood"]={.name="Wood",.tags={"material"},.stackLimit=4,.quality=2};
+    catalog.items["kit"]={.name="Kit",.stackLimit=1};
+    catalog.containers["bag"]={3,4,{}};
+    catalog.containers["chest"]={2,2,{"material"}};
+    ItemContainers inventory(catalog);
+    require(inventory.add("bag","wood",5) && inventory.slots("bag")[0].at("count")==4,
+            "An item fills matching stacks before allocating a slot");
+    const auto full=inventory.save();
+    require(!inventory.add("bag","wood",8) && inventory.save()==full,
+            "An addition without capacity leaves all slots intact");
+    require(inventory.add("bag","wood",1,3) && inventory.count("bag","wood",2)==5,
+            "Quality distinguishes stacks of the same item");
+    require(inventory.transfer("bag",1,"chest",1,2,ItemContainers::Transfer::Split) &&
+            inventory.transfer("bag",2,"bag",1,0,ItemContainers::Transfer::Merge),
+            "Split and merge enforce item, quality and container limits");
+    require(inventory.add("bag","kit",1) && !inventory.transfer("bag",2,"chest",2) &&
+            inventory.select("bag",2),"Container tags restrict transfers and selection is stored by slot");
+    const auto saved=inventory.save();
+    auto restored=ItemContainers::restore(catalog,saved);
+    require(restored.save()==saved && restored.selected("bag")==2 && restored.count("chest","wood")==2,
+            "Container inventory round-trips the slot order, stacks and selected slot");
+    require(!restored.remove("chest","wood",3) && restored.save()==saved,
+            "A removal is atomic when the requested quantity is missing");
+    require(restored.remove("bag","kit",1) && restored.splitHalf("bag",1) && restored.mergeStack("bag",2) &&
+            restored.stack("bag",1)->count==3 && !restored.relocate("bag",1,"chest"),
+            "Context actions split, merge and reject transfers with insufficient capacity");
+    require(restored.remove("chest","wood",2) && restored.relocate("bag",1,"chest") &&
+            !restored.stack("bag",1) && restored.stack("chest",2)->count==1 &&
+            restored.stack("chest",2)->quality==2,
+            "Moving a stack to a container follows its slot limit and preserves its quality");
+}
 }
 
 int main(int argc,char** argv) {
     try {
         require(argc==4,"Expected sample project, scratch and starter paths");
         checkInventory();
+        checkContainers();
         const auto starter=cn::Project::open(argv[1]);
         require(starter.validate().empty(),"Starter must validate");
         const auto scratch=cn::fs::absolute(argv[2]);
@@ -109,6 +146,25 @@ int main(int argc,char** argv) {
                 "A new project must contain only the startup.scene file");
         require(!minimal.data.at("startup").contains("source") && cn::fs::is_directory(minimal.asset("Assets/Scripts")),
                 "A new project must use the built-in Player and have a Lua scripts directory");
+        const auto startup=minimal.scenePath("startup");
+        const auto originalStartup=cn::readJson(startup);
+        auto gridScene=originalStartup;
+        auto& mechanic=gridScene.at("objects").emplace_back(cn::Json{
+            {"id","grid-test"},{"type","TopDownMechanic"},{"children",cn::Json::array()}});
+        for (const int size:{8,16,24,32,48,64,128}) {
+            mechanic["tileSize"]=size;
+            cn::writeJson(startup,gridScene);
+            require(minimal.validate().empty(),"Top Down Mechanic accepts integer tile sizes between 8 and 128");
+        }
+        for (const cn::Json& size:{cn::Json(7),cn::Json(129),cn::Json(48.5),cn::Json(nullptr),cn::Json(4294967344ULL)}) {
+            mechanic["tileSize"]=size;
+            cn::writeJson(startup,gridScene);
+            require(!minimal.validate().empty(),"Top Down Mechanic rejects invalid tile sizes without truncation");
+        }
+        mechanic.erase("tileSize");
+        cn::writeJson(startup,gridScene);
+        require(minimal.validate().empty(),"Top Down Mechanic can inherit the map's tile dimensions");
+        cn::writeJson(startup,originalStartup);
         auto missingCustomEntry=minimal;
         missingCustomEntry.data["startup"]["source"]="missing.cpp";
         require(!missingCustomEntry.validate().empty(),"An explicitly configured native entry must still be validated");

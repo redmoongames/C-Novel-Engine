@@ -1,4 +1,5 @@
 #include "World/Map2D.hpp"
+#include "World/Navigation.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/MapPlacement.hpp"
 #include "Studio/SceneEditing.hpp"
@@ -269,6 +270,16 @@ void tileLayerDrawing(const cn::fs::path& directory,SDL_Renderer* renderer,SDL_S
     cn::writeJson(directory/"ordered-tiles.tsj",{{"columns",2},{"tilecount",2},{"tilewidth",1},{"tileheight",1},
         {"image","ordered-tiles.png"}});
     const auto project=cn::Project::open(directory);
+    cn::writeJson(directory/"offset-tile.tsj",{{"columns",1},{"tilecount",1},{"tilewidth",2},{"tileheight",1},
+        {"image","ordered-tiles.png"},{"tileoffset",{{"x",0},{"y",-1}}}});
+    cn::writeJson(directory/"offset-tile.tmj",{{"width",2},{"height",2},{"tilewidth",1},{"tileheight",1},
+        {"tilesets",cn::Json::array({{{"firstgid",1},{"source","offset-tile.tsj"}}})},
+        {"layers",cn::Json::array({{{"name","floor"},{"type","tilelayer"},{"width",2},{"height",2},{"data",{0,0,1,0}}}})}});
+    const auto offsetMap=cn::loadMap2D(project,{{"asset","offset-tile.tmj"}});
+    cn::MapRenderer offsetRenderer;
+    offsetRenderer.draw(renderer,offsetMap,{.origin={1,0},.width=1,.height=1,.showImplicitPlayer=false},{0,0},{0,1},false);
+    SDL_RenderPresent(renderer);
+    require(sample(canvas,0,0).g==255,"Tileset artwork outside its source cell must remain visible after camera culling");
     auto node=cn::studio::newEditableMapAsset("order-test").at("object");
     node["extraTilesets"]=cn::Json::array({{{"firstgid",1},{"source","ordered-tiles.tsj"}}});
     const auto layer=[](const char* id,int order,unsigned gid) {
@@ -372,6 +383,50 @@ void wallReceivers(const cn::fs::path& directory) {
     require(!receiver(16,0),"A flipped cutaway tile must stop the wall projection");
     require(receiver(32,32) && receiver(32,32)->floorSample.y==49,
             "An empty cell must separate the facades above and below it");
+}
+
+void grid48(const cn::Project& project) {
+    using cn::Json;
+    cn::writeJson(project.asset("grid-48.tmj"),{
+        {"width",8},{"height",8},{"tilewidth",48},{"tileheight",48},{"tilesets",Json::array()},
+        {"layers",Json::array({
+            {{"name","collision"},{"type","objectgroup"},{"objects",Json::array({
+                {{"id",1},{"type","wall"},{"x",144},{"y",96},{"width",48},{"height",48}}
+            })}},
+            {{"name","spawns"},{"type","objectgroup"},{"objects",Json::array({
+                {{"id",2},{"name","start"},{"x",72},{"y",120}}
+            })}}
+        })}
+    });
+    cn::writeJson(project.asset("grid-48.map"),{{"width",8},{"height",8},{"tileSize",48},
+        {"walls",Json::array({{3,2,1,1}})}});
+    for (const auto* asset:{"grid-48.tmj","grid-48.map"}) {
+        Json map={{"id","grid"},{"type","Map2D"},{"asset",asset},{"spawnPoints",{{"start",{72,120}}}},
+            {"children",Json::array({{{"id","box"},{"type","Object"},{"x",240},{"y",48},
+                                       {"width",48},{"height",48},{"collider",true}}})}};
+        auto mechanic=cn::studio::makeTopDownMechanic("mechanic",std::move(map),48);
+        auto& player=mechanic.at("children")[1];
+        player["useMapSpawn"]=true;
+        player["sprite"]={{"width",48},{"height",48}};
+        player["player"]["footWidth"]=12;
+        player["player"]["footHeight"]=10;
+        auto scene=Json::array({std::move(mechanic)});
+        const auto check=[&] {
+            const auto world=cn::loadSceneMap2D(project,scene,*cn::findSceneMap(scene,"grid"));
+            const auto box=world.furniture.at("box").footprint;
+            require(world.tileWidth==48 && world.tileHeight==48 && world.playerSize.x==48 && world.playerSize.y==48 &&
+                    world.spawn.x==72 && world.spawn.y==120 && box.x==240 && box.w==48 && box.h==48,
+                    "A 48 px world preserves authored object, player and spawn geometry");
+            require(!cn::canWalk(world,cn::playerBody(world,{168,120})) &&
+                    !cn::canWalk(world,cn::playerBody(world,{264,72})) &&
+                    !cn::clearRoute(world,world.spawn,{216,120},12) &&
+                    !cn::findRoute(world,world.spawn,{216,120},12).empty(),
+                    "Collision and navigation use the same dimensions on a 48 px grid");
+        };
+        check();
+        scene.front().erase("tileSize");
+        check();
+    }
 }
 
 void mechanicComponents(const cn::Project& project) {
@@ -733,10 +788,35 @@ void importedAssets(const cn::fs::path& directory) {
 }
 }
 
+void streamedTiles(const cn::fs::path& directory) {
+    cn::fs::create_directories(directory);
+    cn::writeJson(directory/"project.cnproj",{{"schema",1},{"name","Streamed tiles"},
+        {"startup",{{"scene","map"}}},{"scenes",{{"map","map.scene"}}}});
+    const auto project=cn::Project::open(directory/"project.cnproj");
+    cn::writeJson(directory/"plain.map",{{"width",448},{"height",16},{"tileSize",48},{"walls",cn::Json::array()}});
+    std::vector<std::uint32_t> cells(256,0);
+    cells.front()=1;
+    cn::writeJson(directory/"chunk.json",cells);
+    auto chunks=cn::Json::array();
+    for (int x=0;x<27;++x) chunks.push_back({{"x",x},{"y",0},{"asset","chunk.json"}});
+    const auto map=cn::loadMap2D(project,{{"id","map"},{"type","Map2D"},{"asset","plain.map"},
+        {"chunkLayers",cn::Json::array({{{"name","decoration"},{"chunkSize",16},{"chunks",chunks}}})}});
+    const auto& layer=map.back.front();
+    require(layer.streamed && layer.cells.empty() && layer.streamed->cache.empty(),
+            "Streamed cells must not be loaded with the map");
+    for (int chunk=0;chunk<27;++chunk)
+        require(layer.displayedTile(std::size_t(chunk)*16,0)==1,"Streamed chunk must preserve GIDs");
+    require(layer.displayedTile(433,0)==0 && layer.streamed->cache.size()==24 &&
+            layer.streamed->cache.front().cell==std::pair{26,0},"Chunk cache must be bounded and ignore missing chunks");
+    require(layer.displayedTile(0,0)==1 && layer.streamed->cache.front().cell==std::pair{0,0},
+            "Previously evicted tile chunk must reload");
+}
+
 int main(int argc, char** argv) {
     try {
         sharedMapInstances(cn::fs::path(argv[2])/"MapInstances");
         sharedMapInOneScene(cn::fs::path(argv[2])/"MapInstancesInOneScene");
+        streamedTiles(cn::fs::path(argv[2])/"StreamedTiles");
         const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
             SDL_CreateSurface(160, 96, SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
         require(bool(surface), SDL_GetError());
@@ -833,6 +913,7 @@ int main(int argc, char** argv) {
         importedAssets(argv[2]);
         tileLayerDrawing(argv[2],renderer.get(),surface.get());
         wallReceivers(argv[2]);
+        grid48(cn::Project::open(argv[2]));
         mechanicComponents(cn::Project::open(argv[2]));
         wallLights(argv[2], renderer.get(), surface.get());
         const unsigned char png[]={

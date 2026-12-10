@@ -328,6 +328,10 @@ NovelProgram compileProjectNovel(std::string_view source,const fs::path& file,co
     auto program=compileNovel(source,file);
     for (auto& command:program.instructions) {
         if (command.kind!=Kind::ModuleAction) continue;
+        if (canvasAction(command.name)) {
+            command.kind=Kind::CanvasAction;
+            continue;
+        }
         try {
             const auto action=resolveModuleAction(manifest,command.name,command.text);
             if (!action) throw std::runtime_error("Unknown module action: "+command.name);
@@ -488,6 +492,7 @@ void NovelSession::run(const NovelProgram& program,Json& game,Json& scene,std::s
     frame_.text.clear();
     frame_.voice.clear();
     frame_.choices.clear();
+    frame_.canvases.clear();
     frame_.hops={};
     frame_.seconds=0.f;
     changedVariables_=false;
@@ -541,6 +546,9 @@ void NovelSession::run(const NovelProgram& program,Json& game,Json& scene,std::s
                 break;
             case Kind::ModuleAction:
                 error(program.file,command.line,"Compile this novel with the project module settings");
+            case Kind::CanvasAction:
+                frame_.canvases.emplace_back(*canvasAction(command.name),command.text);
+                break;
             case Kind::If: {
                 const bool equal=variable(command.variable,game,scene)==command.value;
                 if (equal==(command.name=="!=")) cursor_=command.target;

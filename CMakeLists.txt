@@ -63,8 +63,9 @@ set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp"
 target_sources(rmlui_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/RmlDataViewDefault.cpp")
 configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/RmlUi-LICENSE.txt" COPYONLY)
 
-add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/Project.cpp Src/Core/MapInstance.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/Prefab.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
-target_sources(cne_core PRIVATE Src/Core/Novel.cpp Src/Core/AudioSettings.cpp Src/Core/GameplayModules.cpp)
+add_library(cne_core STATIC Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/ItemContainers.cpp Src/Core/Crafting.cpp Src/Core/QuestBook.cpp Src/Core/GameClock.cpp Src/Core/Project.cpp Src/Core/MapInstance.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/Prefab.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
+target_sources(cne_core PRIVATE Src/Core/Novel.cpp Src/Core/AudioSettings.cpp Src/Core/GameplayModules.cpp
+  Src/Core/SpriteAnimation.cpp Src/Core/Weather.cpp Src/Core/TileChunks.cpp)
 set(cne_novel_view "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Studio/novel-view.ui")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cne_novel_view}")
 file(READ "${cne_novel_view}" cne_novel_view_source)
@@ -98,7 +99,7 @@ target_link_libraries(cnovels_prepare PRIVATE cne_project_preparation)
 add_library(cne_images STATIC Src/World/Png.cpp)
 target_include_directories(cne_images PUBLIC Third-Party)
 
-add_library(cne_world STATIC Src/World/Map2D.cpp Src/World/Lighting.cpp Src/World/Rooms.cpp Src/World/RoomDecor.cpp)
+add_library(cne_world STATIC Src/World/Map2D.cpp Src/World/Lighting.cpp Src/World/Rooms.cpp Src/World/RoomDecor.cpp Src/World/Navigation.cpp)
 target_link_libraries(cne_world PRIVATE cne_images)
 target_link_libraries(cne_world PUBLIC cne_core SDL3::SDL3)
 
@@ -129,7 +130,8 @@ target_link_libraries(cne_ui_shaping PUBLIC RmlUi::Core PRIVATE Freetype::Freety
 add_library(cne_ui STATIC Src/UI/ResponsiveUi.cpp Src/UI/ImageDecorator.cpp Src/UI/SdlUiLayers.cpp)
 target_link_libraries(cne_ui PUBLIC cne_core SDL3::SDL3 PRIVATE cne_ui_shaping cne_images)
 
-add_library(cne_runtime STATIC Src/Runtime/Runtime.cpp Src/Runtime/LuaGameplay.cpp Src/Runtime/MapPropEdit.cpp Src/Runtime/Audio.cpp Src/Runtime/AudioSystem.cpp Src/Runtime/PreviewHost.cpp Src/Runtime/CombatWorld.cpp Src/World/Navigation.cpp)
+add_library(cne_runtime STATIC Src/Runtime/Runtime.cpp Src/Runtime/LuaGameplay.cpp Src/Runtime/MapPropEdit.cpp Src/Runtime/Audio.cpp Src/Runtime/AudioCodecs.cpp Third-Party/Audio/stb_vorbis.c Src/Runtime/AudioSystem.cpp Src/Runtime/PreviewHost.cpp Src/Runtime/CombatWorld.cpp)
+target_sources(cne_runtime PRIVATE Src/Runtime/WorldEffects.cpp)
 target_link_libraries(cne_runtime PUBLIC cne_world cne_ui SDL3_ttf::SDL3_ttf PRIVATE cne_lua cne_scripting)
 if(UNIX)
   find_package(Threads REQUIRED)
@@ -212,7 +214,8 @@ if(BUILD_TESTING)
   add_test(NAME cne_lua_combat COMMAND cne_combat_tests "${CMAKE_CURRENT_BINARY_DIR}/TestCombat")
   add_executable(cne_audio_tests Tests/AudioTests.cpp)
   target_link_libraries(cne_audio_tests PRIVATE cne_runtime)
-  add_test(NAME cne_audio_source COMMAND cne_audio_tests "${CMAKE_CURRENT_BINARY_DIR}/audio-test.wav")
+  add_test(NAME cne_audio_source COMMAND cne_audio_tests "${CMAKE_CURRENT_BINARY_DIR}/audio-test.wav"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Tests/Fixtures/Audio")
   set_tests_properties(cne_audio_source PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy" TIMEOUT 10)
   add_test(NAME cne_project COMMAND cne_tests "${cne_interaction_demo}" "${CMAKE_CURRENT_BINARY_DIR}/TestProject" "${cne_starter_project}")
   add_test(NAME cne_player_start COMMAND cnovels_player --project "${cne_starter_project}" --font "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" --frames 2 --expect-scene startup)
@@ -257,6 +260,10 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameplayModules.py" "$<TARGET_FILE:cnovels_prepare>"
       "$<TARGET_FILE:cnovels_player>" "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_gameplay_modules PROPERTIES TIMEOUT 25)
+    add_test(NAME cne_unity_sprite_import COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/UnitySpriteImport.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
+      "$<TARGET_FILE:cnovels_prepare>" "${cne_interaction_demo}")
+    set_tests_properties(cne_unity_sprite_import PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 25)
     add_test(NAME cne_release_novel COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReleaseNovel.py" verify "$<TARGET_FILE:cnovels_player>"
       --template "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"

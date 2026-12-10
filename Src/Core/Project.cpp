@@ -1,5 +1,9 @@
 #include "Core/Combat.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/ItemContainers.hpp"
+#include "Core/GameClock.hpp"
+#include "Core/Crafting.hpp"
+#include "Core/QuestBook.hpp"
 #include "Core/Project.hpp"
 #include "Core/Gameplay.hpp"
 #include "Core/GameplayModules.hpp"
@@ -9,6 +13,8 @@
 #include "Core/ObjectMetadata.hpp"
 #include "Core/Rooms.hpp"
 #include "Core/SmartTile.hpp"
+#include "Core/SpriteAnimation.hpp"
+#include "Core/TileChunks.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -52,6 +58,15 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     return nullptr;
 }
 
+void validateCanvasTarget(const Project& project,const Json& roots,const std::string& id) {
+    const auto* target=findNode(roots,id);
+    if (!target || sceneObjectType(*target)!="Interface" || !target->value("enabled",true))
+        throw std::runtime_error("Unavailable scene Canvas "+id);
+    const auto file=project.asset(target->at("asset"));
+    if (file.extension()!=".ui" || uiDocument(file,UiRole::Rpg).version!=2)
+        throw std::runtime_error("Expected a version 2 RPG Canvas: "+id);
+}
+
 void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata,
                    const ItemCatalog& items,const Json& game,const Json& scene,std::string_view sceneId,Json& issues,bool parentEnabled,
                    const Json* parent=nullptr,bool inMap=false,const Json* roots=nullptr) {
@@ -63,9 +78,8 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
         if (id.empty() || !ids.insert(id).second) throw std::runtime_error("Duplicate or empty object ID: " + id);
         if (node.contains("enabled") && !node.at("enabled").is_boolean()) throw std::runtime_error("Invalid enabled field: " + id);
         if (type=="TopDownMechanic") {
-            const auto size=node.at("tileSize");
-            if (parent || !size.is_number_integer() || (size!=8 && size!=16 && size!=32 && size!=64))
-                throw std::runtime_error(id+" requires a scene root with a supported grid size");
+            if (parent) throw std::runtime_error(id+" requires a scene root");
+            if (node.contains("tileSize")) readTileSize(node.at("tileSize"));
             const auto& children=node.at("children");
             if (!children.is_array() || std::ranges::count_if(children,[](const Json& child){
                     return sceneObjectType(child)=="Map2D";
@@ -75,7 +89,34 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 throw std::runtime_error(id+" has an invalid Main Camera reference: "+camera->dump());
         }
         if (type=="Map2D" && node.contains("mapSize")) readMapGridSize(node.at("mapSize"));
+        if (type=="Map2D" && node.contains("tileSize")) readTileSize(node.at("tileSize"));
         if (type=="Map2D" && node.contains("spawnPoints")) validateMapSpawnPoints(node.at("spawnPoints"));
+        if (node.contains("chunkLayers")) {
+            if (type!="Map2D") throw std::runtime_error(id+" needs a Map 2D for streamed tile layers");
+            const auto& source=mapTileSource(node);
+            if (source.contains("roomLayout")) throw std::runtime_error(id+" needs a tile map for streamed art");
+            const auto grid=node.contains("mapSize")?readMapGridSize(node.at("mapSize")):
+                source.contains("tileGrid")?readMapGridSize(source.at("tileGrid")):
+                readMapGridSize(readJson(project.asset(source.at("asset"))));
+            for (const auto& layer:readTileChunkLayers(project,node))
+                for (const auto& [cell,path]:layer.paths) {
+                    if (cell.first*layer.size>=grid.columns || cell.second*layer.size>=grid.rows)
+                        throw std::runtime_error("Tile chunk is outside the map: "+path.filename().string());
+                    readTileChunk(path,layer.size);
+                }
+        }
+        if (node.contains("portable")) {
+            if (!inMap) throw std::runtime_error(id+" needs a map for its portable prop");
+            readPortableProp(node);
+        }
+        if (node.contains("routine")) {
+            if (!inMap) throw std::runtime_error(id+" needs a map for its NPC routine");
+            const auto routine=readNpcRoutine(node);
+            const GameClock clock(project.data);
+            for (const auto& destination:routine.schedule)
+                if (!destination.phase.empty() && !clock.hasPhase(destination.phase))
+                    throw std::runtime_error(id+" references unknown clock phase "+destination.phase);
+        }
         const auto tag=objectTag(node);
         if (std::find(metadata.tags.begin(),metadata.tags.end(),tag)==metadata.tags.end())
             throw std::runtime_error(id+" references unknown tag "+tag);
@@ -85,6 +126,7 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
             if (node.contains(key) && !node.at(key).is_object())
                 throw std::runtime_error(id+" has an invalid component: "+key);
         if (hasCameraComponent(node)) readLayerMask(componentSettings(node,"camera"),"cullingMask");
+        readCrtScanlines(node);
         if (node.contains("followObject")) {
             const auto& follow=node.at("followObject");
             if (!hasCameraComponent(node) || (follow.contains("target") && !follow.at("target").is_string()) ||
@@ -103,6 +145,7 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
             const auto asset=node.value("asset",std::string{});
             if ((canvas.contains("order") && !canvas.at("order").is_number_integer()) ||
                 (canvas.contains("focus") && !canvas.at("focus").is_string()) ||
+                (canvas.contains("openOnStart") && !canvas.at("openOnStart").is_boolean()) ||
                 (!input.empty() && input!="modal" && input!="overlay"))
                 throw std::runtime_error(id+" has invalid Canvas settings");
             const auto file=project.asset(asset);
@@ -119,8 +162,13 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 textNovel=isTextNovel(source);
                 if (textNovel) {
                     try {
-                        validateNovel(compileProjectNovel(source,file,project.data),project,mode,game,scene,
-                                      node.value("entry",std::string{}));
+                        const auto program=compileProjectNovel(source,file,project.data);
+                        validateNovel(program,project,mode,game,scene,node.value("entry",std::string{}));
+                        for (const auto& instruction:program.instructions) {
+                            if (instruction.kind!=NovelInstruction::Kind::CanvasAction) continue;
+                            try { validateCanvasTarget(project,*roots,instruction.text); }
+                            catch (const std::exception& error) { throw NovelSourceError(file,instruction.line,error.what()); }
+                        }
                     } catch (const NovelSourceError& error) {
                         issues.push_back({{"code","novel.invalid"},{"severity","error"},
                                           {"path",error.file.lexically_relative(project.root()).generic_string()},
@@ -174,7 +222,9 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
         if ((type=="Map2D" || type=="TileMap2D") && node.contains("roomLayout")) {
             const auto kit=readRoomKit(project,node.at("asset"));
             auto layout=node.at("roomLayout");
-            if (parent && sceneObjectType(*parent)=="TopDownMechanic") layout["cellSize"]=parent->at("tileSize");
+            if (parent && sceneObjectType(*parent)=="TopDownMechanic" && parent->contains("tileSize"))
+                layout["cellSize"]=parent->at("tileSize");
+            else if (type=="Map2D" && node.contains("tileSize")) layout["cellSize"]=node.at("tileSize");
             const auto plan=readRoomPlan(layout);
             const auto& sizes=kit.data.at("cellSizes");
             if (std::find(sizes.begin(),sizes.end(),plan.cellSize)==sizes.end())
@@ -194,6 +244,7 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 throw std::runtime_error(id + " references missing Sprite asset");
         }
         if (node.contains("wall")) readWallComponent(node);
+        if (node.contains("animation")) readSpriteAnimation(project,node);
         validateCombatComponents(project,node);
         if (node.contains("itemPickup")) readItemPickup(node,items);
         if (node.contains("spawner")) {
@@ -201,15 +252,71 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
             if (!prefab.empty()) combatPrefab(project,prefab);
         }
         const bool enabled = parentEnabled && node.value("enabled", true);
-        if (enabled)
+        const auto validateActions=[&](const Json& object) {
             for (const auto* field : {"on_interaction", "on_enter"})
-                if (node.contains(field))
-                    for (const auto& action : readInteraction(project,node,game,scene,field)) {
+                if (object.contains(field))
+                    for (const auto& action : readInteraction(project,object,game,scene,field)) {
+                        using Kind=InteractionAction::Kind;
+                        if (action.kind==Kind::ScriptEvent) {
+                            const auto* target=findNode(*roots,action.target);
+                            if (!target || !target->contains("script") ||
+                                scriptMode(target->at("script"))!=ScriptMode::Gameplay ||
+                                !target->at("script").value("enabled",true) ||
+                                target->at("script").value("asset",std::string{}).empty())
+                                throw std::runtime_error(id+" references unavailable gameplay script "+action.target);
+                        }
+                        if (action.kind==Kind::OpenUi || action.kind==Kind::CloseUi || action.kind==Kind::ToggleUi)
+                            validateCanvasTarget(project,*roots,action.target);
+                        if (action.kind==Kind::SetState) {
+                            const auto* target=findNode(*roots,action.target);
+                            if (!target || !target->contains("states"))
+                                throw std::runtime_error(id+" references unavailable stateful object "+action.target);
+                            applyObjectState(*target,action.value.get_ref<const std::string&>());
+                        }
+                        if (action.kind==Kind::PlayAnimation) {
+                            const auto* target=action.target==id?&object:findNode(*roots,action.target);
+                            const auto contains=[&](const Json& candidate) {
+                                return candidate.contains("animation") && candidate.at("animation").is_object() &&
+                                    candidate.at("animation").at("clips").contains(action.value.get_ref<const std::string&>());
+                            };
+                            if (!target || (!contains(*target) && std::ranges::none_of(
+                                target->value("states",Json::array()),contains)))
+                                throw std::runtime_error(id+" references unavailable animation on "+action.target);
+                        }
+                        if (action.kind==Kind::SetTime) {
+                            GameClock clock(project.data);
+                            if (!clock.setTime(action.value.at(0),action.value.at(1)))
+                                throw std::runtime_error(id+" references time outside the configured game clock");
+                        }
                         if (action.kind!=InteractionAction::Kind::LoadScene || action.map.empty()) continue;
                         const auto target=project.readScene(action.target);
                         if (!findSceneMap(target.at("objects"),action.map))
                             throw std::runtime_error(id+" references unavailable map "+action.map+" in "+action.target);
                     }
+        };
+        if (enabled) {
+            if ((node.contains("on_interaction") || node.contains("on_enter") || type=="Trigger") && node.contains("when"))
+                validateInteractionConditions(node.at("when"));
+            validateActions(node);
+        }
+        if (node.contains("states")) {
+            readInitialObjectState(node,&game,&scene);
+            for (const auto& state:node.at("states")) {
+                const auto active=applyObjectState(node,state.at("id").get_ref<const std::string&>());
+                if (const auto sprite=active.find("sprite");sprite!=active.end()) {
+                    for (const auto* field:{"asset","overlayAsset"}) {
+                        const auto asset=sprite->value(field,std::string{});
+                        if (!asset.empty() && !fs::is_regular_file(project.asset(asset)))
+                            throw std::runtime_error(id+" state references missing Sprite asset "+asset);
+                    }
+                }
+                if (const auto audio=readAudioSource(active);audio && !audio->asset.empty() &&
+                    !fs::is_regular_file(project.asset(audio->asset)))
+                    throw std::runtime_error(id+" state references missing Audio Source asset "+audio->asset);
+                if (active.contains("animation")) readSpriteAnimation(project,active);
+                if (enabled) validateActions(active);
+            }
+        }
         const bool childrenInMap=type=="Map2D" || type=="TopDownMechanic" || (inMap && type!="Interface");
         if (node.contains("children")) validateNodes(project,node.at("children"),ids,metadata,items,game,scene,
                                                      sceneId,issues,enabled,&node,childrenInMap,roots);
@@ -339,6 +446,32 @@ const Json* mechanicMember(const Json& mechanic,std::string_view type) {
 
 bool hasCameraComponent(const Json& node) {
     return node.value("type","")=="Camera" || (node.contains("camera") && node.at("camera").is_object());
+}
+
+std::optional<CrtScanlines> readCrtScanlines(const Json& node) {
+    const auto settings=node.find("crtScanlines");
+    if (settings==node.end()) return std::nullopt;
+    const auto prefix=node.at("id").get<std::string>()+" CRT Scanlines ";
+    if (!hasCameraComponent(node)) throw std::runtime_error(prefix+"requires a Camera");
+    if (!settings->is_object() || (settings->contains("enabled") && !settings->at("enabled").is_boolean()))
+        throw std::runtime_error(prefix+"has invalid settings");
+    const auto number=[&](const char* field,double fallback,double minimum,double maximum) {
+        const auto value=settings->find(field);
+        if (value==settings->end()) return fallback;
+        if (value->is_number()) {
+            const auto v=value->get<double>();
+            if (v>=minimum && v<=maximum) return v;
+        }
+        throw std::runtime_error(prefix+"has an invalid "+field);
+    };
+    CrtScanlines scanlines;
+    scanlines.enabled=settings->value("enabled",scanlines.enabled);
+    scanlines.pitch=number("pitch",scanlines.pitch,2.,80.);
+    scanlines.thickness=std::min(number("thickness",scanlines.thickness,.5,80.),scanlines.pitch);
+    scanlines.opacity=number("opacity",scanlines.opacity,0.,100.);
+    scanlines.softness=std::min(number("softness",scanlines.softness,0.,40.),scanlines.thickness/2.);
+    scanlines.offset=std::min(number("offset",scanlines.offset,0.,79.5),scanlines.pitch-.5);
+    return scanlines;
 }
 
 const Json& componentSettings(const Json& node,std::string_view component) {
@@ -576,6 +709,30 @@ MapGridSize readMapGridSize(const Json& dimensions) {
     return {width.get<int>(),height.get<int>()};
 }
 
+int readTileSize(const Json& value,int minimum) {
+    if (!value.is_number_integer() || value<minimum || value>maxTileSize)
+        throw std::runtime_error("Tile size must be an integer from "+std::to_string(minimum)+
+                                 " to "+std::to_string(maxTileSize)+" px");
+    return value.get<int>();
+}
+
+MapTilePixels mapTilePixels(const Project& project,const Json& map) {
+    if (map.contains("tileSize")) {
+        const auto size=readTileSize(map.at("tileSize"));
+        return {size,size};
+    }
+    const auto& source=mapTileSource(map);
+    if (source.contains("roomLayout")) {
+        const auto size=readTileSize(source.at("roomLayout").at("cellSize"),1);
+        return {size,size};
+    }
+    const auto data=source.contains("tileGrid")?source.at("tileGrid"):readJson(project.asset(source.at("asset")));
+    if (data.contains("tilewidth"))
+        return {readTileSize(data.at("tilewidth"),1),readTileSize(data.at("tileheight"),1)};
+    const auto size=readTileSize(data.at("tileSize"),1);
+    return {size,size};
+}
+
 MapGridSize mapGridSize(const Project& project,const Json& map) {
     const auto& source=mapTileSource(map);
     if (source.contains("roomLayout")) {
@@ -806,7 +963,8 @@ MapResource readMapResource(const Project& project,const Json& instance,
     return {path,std::move(resource)};
 }
 
-constexpr std::string_view mapInstanceFields[]={"name","enabled","tag","layer","editorName","editorIcon","gridColor","gridWidth","spawnPoints"};
+constexpr std::string_view mapInstanceFields[]={"name","enabled","tag","layer","editorName","editorIcon","gridColor","gridWidth",
+                                               "spawnPoints","chunkLayers"};
 }
 
 void Project::indexMapAssets() {
@@ -893,12 +1051,17 @@ Json Project::validate() const {
                               {"related",paths},{"message","Ambiguous Map 2D asset ID: "+id}});
     try {
         validateGameplayModules(data);
+        const auto containers=readContainerCatalog(*this);
+        readCraftingCatalog(data,containers);
+        readQuestCatalog(data,containers);
+        (void)GameClock(data);
     } catch (const std::exception& error) {
         issues.push_back({{"code","module.invalid"},{"severity","error"},{"path",manifest.filename().generic_string()},
                           {"field","modules"},{"message",error.what()}});
     }
     try {
         readAudioBusGains(data);
+        readMusicDucking(data);
         const auto& startup = data.at("startup");
         if (startup.contains("source")) {
             const auto source = startup.at("source").get<std::string>();
@@ -940,6 +1103,12 @@ Json Project::validate() const {
             const auto scene = readScene(id);
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
             validateSceneMusic(*this,readSceneMusic(scene));
+            const auto weather=readWeather(scene);
+            if (!weather.phases.empty()) {
+                const GameClock clock(data);
+                for (const auto& phase:weather.phases)
+                    if (!clock.hasPhase(phase)) throw std::runtime_error("Weather references unknown clock phase "+phase);
+            }
             const auto defaultMap=scene.value("defaultMap",std::string{});
             if (!defaultMap.empty() && !findSceneMap(scene.at("objects"),defaultMap))
                 throw std::runtime_error("Unavailable default map: "+defaultMap);

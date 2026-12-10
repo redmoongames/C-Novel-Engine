@@ -78,7 +78,7 @@ void checkAudioSystem(const std::filesystem::path& path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc!=2) return 1;
+    if (argc!=3) return 1;
     try {
         writeClip(argv[1]);
         checkAudioSystem(argv[1]);
@@ -107,6 +107,18 @@ int main(int argc, char** argv) {
         require(music && music->playing(),"A music track must start");
         SDL_Delay(300);
         require(music->playing(),"Music must loop past the WAV duration");
+        for (const auto* name:{"tone.ogg","tone.flac"}) {
+            const auto compressed=std::filesystem::path(argv[2])/name;
+            auto effect=mixer.play(compressed);
+            require(effect && effect->playing(),"A compressed effect must start");
+            auto track=mixer.playMusic(compressed,.4f,false,{100,1000});
+            require(track && track->playing(),"A compressed track with loop points must start");
+            const auto loopDeadline=SDL_GetTicks()+1200;
+            while (SDL_GetTicks()<loopDeadline && (effect->playing() || track->loops()<3)) SDL_Delay(10);
+            require(!effect->playing(),"A compressed effect must finish");
+            require(track->playing() && track->loops()>=3,"Compressed music must decode across loop points");
+            require(!mixer.playMusic(compressed,.4f,false,{100,10000000}),"Loop end must be inside the audio");
+        }
     } catch (const std::exception& error) {
         SDL_Quit();
         std::cerr << error.what() << '\n';

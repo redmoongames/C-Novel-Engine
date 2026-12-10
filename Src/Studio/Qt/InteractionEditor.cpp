@@ -4,6 +4,7 @@
 
 #include "Core/Gameplay.hpp"
 #include "Core/GameplayModules.hpp"
+#include "Core/Interface.hpp"
 
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -22,7 +23,12 @@ const std::pair<const char*,const char*> kinds[]={
     {"start_novel",QT_TR_NOOP("Запустить новеллу")},{"load_scene",QT_TR_NOOP("Открыть сцену")},
     {"toggle_light",QT_TR_NOOP("Переключить свет")},{"play_audio",QT_TR_NOOP("Проиграть звук")},
     {"stop_audio",QT_TR_NOOP("Остановить звук")},{"set_audio_enabled",QT_TR_NOOP("Установить состояние звука")},
-    {"set_variable",QT_TR_NOOP("Установить переменную")},{"toggle_variable",QT_TR_NOOP("Переключить переменную")}
+    {"set_variable",QT_TR_NOOP("Установить переменную")},{"toggle_variable",QT_TR_NOOP("Переключить переменную")},
+    {"script_event",QT_TR_NOOP("Отправить событие скрипту")},{"open_ui",QT_TR_NOOP("Открыть Canvas")},
+    {"close_ui",QT_TR_NOOP("Закрыть Canvas")},{"toggle_ui",QT_TR_NOOP("Переключить Canvas")},
+    {"set_state",QT_TR_NOOP("Установить состояние объекта")},{"quest.signal",QT_TR_NOOP("Обновить цель задания")},
+    {"set_time",QT_TR_NOOP("Установить игровое время")},{"teleport",QT_TR_NOOP("Переместить игрока")},
+    {"wait",QT_TR_NOOP("Подождать")},{"play_animation",QT_TR_NOOP("Проиграть анимацию")}
 };
 
 QString title(const Project& project,const std::string& kind) {
@@ -47,6 +53,10 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     auto* map=new InspectorChoice(&dialog);
     auto* spawn=new QLineEdit(&dialog);
     auto* value=new QLineEdit(&dialog);
+    auto* event=new QLineEdit(&dialog);
+    auto* payload=new QLineEdit(&dialog);
+    auto* objectState=new QLineEdit(&dialog);
+    auto* conditions=new QLineEdit(&dialog);
     auto* enable=new InspectorCheckBox(QObject::tr("Включён"),&dialog);
     auto* error=new QLabel(&dialog);
     error->setWordWrap(true);
@@ -56,6 +66,10 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     form.addRow(QObject::tr("Карта сцены"),map);
     form.addRow(QObject::tr("Точка появления"),spawn);
     form.addRow(QObject::tr("Значение (JSON)"),value);
+    form.addRow(QObject::tr("Событие"),event);
+    form.addRow(QObject::tr("Данные события (JSON)"),payload);
+    form.addRow(QObject::tr("ID состояния или клипа"),objectState);
+    form.addRow(QObject::tr("Условия (JSON)"),conditions);
     form.addRow(QObject::tr("Audio Source"),enable);
     form.addRow(error);
     QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
@@ -72,6 +86,10 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     const auto existing=action.value("variable",Json{});
     const auto initialTarget=action.value("target",std::string{});
     spawn->setText(string(action.value("spawn",std::string{})));
+    event->setText(string(action.value("event",std::string{})));
+    if (action.contains("payload")) payload->setText(string(action.at("payload").dump()));
+    objectState->setText(string(action.value("state",action.value("clip",std::string{}))));
+    if (action.contains("when")) conditions->setText(string(action.at("when").dump()));
     enable->setChecked(action.contains("value") && action.at("value").is_boolean() && action.at("value").get<bool>());
 
     const auto refreshMaps=[&]{
@@ -99,11 +117,17 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     const auto refresh=[&]{
         const auto selectedKind=kind->currentData().toString().toStdString();
         const bool usesVariable=variableAction(selectedKind);
-        form.setRowVisible(target,!usesVariable);
+        const bool quest=selectedKind=="quest.signal";
+        const bool pair=selectedKind=="set_time" || selectedKind=="teleport";
+        const bool wait=selectedKind=="wait";
+        form.setRowVisible(target,!usesVariable && !quest && !pair && !wait);
         form.setRowVisible(variableField,usesVariable);
         form.setRowVisible(map,selectedKind=="load_scene");
         form.setRowVisible(spawn,selectedKind=="load_scene");
-        form.setRowVisible(value,selectedKind=="set_variable");
+        form.setRowVisible(value,selectedKind=="set_variable" || pair || wait);
+        form.setRowVisible(event,selectedKind=="script_event" || quest);
+        form.setRowVisible(payload,selectedKind=="script_event");
+        form.setRowVisible(objectState,selectedKind=="set_state" || selectedKind=="play_animation");
         form.setRowVisible(enable,selectedKind=="set_audio_enabled");
         target->clear();
         variableField->clear();
@@ -122,6 +146,17 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
                 const auto ref=readVariableRef(Json::parse(variableField->currentData().toString().toStdString()));
                 value->setText(string((selectedKind==oldKind && action.contains("value")?action.at("value"):variable(ref,game,scene)).dump()));
             }
+        } else if (quest) event->setText(string(action.value("target",std::string{})));
+        else if (wait) {
+            value->setPlaceholderText(QObject::tr("Секунды"));
+            value->setText(oldKind=="wait"?string(action.at("seconds").dump()):QStringLiteral("0.5"));
+        }
+        else if (pair) {
+            const auto time=selectedKind=="set_time";
+            value->setPlaceholderText(time?QStringLiteral("[day, seconds]"):QStringLiteral("[x, y]"));
+            if (selectedKind==oldKind)
+                value->setText(string(Json::array({action.at(time?"day":"x"),action.at(time?"seconds":"y")}).dump()));
+            else value->clear();
         } else if (selectedKind=="load_scene") {
             for (const auto& [id,file] : project.data.at("scenes").items()) target->addItem(string(id),string(id));
         } else if (std::ranges::any_of(available,[&](const auto* entry){ return entry->id==selectedKind; })) {
@@ -131,9 +166,25 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
             const auto collect=[&](auto& self,const Json& nodes) -> void {
                 for (const auto& node : nodes) {
                     const auto type=sceneObjectType(node);
-                    const bool matches=selectedKind=="start_novel"?type=="VisualNovel":
+                    bool matches=selectedKind=="start_novel"?type=="VisualNovel":
                         selectedKind=="toggle_light"?type=="Light2D" || type=="Light" || node.contains("lightSource"):
                         node.contains("audioSource");
+                    if (selectedKind=="script_event") {
+                        const auto script=node.value("script",Json::object());
+                        matches=script.value("mode",std::string{})=="gameplay" && script.value("enabled",true) &&
+                            !script.value("asset",std::string{}).empty();
+                    } else if (selectedKind=="set_state") matches=node.contains("states");
+                    else if (selectedKind=="play_animation") matches=node.contains("animation") ||
+                        std::ranges::any_of(node.value("states",Json::array()),[](const auto& state){
+                            return state.contains("animation") && state.at("animation").is_object();
+                        });
+                    else if (canvasAction(selectedKind)) {
+                        matches=false;
+                        if (type=="Interface" && node.value("enabled",true)) try {
+                            const auto file=project.asset(node.at("asset"));
+                            matches=file.extension()==".ui" && uiDocument(file,UiRole::Rpg).version==2;
+                        } catch (const std::exception&) {}
+                    }
                     if (matches) {
                         const auto id=node.at("id").get<std::string>();
                         target->addItem(string(objectEditorName(node)+" · "+id),string(id));
@@ -162,10 +213,29 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
             const auto type=kind->currentData().toString().toStdString();
             Json edited=type==oldKind?action:Json::object();
             edited["type"]=type;
+            if (conditions->text().trimmed().isEmpty()) edited.erase("when");
+            else {
+                edited["when"]=Json::parse(conditions->text().toStdString());
+                validateInteractionConditions(edited.at("when"));
+            }
             if (variableAction(type)) {
                 if (variableField->currentIndex()<0) throw std::runtime_error("Выберите переменную");
                 edited["variable"]=Json::parse(variableField->currentData().toString().toStdString());
                 if (type=="set_variable") edited["value"]=Json::parse(value->text().toStdString());
+            } else if (type=="quest.signal") {
+                const auto signal=event->text().trimmed().toStdString();
+                if (signal.empty()) throw std::runtime_error("Введите имя события");
+                edited["target"]=signal;
+            } else if (type=="wait") {
+                edited["seconds"]=Json::parse(value->text().toStdString());
+                if (!edited["seconds"].is_number() || !(edited["seconds"]>0. && edited["seconds"]<=600.))
+                    throw std::runtime_error("Укажите задержку от 0 до 600 секунд");
+            } else if (type=="set_time" || type=="teleport") {
+                const auto pair=Json::parse(value->text().toStdString());
+                if (!pair.is_array() || pair.size()!=2) throw std::runtime_error("Укажите два значения в массиве JSON");
+                const auto time=type=="set_time";
+                edited[time?"day":"x"]=pair.at(0);
+                edited[time?"seconds":"y"]=pair.at(1);
             } else {
                 if (target->currentIndex()<0) throw std::runtime_error("Выберите цель");
                 edited["target"]=target->currentData().toString().toStdString();
@@ -177,6 +247,23 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
                     else edited["spawn"]=spawn->text().trimmed().toStdString();
                 }
                 if (type=="set_audio_enabled") edited["value"]=enable->isChecked();
+                if (type=="script_event") {
+                    if (event->text().trimmed().isEmpty()) throw std::runtime_error("Введите имя события");
+                    edited["event"]=event->text().trimmed().toStdString();
+                    if (payload->text().trimmed().isEmpty()) edited.erase("payload");
+                    else edited["payload"]=Json::parse(payload->text().toStdString());
+                }
+                if (type=="set_state") {
+                    const auto state=objectState->text().trimmed().toStdString();
+                    const auto* object=findNode(document.data.at("objects"),edited.at("target").get_ref<const std::string&>());
+                    if (!object) throw std::runtime_error("Выберите объект состояния");
+                    applyObjectState(*object,state);
+                    edited["state"]=state;
+                }
+                if (type=="play_animation") {
+                    if (objectState->text().trimmed().isEmpty()) throw std::runtime_error("Введите ID клипа");
+                    edited["clip"]=objectState->text().trimmed().toStdString();
+                }
             }
             action=std::move(edited);
             dialog.accept();

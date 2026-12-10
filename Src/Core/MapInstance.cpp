@@ -65,10 +65,9 @@ void projectMapObjects(Json& resource,const std::string& rootId,std::string_view
 void rewriteMapSceneLinks(Json& node,std::string_view sourceScene,std::string_view destinationScene,
                           const std::function<const std::string*(const std::string&)>& replacement) {
     if (sourceScene.empty()) return;
-    for (const auto* field:{"on_interaction","on_enter"}) {
-        const auto actions=node.find(field);
-        if (actions==node.end() || !actions->is_array()) continue;
-        for (auto& action:*actions) {
+    const auto apply=[&](Json& actions) {
+        if (!actions.is_array()) return;
+        for (auto& action:actions) {
             if (!action.is_object() || action.value("type","")!="load_scene" ||
                 action.value("target","")!=sourceScene || !action.contains("map")) continue;
             if (const auto* target=replacement(action.at("map").get_ref<const std::string&>())) {
@@ -76,7 +75,14 @@ void rewriteMapSceneLinks(Json& node,std::string_view sourceScene,std::string_vi
                 action["target"]=destinationScene;
             }
         }
+    };
+    for (const auto* field:{"on_interaction","on_enter"}) {
+        const auto actions=node.find(field);
+        if (actions!=node.end()) apply(*actions);
     }
+    if (const auto states=node.find("states");states!=node.end() && states->is_array())
+        for (auto& state:*states)
+            if (state.contains("interaction")) apply(state.at("interaction"));
 }
 
 Json instantiateMapObjects(Json& resource,const Json& instance,std::string_view sceneId,bool scoped) {
