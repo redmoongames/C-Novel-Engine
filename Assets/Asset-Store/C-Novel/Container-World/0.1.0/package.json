@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "publisher": "C-Novel",
+  "id": "Container-World",
+  "version": "0.1.0",
+  "title": "Container World",
+  "description": "Компоненты Container и Container World с Canvas переноса предметов между сумкой и хранилищем.",
+  "license": "Unlicense",
+  "itemCount": 1,
+  "preview": "token.png",
+  "components": { "containerWorld": 1 }
+}

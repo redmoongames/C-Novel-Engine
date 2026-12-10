@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "construction.garden-bench",
+  "name": "Garden Bench",
+  "prefab": "Assets/Asset-Store/C-Novel/Construction/garden-bench.prefab",
+  "steps": 2,
+  "rotatable": true,
+  "materials": {}
+}

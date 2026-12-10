@@ -1,18 +1,23 @@
+#include "Core/ItemContainers.hpp"
 #include "Studio/Qt/GameView.hpp"
 #include "Studio/Qt/FrameProfiler.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Core/SceneAsset.hpp"
+#include "Core/AssetPackage.hpp"
 #include "Studio/Qt/StudioComponentFiles.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/MapPlacement.hpp"
+#include "Studio/NovelChapter.hpp"
 #include "Studio/PlaytestSnapshot.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Studio/ProjectSaveJournal.hpp"
 #include "Core/ProjectDirectory.hpp"
 #include "Core/ProjectPreparation.hpp"
 #include "Core/Gameplay.hpp"
+#include "Core/GameplayModules.hpp"
 #include "Core/Interface.hpp"
 #include "Core/Novel.hpp"
+#include "Core/Prefab.hpp"
 #include "Studio/Qt/InspectorPanel.hpp"
 #include "Studio/Qt/HierarchyPanel.hpp"
 #include "Studio/Qt/AssetEditor.hpp"
@@ -39,6 +44,7 @@
 #include <QFileSystemModel>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QCheckBox>
 #include <QDir>
 #include <QUuid>
 #include <QFont>
@@ -47,6 +53,9 @@
 #include <QUrl>
 #include <QLineEdit>
 #include <QLockFile>
+#include <QHeaderView>
+#include <QRegularExpression>
+#include <QTableWidget>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
@@ -398,7 +407,7 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
                 const auto file=folder/(QUrl::toPercentEncoding(string(sceneId_)).toStdString()+".json");
                 writeJson(file,{{"hidden",document_->editorHidden},{"locked",document_->editorLocked}});
             }
-            refreshMap();
+            refreshMap(edit.section=="novelView" || (edit.section=="component" && edit.field=="novelView"));
             if (edit.field=="enabled") showSelectedSceneView();
             else if (edit.section=="editor" && edit.field=="hidden") showSelectedSceneView(false);
         } catch (const std::exception& error) {
@@ -450,7 +459,15 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     workspace_->registerTab("assets",tr("Ассеты"),browser,Workspace::TabType::Panel);
     assetStore_=new AssetStorePanel(resourceRoot()/"Asset-Store",localPackageRoot(),workspace_);
     assetStore_->revealInProject=[this](const std::string& folder){ run([&]{ revealAsset(folder); }); };
-    assetStore_->onImported=[this]{ scanProjectTilesets(); refreshTilePalette(); };
+    assetStore_->onInstall=[this](const AssetPackage& package){
+        const auto lock=lockSave();
+        finishPendingProjectSave();
+        return importAssetPackage(*project_,package);
+    };
+    assetStore_->onImported=[this]{ scanProjectTilesets(); refreshTilePalette(); refreshInspector(); };
+    assetStore_->onCreateNovel=[this]{ run([this]{ createNovelFromPackage(); }); };
+    assetStore_->onConfigureSteam=[this]{ run([this]{ editProjectSteam(); }); };
+    assetStore_->onConfigureAchievements=[this]{ run([this]{ editProjectAchievements(); }); };
     workspace_->registerTab("asset-store",tr("Asset Store"),assetStore_,Workspace::TabType::Panel);
     auto* roomHost=new QWidget(workspace_);
     auto* roomLayout=new QVBoxLayout(roomHost);
@@ -594,6 +611,15 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     });
     find->setShortcut(QKeySequence::Find);
     auto* view=menuBar()->addMenu(tr("Вид"));
+    mapGeometry_=view->addAction(tr("Коллизии и зоны взаимодействия"));
+    mapGeometry_->setObjectName("showMapGeometry");
+    mapGeometry_->setCheckable(true);
+    mapGeometry_->setChecked(QSettings().value("mapGeometry",false).toBool());
+    connect(mapGeometry_,&QAction::toggled,this,[this](bool visible){
+        QSettings().setValue("mapGeometry",visible);
+        for (const auto& [id,scene]:documents_) scene.canvas->showMapGeometry(visible);
+        visualCanvas_->showMapGeometry(visible);
+    });
     combatGuides_=view->addAction(tr("Радиусы спавна и маршруты монстров"));
     combatGuides_->setObjectName("showCombatGuides");
     combatGuides_->setCheckable(true);
@@ -833,6 +859,7 @@ void StudioWindow::unloadProject() {
     objectTool_=ObjectTool::Off;
     visualObjectTool_->setCurrentIndex(0);
     visualCanvas_->setObjectGrid(false);
+    visualCanvas_->showMapGeometry(mapGeometry_->isChecked());
     activeAsset_=nullptr;
     document_=nullptr;
     canvas_=nullptr;
@@ -914,6 +941,219 @@ void StudioWindow::editProjectAudio() {
         if (preview_ && player_.state()!=QProcess::NotRunning)
             writeJson(fs::path(preview_->filePath("audio-buses.json").toStdU16String()),{{"audio",project_->data.at("audio")}});
     }
+}
+
+void StudioWindow::saveProjectSettings(const fs::path& path,const Json& original,Json data) {
+    if (!project_ || project_->manifest!=path) throw std::runtime_error("The active project changed");
+    const auto lock=lockProjectSave(*project_);
+    if (readJson(path)!=original)
+        throw std::runtime_error(tr("Манифест изменился на диске. Откройте настройки заново.").toStdString());
+    if (data==original) return;
+    writeJson(path,data);
+    project_->data=std::move(data);
+    refreshInspector();
+}
+
+void StudioWindow::editProjectAchievements() {
+    if (!project_) return;
+    requireAssetComponent(*project_,achievementsPackage);
+    const auto manifestPath=project_->manifest;
+    const auto original=project_->data;
+    const auto modules=original.value("modules",Json::object());
+    const auto achievements=modules.value("achievements",Json::object());
+    if (!achievements.empty() && achievements.value("version",0)!=1)
+        throw std::runtime_error("Unsupported module version: achievements");
+    const auto originalEntries=achievements.value("entries",Json::object());
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Настроить достижения"));
+    dialog.resize(640,380);
+    QFormLayout form(&dialog);
+    QTableWidget entries(0,3,&dialog);
+    entries.setObjectName("projectAchievements");
+    entries.setHorizontalHeaderLabels({tr("ID достижения"),tr("Название"),tr("Переменная игры")});
+    entries.horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    for (const auto& [id,entry]:originalEntries.items()) {
+        const auto row=entries.rowCount();
+        entries.insertRow(row);
+        entries.setItem(row,0,new QTableWidgetItem(string(id)));
+        entries.setItem(row,1,new QTableWidgetItem(string(entry.value("title",std::string{}))));
+        entries.setItem(row,2,new QTableWidgetItem(string(entry.value("variable",std::string{}))));
+    }
+    form.addRow(&entries);
+    auto* entryButtons=new QHBoxLayout;
+    QPushButton add(tr("Добавить достижение"),&dialog), remove(tr("Удалить строку"),&dialog);
+    entryButtons->addWidget(&add);
+    entryButtons->addWidget(&remove);
+    entryButtons->addStretch();
+    form.addRow(entryButtons);
+    connect(&add,&QPushButton::clicked,&dialog,[&]{
+        const auto row=entries.rowCount();
+        entries.insertRow(row);
+        entries.setItem(row,0,new QTableWidgetItem);
+        entries.setCurrentCell(row,0);
+        entries.editItem(entries.item(row,0));
+    });
+    connect(&remove,&QPushButton::clicked,&dialog,[&]{
+        if (entries.currentRow()>=0) entries.removeRow(entries.currentRow());
+    });
+    QLabel error(&dialog);
+    error.setWordWrap(true);
+    error.setTextFormat(Qt::PlainText);
+    form.addRow(&error);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+        try {
+            auto manifest=original;
+            auto configured=Json::object();
+            for (int row=0;row<entries.rowCount();++row) {
+                const auto field=[&](int column) {
+                    const auto* item=entries.item(row,column);
+                    return item?item->text().trimmed():QString{};
+                };
+                const auto id=field(0).toStdString();
+                if (id.empty() && field(1).isEmpty() && field(2).isEmpty()) continue;
+                if (id.empty() || configured.contains(id))
+                    throw std::runtime_error(tr("У каждого достижения должен быть уникальный ID.").toStdString());
+                if (!manifest.contains("variables")) manifest["variables"]=Json::object();
+                auto& variables=manifest.at("variables");
+                auto variable=field(2);
+                if (variable.isEmpty()) {
+                    variable=QStringLiteral("achievement_")+field(0);
+                    variable.replace(QRegularExpression("[^A-Za-z0-9_]"),"_");
+                    const auto base=variable;
+                    for (int suffix=2;variables.contains(variable.toStdString());++suffix)
+                        variable=base+QLatin1Char('_')+QString::number(suffix);
+                }
+                const auto name=variable.toStdString();
+                if (!variables.contains(name)) variables[name]=false;
+                auto entry=originalEntries.value(id,Json::object());
+                entry["variable"]=name;
+                if (field(1).isEmpty()) entry.erase("title");
+                else entry["title"]=field(1).toStdString();
+                configured[id]=std::move(entry);
+            }
+            auto module=achievements;
+            module["version"]=1;
+            module["entries"]=std::move(configured);
+            manifest["modules"]["achievements"]=std::move(module);
+            validateGameplayModules(manifest);
+            if (steamAppId(manifest)) (void)steamAchievementBindings(manifest);
+            saveProjectSettings(manifestPath,original,std::move(manifest));
+            dialog.accept();
+        } catch (const std::exception& failure) { error.setText(studioDiagnostic(failure.what())); }
+    });
+    dialog.exec();
+}
+
+void StudioWindow::editProjectSteam() {
+    if (!project_) return;
+    const auto manifestPath=project_->manifest;
+    const auto original=project_->data;
+    const auto settings=original.value("steam",Json::object());
+    const auto depots=settings.value("depots",Json::object());
+    const bool hasAchievements=fs::is_regular_file(project_->asset(achievementsPackage.manifest()));
+    if (hasAchievements) requireAssetComponent(*project_,achievementsPackage);
+    const auto mappings=steamAchievementMappings(original);
+    const auto targets=hasAchievements && original.value("modules",Json::object()).contains("achievements")?
+        moduleActionTargets(original,"achievement.unlock"):std::vector<std::pair<std::string,std::string>>{};
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Настроить Steam"));
+    dialog.resize(680,440);
+    QFormLayout form(&dialog);
+    QLineEdit app(&dialog), package(&dialog);
+    app.setObjectName("steamAppId");
+    package.setObjectName("steamSaveProfileId");
+    if (settings.contains("appId")) app.setText(string(settings.at("appId").dump()));
+    package.setText(string(original.value("packageName",std::string{})));
+    package.setPlaceholderText("my-novel");
+    form.addRow("Steam App ID",&app);
+    form.addRow(tr("Идентификатор сохранений"),&package);
+    constexpr std::array platforms{"windows","macos","linux"};
+    constexpr std::array labels{"Windows Depot ID","macOS Depot ID","Linux Depot ID"};
+    std::array<QLineEdit*,platforms.size()> depotFields{};
+    for (std::size_t i=0;i<platforms.size();++i) {
+        auto* field=new QLineEdit(&dialog);
+        if (depots.contains(platforms[i])) field->setText(string(depots.at(platforms[i]).dump()));
+        depotFields[i]=field;
+        form.addRow(QString::fromLatin1(labels[i]),field);
+    }
+    QTableWidget entries(0,3,&dialog);
+    entries.setObjectName("steamAchievements");
+    entries.setHorizontalHeaderLabels({tr("ID достижения"),tr("Название"),"Steam API Name"});
+    entries.horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    for (const auto& [id,title]:targets) {
+        const auto row=entries.rowCount();
+        entries.insertRow(row);
+        for (const auto& [column,value]:std::array{std::pair{0,id},std::pair{1,title}}) {
+            auto* item=new QTableWidgetItem(string(value));
+            item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+            entries.setItem(row,column,item);
+        }
+        entries.setItem(row,2,new QTableWidgetItem(string(mappings.value(id,std::string{}))));
+    }
+    if (!targets.empty()) form.addRow(&entries);
+    else {
+        entries.hide();
+        auto* note=new QLabel(hasAchievements?tr("Добавьте игровые достижения в одноимённом ассете."):
+            tr("Для сопоставления установите ассет «Достижения»."),&dialog);
+        note->setWordWrap(true);
+        form.addRow(note);
+    }
+    QLabel error(&dialog);
+    error.setWordWrap(true);
+    error.setTextFormat(Qt::PlainText);
+    form.addRow(&error);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+        try {
+            const auto readId=[](const QString& value,const QString& field) {
+                bool ok=false;
+                const auto id=value.toUInt(&ok);
+                if (!ok || !id) throw std::runtime_error((field+": "+QObject::tr("Укажите положительный ID.")).toStdString());
+                return id;
+            };
+            auto manifest=original;
+            manifest["steam"]["appId"]=readId(app.text(),"Steam App ID");
+            auto configuredDepots=Json::object();
+            std::set<unsigned> usedDepots;
+            for (std::size_t i=0;i<platforms.size();++i) {
+                if (depotFields[i]->text().trimmed().isEmpty()) continue;
+                const auto depot=readId(depotFields[i]->text(),QString::fromLatin1(labels[i]));
+                if (!usedDepots.insert(depot).second) throw std::runtime_error(tr("У каждой платформы должен быть свой Depot ID.").toStdString());
+                configuredDepots[platforms[i]]=depot;
+            }
+            manifest["steam"]["depots"]=std::move(configuredDepots);
+            const auto slug=package.text().trimmed();
+            const auto cloud=manifest.value("saveGame",false) || !manifest.value("saveMenu",std::string{}).empty() ||
+                             !manifest.value("historyMenu",std::string{}).empty();
+            static const QRegularExpression slugPattern("^[A-Za-z0-9._-]+$");
+            if ((cloud || !slug.isEmpty()) && (!slugPattern.match(slug).hasMatch() || slug=="." || slug==".."))
+                throw std::runtime_error(tr("Укажите идентификатор сохранений, например my-novel.").toStdString());
+            if (!slug.isEmpty()) manifest["packageName"]=slug.toStdString();
+            else manifest.erase("packageName");
+
+            if (hasAchievements) {
+                auto configured=Json::object();
+                for (int row=0;row<entries.rowCount();++row) {
+                    const auto api=entries.item(row,2)->text().trimmed();
+                    if (!api.isEmpty()) configured[entries.item(row,0)->text().toStdString()]=api.toStdString();
+                }
+                manifest["steam"]["achievements"]=std::move(configured);
+                if (manifest.value("modules",Json::object()).contains("achievements"))
+                    for (auto& entry:manifest.at("modules").at("achievements").at("entries")) entry.erase("steam");
+            }
+            (void)steamAchievementBindings(manifest);
+            saveProjectSettings(manifestPath,original,std::move(manifest));
+            dialog.accept();
+        } catch (const std::exception& failure) { error.setText(studioDiagnostic(failure.what())); }
+    });
+    dialog.exec();
 }
 
 void StudioWindow::chooseProject() {
@@ -1078,7 +1318,8 @@ void StudioWindow::openAsset(const std::string& id) {
 void StudioWindow::loadAssetTab(const std::string& tab) {
     if (assetEditors_.contains(tab)) return;
     const auto path=project_->asset(tab.substr(6));
-    if (path.extension()!=".novel" && path.extension()!=".rml" && path.extension()!=".ui" && path.extension()!=".rcss" && path.extension()!=".lua" && path.extension()!=".prefab")
+    if (path.extension()!=".novel" && path.extension()!=".rml" && path.extension()!=".ui" && path.extension()!=".rcss" &&
+        path.extension()!=".lua" && path.extension()!=".prefab" && path.extension()!=".blueprint" && !path.filename().string().ends_with(novelCastSuffix))
         throw std::runtime_error("Unknown editable asset");
     auto* editor=new AssetEditor(path,*project_,workspace_,resourceRoot()/"Fonts/UI");
     const auto title=QFileInfo(pathString(path)).fileName();
@@ -1089,13 +1330,15 @@ void StudioWindow::loadAssetTab(const std::string& tab) {
                 refreshSceneTabTitle(id);
         refreshInspector();
         if (editor->path.extension()==".rcss") refreshUiEditors();
+        if (document_ && editor->path.filename().string().ends_with(novelCastSuffix) && !editor->dirty())
+            refreshSceneUi(documents_.at(sceneId_),true);
     };
     editor->openStyle=[this](const fs::path& path){ run([&]{ openAsset(path.lexically_relative(project_->root()).generic_string()); }); };
     editor->sourceOverrides=[this]{ return uiSourceOverrides(); };
     editor->playNovel=[this,editor]{ run([this,editor]{ playNovel(true,editor); }); };
     editor->previewNovelLine=[this,editor](int line,bool still) {
         try { playNovel(false,editor,line,still); }
-        catch (const std::exception& error) { editor->showNovelMessage(QString::fromUtf8(error.what())); }
+        catch (const std::exception& error) { editor->showNovelMessage(studioDiagnostic(error.what())); }
     };
     workspace_->registerTab(tab,title,editor);
     assetEditors_.emplace(tab,editor);
@@ -1154,7 +1397,9 @@ void StudioWindow::createNovelAsset() {
     const auto asset=file.lexically_relative(project_->root()).generic_string();
     file=project_->asset(asset);
     if (fs::exists(file)) throw std::runtime_error("Выберите новое имя сценария");
-    writeText(file,"label start:\n    \"Первая реплика.\"\n    return\n");
+    const auto texts=uiTranslations(project_->root(),project_->language());
+    const auto line=texts.value("First line.",project_->language()=="ru"?std::string{"Первая реплика."}:std::string{"First line."});
+    writeText(file,"label start:\n    "+Json(line).dump()+"\n    return\n");
     openAsset(asset);
 }
 
@@ -1283,6 +1528,7 @@ void StudioWindow::addSceneTab(const std::string& id,Document document) {
     auto* canvas=new MapCanvas(page);
     page->addWidget(canvas);
     canvas->setProperty("sceneId",string(id));
+    canvas->showMapGeometry(mapGeometry_->isChecked());
     canvas->showCombatGuides(combatGuides_->isChecked());
     if (id==previewCombatScene_) canvas->setCombatPreview(previewCombat_);
     const auto* mapNode=editingMap(document);
@@ -1385,7 +1631,7 @@ void StudioWindow::bindMapCanvas(const std::string& id,MapCanvas* canvas) {
             auto problem=std::string(placement.problem);
             const auto relative=file.lexically_relative(project_->root()).generic_string();
             const auto other=map.tileWidth==16?"/Furniture/32/":"/Furniture/16/";
-            if (relative.find(other)!=std::string::npos) problem="Предмет для другого размера сетки";
+            if (relative.find(other)!=std::string::npos) problem=tr("Предмет для другого размера сетки").toStdString();
             return MapCanvas::RoomGhost{
                 {{box.x+offset[0].get<float>(),box.y+offset[1].get<float>(),width,height},
                  project_->asset(view.at("image")),box.y+box.h,{},view.value("flipX",false)},box,std::move(problem)};
@@ -1555,11 +1801,43 @@ void StudioWindow::paintRoomPlan(MapCanvas* canvas,const std::vector<RoomCell>& 
     });
 }
 
+UiState StudioWindow::novelCanvasPreview(const Json& scene,const Json& novel) const {
+    const auto story=novel.at("asset").get<std::string>();
+    const auto path=project_->asset(story);
+    const auto draft=assetEditors_.find("asset:"+story);
+    const auto program=compileProjectNovel(draft==assetEditors_.end()?readText(path):draft->second->source(),path,project_->data);
+    NovelCast cast;
+    if (const auto* canvas=novelViewCanvas(scene.at("objects"),novel)) {
+        const auto source=canvas->value("novelView",Json::object()).value("cast",std::string{});
+        const auto editor=assetEditors_.find("asset:"+source);
+        const std::optional<std::string> content=editor==assetEditors_.end()?std::nullopt:std::optional{editor->second->source()};
+        cast=readNovelView(*project_,*canvas,content?&*content:nullptr);
+    }
+    const auto mode=novelMode(novel.value("mode",std::string{"modal"}));
+    const auto strings=uiTranslations(project_->root(),project_->language());
+    const auto translate=[&strings](const std::string& value){ return strings.value(value,value); };
+    auto game=variableDefaults(project_->data);
+    auto local=variableDefaults(scene);
+    NovelSession session(program,novel.value("entry",std::string{}));
+    UiState sample;
+    for (int i=0;i<2;++i) {
+        session.advance(program,game,local);
+        const auto& frame=session.frame();
+        if (i==0 || frame.wait==NovelFrame::Wait::Line)
+            applyNovelFrame(sample,*project_,frame,mode,translate,cast);
+        if (frame.wait!=NovelFrame::Wait::Line) break;
+        sample.novelMessages.push_back(novelMessage(*project_,cast,program,{frame.speaker,frame.text,false,frame.speakerId},translate));
+    }
+    sample.novelPlaybackAvailable=mode!=NovelMode::Overlay && project_->data.contains("historyMenu");
+    sample.novelCanRollback=sample.novelMessages.size()>1;
+    return sample;
+}
+
 void StudioWindow::refreshSceneUi(SceneTab& entry,bool refreshPreview) {
     const auto& scene=entry.document.data;
     std::vector<std::string> tabs;
     std::map<std::string,const Json*> novelViews;
-    entry.canvasAssets.clear();
+    const auto previousCanvases=std::exchange(entry.canvasAssets,{});
     {
         const auto visit=[&](auto& self,const Json& nodes)->void {
             for (const auto& node : nodes) {
@@ -1583,7 +1861,7 @@ void StudioWindow::refreshSceneUi(SceneTab& entry,bool refreshPreview) {
         };
         visit(visit,scene.at("objects"));
     }
-    if (tabs==entry.uiAssets && !refreshPreview) return;
+    if (tabs==entry.uiAssets && entry.canvasAssets==previousCanvases && !refreshPreview) return;
     const bool showingUi=entry.uiPage && entry.page->currentWidget()==entry.uiPage;
     delete std::exchange(entry.uiPage,nullptr);
     entry.uiAssets=std::move(tabs);
@@ -1609,31 +1887,7 @@ void StudioWindow::refreshSceneUi(SceneTab& entry,bool refreshPreview) {
             const auto canvas=entry.canvasAssets.find(link.first);
             return canvas!=entry.canvasAssets.end() && canvas->second==tab;
         });
-        if (bound!=novelViews.end()) run([&]{
-            const auto& novel=*bound->second;
-            const auto story=novel.at("asset").get<std::string>();
-            const auto path=project_->asset(story);
-            const auto draft=assetEditors_.find("asset:"+story);
-            const auto program=compileNovel(draft==assetEditors_.end()?readText(path):draft->second->source(),path);
-            const auto mode=novelMode(novel.value("mode",std::string{"modal"}));
-            const auto strings=uiTranslations(project_->root(),project_->data.value("language",std::string{}));
-            const auto translate=[&strings](const std::string& value){ return strings.value(value,value); };
-            auto game=variableDefaults(project_->data);
-            auto local=variableDefaults(scene);
-            NovelSession session(program,novel.value("entry",std::string{}));
-            UiState sample;
-            for (int i=0;i<2;++i) {
-                session.advance(program,game,local);
-                const auto& frame=session.frame();
-                if (i==0 || frame.wait==NovelFrame::Wait::Line)
-                    applyNovelFrame(sample,*project_,frame,mode,translate);
-                if (frame.wait!=NovelFrame::Wait::Line) break;
-                sample.novelMessages.push_back({sample.speaker,sample.text});
-            }
-            sample.novelPlaybackAvailable=mode!=NovelMode::Overlay && project_->data.contains("historyMenu");
-            sample.novelCanRollback=sample.novelMessages.size()>1;
-            novelPreview=std::move(sample);
-        });
+        if (bound!=novelViews.end()) run([&]{ novelPreview=novelCanvasPreview(scene,*bound->second); });
         view->setScenePreview(resolution,background,variableDefaults(scene),std::move(novelPreview));
         view->attachInspector(*inspectorDock_);
         view->canvasSelection=[this,view](const QString& path){
@@ -1803,6 +2057,17 @@ void StudioWindow::showSelectedSceneView(bool resetUiSelection) {
     auto& tab=documents_.at(sceneId_);
     if (auto* editor=canvasEditor(document_->selected)) {
         if (sceneCanvasVisible(*document_,document_->selected)) {
+            const auto& asset=tab.canvasAssets.at(document_->selected);
+            if (std::ranges::count_if(tab.canvasAssets,[&](const auto& canvas){ return canvas.second==asset; })>1) {
+                const auto& scene=document_->data;
+                const auto& objects=scene.at("objects");
+                const auto novel=std::ranges::find_if(objects,[&](const Json& object){
+                    return sceneObjectType(object)=="VisualNovel" && object.value("viewCanvas",std::string{})==document_->selected;
+                });
+                std::optional<UiState> sample;
+                if (novel!=objects.end()) run([&]{ sample=novelCanvasPreview(scene,*novel); });
+                editor->setNovelPreview(std::move(sample));
+            }
             tab.page->setCurrentWidget(tab.uiPage);
             tab.uiPage->setCurrentWidget(editor);
             if (resetUiSelection) editor->selectElement({});
@@ -2205,7 +2470,81 @@ void StudioWindow::addTileMap(std::string target) {
     selectObject(id);
 }
 
-void StudioWindow::addVisualNovel() {
+void StudioWindow::createNovelFromPackage() {
+    if (!project_) return;
+    const auto choice=QMessageBox::question(this,tr("Создать новеллу"),
+        tr("Сделать меню главы стартовой сценой проекта? При выборе «Да» Studio также подключит отсутствующие меню паузы, сохранений, настроек и истории."),
+        QMessageBox::Yes|QMessageBox::No|QMessageBox::Cancel,QMessageBox::No);
+    if (choice==QMessageBox::Cancel) return;
+    const auto lock=lockSave();
+    finishPendingProjectSave();
+    const auto profile="cnovel-"+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto menu=createNovelChapter(*project_,choice==QMessageBox::Yes,profile);
+    rebuildSceneMenu();
+    openScene(menu);
+}
+
+void StudioWindow::useNovelMenuPrefab(const fs::path& file) {
+    if (!project_) return;
+    const auto prefab=readNovelMenuPrefab(project_->root(),file,readJson(file));
+    if (containsPath(project_->asset(visualNovelPackage.folder()),file)) requireAssetComponent(*project_,visualNovelPackage);
+    const std::string field(prefab.projectField());
+    NovelMenuTargets targets;
+    if (field.empty()) {
+        QDialog dialog(this);
+        dialog.setObjectName("novelMenuTargets");
+        dialog.setWindowTitle(tr("Создать сцену из префаба"));
+        auto* form=new QFormLayout(&dialog);
+        const auto addSceneChoice=[&](const QString& label,const char* name){
+            auto* choices=new QComboBox(&dialog);
+            choices->setObjectName(name);
+            for (auto scene=project_->data.at("scenes").begin();scene!=project_->data.at("scenes").end();++scene) {
+                const auto& id=scene.key();
+                choices->addItem(string(id));
+            }
+            form->addRow(label,choices);
+            return choices;
+        };
+        const auto story=addSceneChoice(tr("Сцена для начала игры"),"novelMenuStart");
+        const auto selected=story->findText(string(sceneId_));
+        if (selected>=0) story->setCurrentIndex(selected);
+        QComboBox* back=nullptr;
+        QCheckBox* startup=nullptr;
+        if (prefab.role=="ending") {
+            back=addSceneChoice(tr("Сцена главного меню"),"novelMenuReturn");
+            back->setCurrentText(string(project_->startupScene()));
+        } else {
+            startup=new QCheckBox(tr("Сделать стартовой сценой проекта"),&dialog);
+            startup->setObjectName("novelMenuStartup");
+            form->addRow(startup);
+        }
+        auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+        connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+        connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        form->addRow(buttons);
+        if (dialog.exec()!=QDialog::Accepted) return;
+        targets.start=story->currentText().toStdString();
+        if (back) targets.returnTo=back->currentText().toStdString();
+        targets.makeStartup=startup && startup->isChecked();
+    } else {
+        targets.previousBinding=project_->data.value(field,std::string{});
+        if (!targets.previousBinding.empty() && QMessageBox::question(this,tr("Подключить меню проекта"),
+            tr("Заменить текущее меню проекта? Его исходный файл сохранится.\n%1").arg(string(targets.previousBinding)),
+            QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes) return;
+    }
+    const auto lock=lockSave();
+    finishPendingProjectSave();
+    const auto profile="cnovel-"+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    const auto installed=installNovelMenu(*project_,prefab,targets,profile);
+    if (!installed.scene.empty()) {
+        rebuildSceneMenu();
+        openScene(installed.scene);
+    } else {
+        openAssetInEditor(installed.layout);
+    }
+}
+
+void StudioWindow::addVisualNovel(const NovelScreenPrefab& screen,bool fromPackage) {
     if (!project_ || !document_) return;
     const auto name=QFileDialog::getOpenFileName(this,tr("Выбрать новеллу"),pathString(project_->root()/"Assets"),
         tr("Новелла C-Novel (*.novel)"),nullptr,QFileDialog::DontUseNativeDialog);
@@ -2216,15 +2555,33 @@ void StudioWindow::addVisualNovel() {
     const auto path=project_->asset(asset);
     const auto editor=assetEditors_.find("asset:"+asset);
     const auto source=editor==assetEditors_.end()?readText(path):editor->second->source();
+    if (fromPackage) requireAssetComponent(*project_,visualNovelPackage);
     if (isTextNovel(source)) compileNovel(source,path);
-    else readLegacyNovel(source);
+    else {
+        if (!screen.layout.empty()) throw std::runtime_error("Visual Novel screen prefabs require a text .novel scenario");
+        readLegacyNovel(source);
+    }
+    workspace_->activate(sceneTab(sceneId_));
     const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+    Json novel={{"id",id},{"name",pathString(file.stem()).toStdString()},{"type","VisualNovel"},{"asset",asset}};
+    if (fromPackage) novel["packageComponent"]=visualNovelPackage.component;
     document_->change([&](Json& scene){
-        scene.at("objects").push_back({{"id",id},{"name",pathString(file.stem()).toStdString()},{"type","VisualNovel"},{"asset",asset}});
+        auto& objects=scene.at("objects");
+        if (!screen.layout.empty()) {
+            const auto view=QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+            novel["viewCanvas"]=view;
+            novel["mode"]="fullscreen";
+            Json component=Json::object();
+            if (!screen.cast.empty()) component["cast"]=screen.cast;
+            objects.push_back({{"id",view},{"name","Canvas"},{"type","Interface"},{"asset",screen.layout},
+                               {"novelView",std::move(component)}});
+        }
+        objects.push_back(std::move(novel));
     });
     document_->selectObject(id);
     refreshMap();
     selectObject(id);
+    if (!screen.layout.empty()) rpgHierarchy_->focusObjects();
 }
 
 bool StudioWindow::canInitializeRoomPlan() const {
@@ -2663,6 +3020,9 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
     menu->addAction(tr("Новый документ UI (.ui)…"),this,[this,parent]{
         run([&]{ createAssetFile(parent,AssetFileType::Ui); });
     })->setObjectName("newAssetUi");
+    menu->addAction(tr("Новый предмет (.item)…"),this,[this,parent]{
+        run([&]{ createAssetFile(parent,AssetFileType::Item); });
+    })->setObjectName("newAssetItem");
     const auto popup=[&]{ menu->popup(assets_->viewport()->mapToGlobal(point)); };
     if (!index.isValid()) {
         popup();
@@ -2695,8 +3055,41 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
         use=menu->addAction(tr("Добавить в иерархию"),this,[this,file]{ run([&]{ importComponentFile(file); }); });
     if (!directory && file.extension()==".tsj")
         use=menu->addAction(tr("Подключить к открытой карте"),this,[this,relative]{ run([&]{ addTileset(relative); }); });
+    if (!directory && file.extension()==".prefab") {
+        bool novelScreen=false,novelMenu=false;
+        try {
+            const auto definition=readJson(file);
+            novelScreen=isNovelScreenPrefab(definition);
+            novelMenu=isNovelMenuPrefab(definition);
+        }
+        catch (const std::exception&) {} // Keep unreadable prefabs available in the source editor.
+        if (novelScreen) {
+            auto* insert=menu->addAction(tr("Добавить экран новеллы в сцену…"),this,[this,file]{
+                run([&]{
+                    const auto screen=readNovelScreenPrefab(project_->root(),file,readJson(file));
+                    addVisualNovel(screen,containsPath(project_->asset(visualNovelPackage.folder()),file));
+                });
+            });
+            insert->setObjectName("insertNovelScreenPrefab");
+            insert->setEnabled(document_!=nullptr);
+        } else if (novelMenu) {
+            menu->addAction(tr("Использовать префаб меню…"),this,[this,file]{run([&]{useNovelMenuPrefab(file);});})
+                ->setObjectName("useNovelMenuPrefab");
+        } else use=menu->addAction(tr("Создать экземпляр на карте"),this,[this,relative]{ run([&]{ addObjectPrefab(relative); }); });
+    }
     if (!directory && file.extension()==".prefab")
-        use=menu->addAction(tr("Создать экземпляр на карте"),this,[this,relative]{ run([&]{ addObjectPrefab(relative); }); });
+        menu->addAction(tr("Создать чертёж…"),this,[this,file,relative]{
+            run([&]{
+                if (!assetHistory_) return;
+                const auto name=askAssetName(tr("Новый чертёж"),tr("Название чертежа"),pathString(file.stem()));
+                if (!name || name->trimmed().isEmpty()) return;
+                const auto id="blueprint."+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                const Json data={{"schema",1},{"id",id},{"name",name->toStdString()},{"prefab",relative},
+                    {"steps",3},{"materials",Json::object()}};
+                assetHistory_->createFile(file.parent_path(),fs::path(name->toStdU16String())+=".blueprint",data.dump(2)+'\n');
+                assetFilesChanged();
+            });
+        })->setObjectName("newBlueprintFromPrefab");
     if (!directory && file.extension()==".furniture")
         use=menu->addAction(tr("Добавить на карту"),this,[this,relative]{ run([&]{ addFurniture(relative); }); });
     if (!directory && file.filename().string().ends_with(".room-kit.json"))
@@ -2743,9 +3136,10 @@ void StudioWindow::createAssetFolder(const fs::path& directory) {
 void StudioWindow::createAssetFile(const fs::path& directory,AssetFileType type) {
     if (!assetHistory_) return;
     const bool map=type==AssetFileType::Map;
-    const auto extension=map?QStringLiteral(".map"):QStringLiteral(".ui");
-    const auto suggestedName=(map?QStringLiteral("Map2D"):QStringLiteral("Interface"))+extension;
-    auto name=askAssetName(map?tr("Новая карта"):tr("Новый документ UI"),tr("Название файла"),suggestedName);
+    const bool item=type==AssetFileType::Item;
+    const auto extension=map?QStringLiteral(".map"):item?QStringLiteral(".item"):QStringLiteral(".ui");
+    const auto suggestedName=(map?QStringLiteral("Map2D"):item?QStringLiteral("Item"):QStringLiteral("Interface"))+extension;
+    auto name=askAssetName(map?tr("Новая карта"):item?tr("Новый предмет"):tr("Новый документ UI"),tr("Название файла"),suggestedName);
     if (!name) return;
     if (name->endsWith(extension,Qt::CaseInsensitive)) name->chop(extension.size());
     if (name->trimmed().isEmpty()) throw std::runtime_error("Введите название файла");
@@ -2754,6 +3148,10 @@ void StudioWindow::createAssetFile(const fs::path& directory,AssetFileType type)
     if (map) {
         auto data=newEditableMapAsset(QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
         data["object"]["name"]=name->toStdString();
+        assetHistory_->createFile(directory,file,data.dump(2)+'\n');
+    } else if (item) {
+        const auto id="item."+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        const Json data={{"schema",1},{"id",id},{"name",name->toStdString()},{"stackLimit",1}};
         assetHistory_->createFile(directory,file,data.dump(2)+'\n');
     } else {
         assetHistory_->createFile(directory,file,emptyRpgUi);
@@ -2787,12 +3185,18 @@ void StudioWindow::assetFilesChanged() {
 }
 
 bool StudioWindow::openAssetInEditor(const fs::path& file) {
+    if (file.extension()==".item") {
+        editItemAsset(file);
+        return true;
+    }
     if (file.filename().string().ends_with(".room-kit.json")) {
         openPanel("rooms");
         roomPanel_->inspectKit(*project_,file.lexically_relative(project_->root()).generic_string());
         return true;
     }
-    if (file.extension()==".novel" || file.extension()==".rml" || file.extension()==".ui" || file.extension()==".rcss" || file.extension()==".lua" || file.extension()==".prefab") {
+    if (file.extension()==".novel" || file.extension()==".rml" || file.extension()==".ui" ||
+        file.extension()==".rcss" || file.extension()==".lua" || file.extension()==".prefab" || file.extension()==".blueprint" ||
+        file.filename().string().ends_with(novelCastSuffix)) {
         openAsset(file.lexically_relative(project_->root()).generic_string());
         return true;
     }
@@ -2804,6 +3208,81 @@ bool StudioWindow::openAssetInEditor(const fs::path& file) {
             }
         }
     return false;
+}
+
+void StudioWindow::editItemAsset(const fs::path& file) {
+    const auto relative=file.lexically_relative(project_->root()).generic_string();
+    auto data=readJson(project_->asset(relative));
+    const auto [id,item]=parseItemAsset(*project_,relative,data);
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Предмет"));
+    QFormLayout form(&dialog);
+    QLineEdit identity(string(id),&dialog);
+    identity.setReadOnly(true);
+    QLineEdit name(string(item.name),&dialog);
+    name.setObjectName("itemName");
+    QLineEdit description(string(item.description),&dialog);
+    QSpinBox stack(&dialog);
+    stack.setObjectName("itemStackLimit");
+    stack.setRange(1,100000);
+    stack.setValue(item.stackLimit);
+    QStringList tagNames;
+    for (const auto& tag:item.tags) tagNames.push_back(string(tag));
+    QLineEdit tags(tagNames.join(QStringLiteral(", ")),&dialog);
+    form.addRow(tr("ID"),&identity);
+    form.addRow(tr("Название"),&name);
+    form.addRow(tr("Описание"),&description);
+    form.addRow(tr("Предел стака"),&stack);
+    form.addRow(tr("Теги через запятую"),&tags);
+    const auto imageField=[&](const QString& label,const char* key) {
+        auto* row=new QWidget(&dialog);
+        auto* layout=new QHBoxLayout(row);
+        layout->setContentsMargins(0,0,0,0);
+        auto* field=new QLineEdit(string(data.value(key,std::string{})),row);
+        auto* browse=new QPushButton(tr("Выбрать…"),row);
+        layout->addWidget(field);
+        layout->addWidget(browse);
+        connect(browse,&QPushButton::clicked,&dialog,[&,field]{
+            const auto selected=QFileDialog::getOpenFileName(&dialog,tr("Выбрать изображение"),
+                pathString(project_->asset("Assets")),tr("PNG (*.png *.PNG)"));
+            if (selected.isEmpty()) return;
+            const auto path=fs::path(selected.toStdU16String());
+            if (!containsPath(project_->root(),path)) {
+                QMessageBox::warning(&dialog,dialog.windowTitle(),tr("Выберите изображение внутри проекта."));
+                return;
+            }
+            field->setText(pathString(path.lexically_relative(file.parent_path())));
+        });
+        form.addRow(label,row);
+        return field;
+    };
+    const auto* icon=imageField(tr("Иконка"),"icon");
+    const auto* worldSprite=imageField(tr("Спрайт на карте"),"worldSprite");
+    QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+        try {
+            auto updated=data;
+            updated["name"]=name.text().trimmed().toStdString();
+            if (updated.at("name")=="") throw std::runtime_error("Введите название предмета");
+            updated["description"]=description.text().toStdString();
+            updated["stackLimit"]=stack.value();
+            updated["icon"]=icon->text().trimmed().toStdString();
+            updated["worldSprite"]=worldSprite->text().trimmed().toStdString();
+            updated["tags"]=Json::array();
+            for (const auto& tag:tags.text().split(',')) {
+                const auto trimmed=tag.trimmed();
+                if (!trimmed.isEmpty()) updated["tags"].push_back(trimmed.toStdString());
+            }
+            parseItemAsset(*project_,relative,updated);
+            if (updated!=data) writeJson(file,updated);
+            dialog.accept();
+        } catch (const std::exception& failure) {
+            QMessageBox::warning(&dialog,dialog.windowTitle(),QString::fromUtf8(failure.what()));
+        }
+    });
+    dialog.exec();
 }
 
 void StudioWindow::showAssetInFileBrowser(const fs::path& file) {
@@ -3670,9 +4149,10 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
 }
 
 void StudioWindow::reportError(const char* detail) {
-    statusBar()->showMessage(QString::fromUtf8(detail));
-    if (!project_) QMessageBox::warning(this,tr("C-Novel-Studio"),QString::fromUtf8(detail));
-    console_->appendPlainText(QString::fromUtf8(detail));
+    const auto message=studioDiagnostic(detail);
+    statusBar()->showMessage(message);
+    if (!project_) QMessageBox::warning(this,tr("C-Novel-Studio"),message);
+    console_->appendPlainText(message);
 }
 
 void StudioWindow::closeEvent(QCloseEvent* event) {

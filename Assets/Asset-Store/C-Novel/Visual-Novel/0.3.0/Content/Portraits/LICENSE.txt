@@ -1,0 +1,10 @@
+CC0 1.0 Universal
+
+These stylized portraits were generated for C-Novel Studio using character
+sprites from “Взаперти / Locked” by Redmoon Games as design references.
+The source sprites are available under CC0 1.0 Universal.
+
+To the extent possible under law, this portrait package is dedicated to
+the public domain under CC0 1.0 Universal.
+
+https://creativecommons.org/publicdomain/zero/1.0/

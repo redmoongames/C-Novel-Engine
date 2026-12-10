@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "portraits",
-  "name": "Огонёк в окне · Портреты",
+  "name": "A Light in the Window · Portraits",
   "saveNovel": true,
   "objects": [
     {
@@ -18,8 +18,9 @@
       "id": "portraits-canvas",
       "type": "Interface",
       "name": "Canvas",
-      "editorName": "Портреты по краям",
-      "asset": "Assets/UI/portraits.ui"
+      "editorName": "Side Portraits",
+      "asset": "Assets/UI/portraits.ui",
+      "novelView": { "cast": "Assets/Novels/window.novel-cast.json" }
     }
   ]
 }

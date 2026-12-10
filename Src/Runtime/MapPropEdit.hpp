@@ -6,6 +6,8 @@ namespace cn {
 
 class CombatWorld;
 
+const char* checkMapPropPlacement(const Map2D& map,SDL_FRect footprint,SDL_FPoint player,const CombatWorld* combat=nullptr);
+
 class MapPropEdit {
 public:
     MapPropEdit(const Project& project,Map2D* map,const std::set<std::string,std::less<>>& sceneIds,

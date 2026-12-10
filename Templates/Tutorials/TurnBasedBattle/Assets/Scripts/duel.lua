@@ -1,8 +1,8 @@
 local duel = {}
 
 local function intent(heavy)
-    if heavy then return "Страж готовит тяжёлый выпад." end
-    return "Страж готовит быстрый удар."
+    if heavy then return "The guard prepares a heavy thrust." end
+    return "The guard prepares a quick strike."
 end
 
 function duel:on_start(context)
@@ -12,7 +12,9 @@ function duel:on_start(context)
         hero_hp = context.scene.hero_max_hp,
         guard_hp = context.scene.guard_max_hp,
         intent = intent(self.heavy),
-        report = "Защита ослабляет выпад и усиливает следующий удар.",
+        report = "Guarding softens the thrust and strengthens your next strike.",
+        damage_dealt = 0,
+        damage_taken = 0,
         finished = false
     }}
 end
@@ -37,17 +39,19 @@ function duel:on_event(context, event)
             game = {battle_won = won},
             scene = {
                 hero_hp = hero, guard_hp = enemy, finished = true,
-                report = won and "Вы выиграли дуэль." or "Страж выиграл дуэль."
+                damage_dealt = 0, damage_taken = 0,
+                report = won and "You won the duel." or "The guard won the duel."
             }
         }
     end
 
     self.charged = guarding
     self.heavy = not self.heavy
-    local report = guarding and "Вы прикрылись. Следующий удар усилен."
-        or ("Вы нанесли " .. power .. " урона.")
-    if reply > 0 then report = report .. " Страж нанёс " .. reply .. " урона." end
-    return {scene = {hero_hp = hero, guard_hp = enemy, intent = intent(self.heavy), report = report}}
+    return {scene = {
+        hero_hp = hero, guard_hp = enemy, intent = intent(self.heavy),
+        report = guarding and "You guarded. Your next strike is stronger." or "",
+        damage_dealt = state.guard_hp - enemy, damage_taken = state.hero_hp - hero
+    }}
 end
 
 return duel

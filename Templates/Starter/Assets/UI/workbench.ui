@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="modal" focus="workbench-close">
   <head>
-    <title>Станция крафта</title>
+    <title>Crafting Station</title>
     <style>
       .workbench { position: absolute; top: 12%; left: 21%; width: 58%; max-height: 76%; padding: 18dp;
                    overflow: auto; box-sizing: border-box; background-color: #222830; color: #f0efe6; }
@@ -11,15 +11,15 @@
   </head>
   <body data-model="ui">
     <section class="workbench" data-input="capture">
-      <h1>Рецепты</h1>
+      <h1 data-loc="Recipes">Recipes</h1>
       <button data-for="recipe : recipes" data-attr-data-action="recipe.action" data-attrif-disabled="recipe.disabled">
         {{ recipe.title }} · {{ recipe.text }}
       </button>
       <div data-for="order : craft_queue">
         <span>{{ order.title }} · {{ order.text }}</span>
-        <button data-attr-data-action="order.action">Отменить заказ</button>
+        <button data-attr-data-action="order.action" data-loc="Cancel Order">Cancel Order</button>
       </div>
-      <button id="workbench-close" data-action="close_ui workbench">Закрыть</button>
+      <button id="workbench-close" data-action="close_ui workbench" data-loc="Close">Close</button>
     </section>
   </body>
 </rml>

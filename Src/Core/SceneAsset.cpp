@@ -11,13 +11,13 @@ struct ComponentRule {
 };
 
 constexpr ComponentRule components[]={
-    {"script",false},{"audioSource",false},{"on_interaction",false},
+    {"script",false},{"audioSource",false},{"on_interaction",false},{"novelView",false},
     {"sprite",true},{"animation",true},{"collider",true},{"lightSource",true},
     {"camera",true},{"followObject",true},{"crtScanlines",true},{"player",true},
     {"movement",true},{"wall",true},{"tileLayer",true},{"tile",true},{"smartTile",true},
     {"health",true},{"attack",true},{"navigationAgent",true},{"loot",true},{"spawner",true},
     {"itemPickup",true},{"door",true},{"shadowCaster",true},{"trigger",true},{"interaction2D",true},{"mapItems",true},
-    {"routine",true},{"portable",true},
+    {"routine",true},{"portable",true},{"container",true},{"containerWorld",true},{"itemWorld",true},{"inventoryMagnet",true},{"carry",true},{"resourceNode",true},{"craftStation",true},{"buildZone",true},{"buildDesk",true},
 };
 
 SceneObjectKind parseKind(const Json& value) {
@@ -119,6 +119,7 @@ SceneObjectKind sceneObjectKind(const Json& object,bool worldContext) {
 }
 
 bool componentSupportsObject(std::string_view component,SceneObjectKind kind) {
+    if (component=="novelView") return kind==SceneObjectKind::CanvasObject;
     const auto rule=std::ranges::find(components,component,&ComponentRule::name);
     return rule==std::end(components) || !rule->world || kind==SceneObjectKind::WorldObject || kind==SceneObjectKind::Map2D;
 }

@@ -94,9 +94,10 @@ if(BUILD_TESTING)
   add_executable(cne_qt_studio_tests "${PROJECT_SOURCE_DIR}/Tests/QtStudioTests.cpp")
   target_link_libraries(cne_qt_studio_tests PRIVATE cne_qt_studio_ui Qt6::Test)
   add_dependencies(cne_qt_studio_tests cnovels_player)
-  set_property(TARGET cne_qt_studio_tests APPEND PROPERTY LINK_DEPENDS ${tutorial_files})
+  set_property(TARGET cne_qt_studio_tests APPEND PROPERTY LINK_DEPENDS ${tutorial_files} ${asset_packages})
   add_custom_command(TARGET cne_qt_studio_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${tutorials}" "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Tutorials"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${asset_store}" "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Asset-Store"
     VERBATIM)
   add_test(NAME cne_qt_studio_workflow COMMAND cne_qt_studio_tests
     "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${asset_store}")

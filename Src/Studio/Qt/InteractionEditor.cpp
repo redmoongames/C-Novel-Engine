@@ -1,4 +1,5 @@
 #include "Studio/HierarchyEditing.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/InteractionEditor.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 
@@ -35,7 +36,10 @@ QString title(const Project& project,const std::string& kind) {
     for (const auto& [key,label] : kinds)
         if (key==kind) return QObject::tr(label);
     for (const auto* action:moduleActions(project.data))
-        if (action->id==kind) return QString::fromUtf8(action->label.data(),qsizetype(action->label.size()));
+        if (action->id==kind) {
+            if (kind=="achievement.unlock") return QObject::tr("Выдать достижение");
+            return QString::fromUtf8(action->label.data(),qsizetype(action->label.size()));
+        }
     return string(kind);
 }
 
@@ -77,8 +81,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
     for (const auto& [key,label] : kinds) kind->addItem(QObject::tr(label),QString::fromLatin1(key));
     const auto available=moduleActions(project.data);
     for (const auto* entry:available)
-        kind->addItem(QString::fromUtf8(entry->label.data(),qsizetype(entry->label.size())),
-                      QString::fromUtf8(entry->id.data(),qsizetype(entry->id.size())));
+        kind->addItem(title(project,std::string(entry->id)),QString::fromUtf8(entry->id.data(),qsizetype(entry->id.size())));
     const auto oldKind=action.value("type",std::string{"start_novel"});
     kind->setCurrentIndex(std::max(0,kind->findData(string(oldKind))));
     const auto game=variableDefaults(project.data);
@@ -111,7 +114,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
             collect(collect,source.at("objects"));
             if (id==initialTarget)
                 map->setCurrentIndex(std::max(0,map->findData(string(action.value("map",std::string{})))));
-        } catch (const std::exception& failure) { error->setText(QString::fromUtf8(failure.what())); }
+        } catch (const std::exception& failure) { error->setText(studioDiagnostic(failure.what())); }
     };
     QObject::connect(target,&QComboBox::activated,&dialog,[&]{ refreshMaps(); });
     const auto refresh=[&]{
@@ -267,7 +270,7 @@ std::optional<Json> editAction(QWidget* parent,const Project& project,const Docu
             }
             action=std::move(edited);
             dialog.accept();
-        } catch (const std::exception& failure) { error->setText(QString::fromUtf8(failure.what())); }
+        } catch (const std::exception& failure) { error->setText(studioDiagnostic(failure.what())); }
     });
     refresh();
     if (dialog.exec()!=QDialog::Accepted) return std::nullopt;
@@ -334,7 +337,7 @@ std::optional<Json> editInteraction(QWidget* parent,const Project& project,const
             node[event]=edited;
             readInteraction(project,node,variableDefaults(project.data),variableDefaults(document.data),event);
             dialog.accept();
-        } catch (const std::exception& failure) { error.setText(QString::fromUtf8(failure.what())); }
+        } catch (const std::exception& failure) { error.setText(studioDiagnostic(failure.what())); }
     });
     populate(0);
     if (dialog.exec()!=QDialog::Accepted) return std::nullopt;

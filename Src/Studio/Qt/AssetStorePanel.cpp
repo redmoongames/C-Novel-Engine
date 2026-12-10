@@ -1,4 +1,6 @@
 #include "Studio/Qt/AssetStorePanel.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
+#include "Core/AssetPackage.hpp"
 #include <QCheckBox>
 #include <QDirIterator>
 
@@ -32,6 +34,14 @@ namespace cn::studio::qt {
 namespace {
 QString string(const std::string& text) { return QString::fromStdString(text); }
 QString pathString(const fs::path& path) { return QString::fromStdU16String(path.u16string()); }
+
+bool isSteamPackage(const AssetPackage& package) {
+    return package.publisher=="C-Novel" && package.id=="Steam-Publishing";
+}
+
+bool isAchievementsPackage(const AssetPackage& package) {
+    return package.publisher==achievementsPackage.publisher && package.id==achievementsPackage.package;
+}
 
 bool hasContentFiles(const AssetPackage& entry,const QStringList& patterns) {
     QDirIterator paths(pathString(entry.directory/"Content"),patterns,QDir::Files|QDir::NoSymLinks,
@@ -139,8 +149,17 @@ AssetStorePanel::AssetStorePanel(fs::path bundled,fs::path local,QWidget* parent
     import_=new QPushButton(tr("Импортировать в проект"),info);
     import_->setObjectName("assetStoreImport");
     reveal_=new QPushButton(tr("Показать в ассетах"),info);
+    createNovel_=new QPushButton(tr("Создать новеллу"),info);
+    createNovel_->setObjectName("assetStoreCreateNovel");
+    configureSteam_=new QPushButton(tr("Настроить Steam"),info);
+    configureSteam_->setObjectName("assetStoreConfigureSteam");
+    configureAchievements_=new QPushButton(tr("Настроить достижения"),info);
+    configureAchievements_->setObjectName("assetStoreConfigureAchievements");
     buttons->addWidget(import_);
     buttons->addWidget(reveal_);
+    buttons->addWidget(createNovel_);
+    buttons->addWidget(configureSteam_);
+    buttons->addWidget(configureAchievements_);
     buttons->addStretch();
     body->addLayout(buttons);
     body->addStretch();
@@ -165,6 +184,9 @@ AssetStorePanel::AssetStorePanel(fs::path bundled,fs::path local,QWidget* parent
     connect(library,&QPushButton::clicked,this,&AssetStorePanel::openPackageFolder);
     connect(entries_,&QListWidget::currentRowChanged,this,[this]{ showSelection(); });
     connect(import_,&QPushButton::clicked,this,[this]{ importSelected(); });
+    connect(createNovel_,&QPushButton::clicked,this,&AssetStorePanel::createSelectedNovel);
+    connect(configureSteam_,&QPushButton::clicked,this,&AssetStorePanel::configureSelectedSteam);
+    connect(configureAchievements_,&QPushButton::clicked,this,&AssetStorePanel::configureSelectedAchievements);
     connect(reveal_,&QPushButton::clicked,this,[this]{
         const int row=entries_->currentRow();
         if (row>=0 && revealInProject) revealInProject(catalog_.packages.at(row).projectFolder());
@@ -228,7 +250,11 @@ void AssetStorePanel::refresh() {
 
 void AssetStorePanel::showSelection() {
     import_->setEnabled(false);
+    import_->setText(tr("Импортировать в проект"));
     reveal_->setEnabled(false);
+    createNovel_->hide();
+    configureSteam_->hide();
+    configureAchievements_->hide();
     const int row=entries_->currentRow();
     if (row<0) {
         title_->setText(fontsOnly_->isChecked()?tr("Пакеты со шрифтами не найдены"):
@@ -253,29 +279,73 @@ void AssetStorePanel::showSelection() {
         return;
     }
     try {
+        import_->setText(tr("Импортировать в проект"));
         switch (packageState(*project_,package)) {
         case PackageState::Available:
             status_->setText(tr("Папка проекта · %1").arg(string(package.projectFolder())));
             import_->setEnabled(true);
             break;
+        case PackageState::UpdateAvailable:
+            import_->setText(tr("Обновить пакет"));
+            import_->setEnabled(true);
+            [[fallthrough]];
         case PackageState::Imported:
-            status_->setText(tr("Импортирован в текущий проект"));
+            status_->setText(import_->isEnabled()?tr("Обновление добавит новые файлы и сохранит существующие."):
+                                                  tr("Импортирован в текущий проект"));
             reveal_->setEnabled(true);
+            createNovel_->setVisible(onCreateNovel && package.publisher==visualNovelPackage.publisher &&
+                                     package.id==visualNovelPackage.package);
+            configureSteam_->setVisible(onConfigureSteam && isSteamPackage(package));
+            configureAchievements_->setVisible(onConfigureAchievements && isAchievementsPackage(package));
             break;
         case PackageState::Conflict:
             status_->setText(tr("Папка уже занята другой версией или файлами проекта."));
             break;
         }
-    } catch (const std::exception& failure) { status_->setText(QString::fromUtf8(failure.what())); }
+    } catch (const std::exception& failure) { status_->setText(studioDiagnostic(failure.what())); }
 }
 
 void AssetStorePanel::importSelected() {
     const int row=entries_->currentRow();
     if (!project_ || row<0) return;
     try {
-        if (importAssetPackage(*project_,catalog_.packages.at(row)) && onImported) onImported();
+        const auto& package=catalog_.packages.at(row);
+        const bool changed=onInstall?onInstall(package):importAssetPackage(*project_,package);
+        if (changed && onImported) onImported();
         showSelection();
-    } catch (const std::exception& failure) { status_->setText(QString::fromUtf8(failure.what())); }
+    } catch (const std::exception& failure) { status_->setText(studioDiagnostic(failure.what())); }
+}
+
+void AssetStorePanel::createSelectedNovel() {
+    const int row=entries_->currentRow();
+    if (!project_ || !onCreateNovel || row<0) return;
+    const auto& package=catalog_.packages.at(row);
+    try {
+        const auto state=packageState(*project_,package);
+        if (package.publisher==visualNovelPackage.publisher && package.id==visualNovelPackage.package &&
+            (state==PackageState::Imported || state==PackageState::UpdateAvailable)) onCreateNovel();
+    } catch (const std::exception& failure) { status_->setText(studioDiagnostic(failure.what())); }
+}
+
+void AssetStorePanel::configureSelectedSteam() {
+    const int row=entries_->currentRow();
+    if (!project_ || !onConfigureSteam || row<0) return;
+    const auto& package=catalog_.packages.at(row);
+    try {
+        const auto state=packageState(*project_,package);
+        if (isSteamPackage(package) && (state==PackageState::Imported || state==PackageState::UpdateAvailable)) onConfigureSteam();
+    } catch (const std::exception& failure) { status_->setText(studioDiagnostic(failure.what())); }
+}
+
+void AssetStorePanel::configureSelectedAchievements() {
+    const int row=entries_->currentRow();
+    if (!project_ || !onConfigureAchievements || row<0) return;
+    const auto& package=catalog_.packages.at(row);
+    try {
+        const auto state=packageState(*project_,package);
+        if (isAchievementsPackage(package) && (state==PackageState::Imported || state==PackageState::UpdateAvailable))
+            onConfigureAchievements();
+    } catch (const std::exception& failure) { status_->setText(studioDiagnostic(failure.what())); }
 }
 
 void AssetStorePanel::openPackageFolder() {
@@ -284,7 +354,7 @@ void AssetStorePanel::openPackageFolder() {
         fs::create_directories(local_);
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(pathString(local_))))
             status_->setText(tr("Не удалось открыть папку пакетов"));
-    } catch (const std::exception& failure) { status_->setText(QString::fromUtf8(failure.what())); }
+    } catch (const std::exception& failure) { status_->setText(studioDiagnostic(failure.what())); }
 }
 
 #ifdef Q_OS_MACOS
@@ -321,6 +391,10 @@ void AssetStorePanel::presentWebStore(const QString& notice,const QString& messa
                     state="imported";
                     status=tr("Импортирован в текущий проект");
                     break;
+                case PackageState::UpdateAvailable:
+                    state="update";
+                    status=tr("Обновление добавит новые файлы и сохранит существующие.");
+                    break;
                 case PackageState::Conflict:
                     state="conflict";
                     status=tr("Папка уже занята другой версией или файлами проекта.");
@@ -328,7 +402,7 @@ void AssetStorePanel::presentWebStore(const QString& notice,const QString& messa
                 }
             } catch (const std::exception& failure) {
                 state="error";
-                status=QString::fromUtf8(failure.what());
+                status=studioDiagnostic(failure.what());
             }
         }
         packages.append(QJsonObject{
@@ -336,6 +410,9 @@ void AssetStorePanel::presentWebStore(const QString& notice,const QString& messa
             {"description",string(package.description)},{"version",string(package.version)},{"license",string(package.license)},
             {"count",static_cast<qint64>(package.itemCount)},{"bundled",package.bundled},
             {"tiles",hasContentFiles(package,{"*.tsj"})},{"fonts",hasContentFiles(package,{"*.ttf","*.otf"})},
+            {"novel",package.publisher==visualNovelPackage.publisher && package.id==visualNovelPackage.package},
+            {"steam",isSteamPackage(package)},
+            {"achievements",isAchievementsPackage(package)},
             {"state",state},{"status",status},{"preview",thumbnail(package.preview)}
         });
     }
@@ -370,14 +447,17 @@ void AssetStorePanel::handleWebAction(const QString& action,const QString& key) 
         webStore_->present({{"details",packageDetails(*found)}});
         return;
     }
-    if (!project_ || (action!="import" && action!="reveal")) return;
+    if (!project_ || (action!="import" && action!="reveal" && action!="create-novel" &&
+                      action!="configure-steam" && action!="configure-achievements")) return;
     entries_->setCurrentRow(static_cast<int>(found-catalog_.packages.begin()));
     if (action=="import" && import_->isEnabled()) {
         importSelected();
         presentWebStore({},key,status_->text());
     } else if (action=="reveal" && reveal_->isEnabled()) {
         reveal_->click();
-    }
+    } else if (action=="create-novel") createSelectedNovel();
+    else if (action=="configure-steam") configureSelectedSteam();
+    else if (action=="configure-achievements") configureSelectedAchievements();
 }
 #endif
 

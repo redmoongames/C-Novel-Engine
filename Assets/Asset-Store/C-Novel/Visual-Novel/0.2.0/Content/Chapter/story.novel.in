@@ -1,0 +1,32 @@
+# Объявления связывают имена персонажей и картинок с тем, что видит игрок.
+character mira "Мира"
+character nika "Ника"
+image room "@package@/Art/room.png"
+image mira_waiting "@package@/Art/mira.png"
+image nika_waiting "@package@/Art/nika.png"
+image nika_surprised "@package@/Art/nika-surprised.png"
+
+# Сцена startup запускает сценарий с этой метки.
+label start:
+    scene room
+    show mira mira_waiting at left
+    show nika nika_waiting at right
+    "Последний автобус ушёл, и улица за окном опустела."
+    nika "Домой? Или посидим ещё немного?"
+
+    menu:
+        "Оставим свет. Посидим ещё.":
+            set game.@light_flag@ = true
+        "Погасим лампу. Уже пора.":
+            set game.@light_flag@ = false
+
+    if game.@light_flag@:
+        mira "Подожди. Кажется, я наконец вспомнила, чем кончилась та история."
+        "Мы остались у окна, пока не начал падать снег."
+    else:
+        pose nika nika_surprised
+        animate nika hop
+        nika "Пойдём. Расскажешь мне по дороге."
+        "На лестнице мы услышали, как за дверью впервые за вечер стих дождь."
+
+    load_scene "@ending@"

@@ -1,0 +1,21 @@
+set(steam_redist "${CNE_STEAM_SDK}/redistributable_bin")
+add_library(cne_steamworks SHARED IMPORTED)
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  set(steam_library "${steam_redist}/win64/steam_api64.dll")
+  set(steam_import_library "${steam_redist}/win64/steam_api64.lib")
+  set_target_properties(cne_steamworks PROPERTIES IMPORTED_IMPLIB "${steam_import_library}")
+elseif(APPLE)
+  set(steam_library "${steam_redist}/osx/libsteam_api.dylib")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+  set(steam_library "${steam_redist}/linux64/libsteam_api.so")
+  set_target_properties(cne_steamworks PROPERTIES IMPORTED_NO_SONAME TRUE)
+else()
+  message(FATAL_ERROR "Steam export supports Windows x64, macOS and Linux x86_64")
+endif()
+if(NOT EXISTS "${CNE_STEAM_SDK}/public/steam/steam_api.h" OR NOT EXISTS "${steam_library}"
+   OR (WIN32 AND NOT EXISTS "${steam_import_library}"))
+  message(FATAL_ERROR "CNE_STEAM_SDK must point to the unpacked Steamworks SDK directory containing public/ and redistributable_bin/")
+endif()
+set_target_properties(cne_steamworks PROPERTIES
+  IMPORTED_LOCATION "${steam_library}"
+  INTERFACE_INCLUDE_DIRECTORIES "${CNE_STEAM_SDK}/public")

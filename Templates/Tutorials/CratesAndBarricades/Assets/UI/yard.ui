@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="overlay">
   <head>
-    <title>Учебный двор</title>
+    <title>Training Yard</title>
     <style>
       body { width: 100%; height: 100%; margin: 0; color: #eef4ed; }
       .title { position: absolute; top: 3%; left: 3%; padding: 6dp 10dp; background-color: #15252f; }
@@ -13,14 +13,14 @@
     </style>
   </head>
   <body data-model="ui">
-    <div class="title"><h1>Учебный двор</h1>Движение · WASD или стрелки</div>
+    <div class="title"><h1 data-loc="Training Yard">Training Yard</h1><span data-loc="Move · WASD or arrow keys">Move · WASD or arrow keys</span></div>
     <div class="yard">
       <div class="actions">
-        <button id="push-crate" data-action="script_event yard-controller push" data-key="1">Толкнуть ящик [1]</button>
-        <button id="build-barricade" data-action="script_event yard-controller build" data-key="2">Поставить баррикаду [2]</button>
-        <button id="pause" data-action="pause.open">Пауза [Esc]</button>
+        <button id="push-crate" data-action="script_event yard-controller push" data-key="1" data-loc="Push Crate [1]">Push Crate [1]</button>
+        <button id="build-barricade" data-action="script_event yard-controller build" data-key="2" data-loc="Place Barricade [2]">Place Barricade [2]</button>
+        <button id="pause" data-action="pause.open" data-loc="Pause [Esc]">Pause [Esc]</button>
       </div>
-      <p class="notice">{{ scene_vars.notice }}</p>
+      <p class="notice">{{ scene_vars.notice | loc }}</p>
     </div>
   </body>
 </rml>

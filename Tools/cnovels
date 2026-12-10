@@ -990,10 +990,10 @@ def package_ui_fonts(resources):
     copy_tree(fonts/"UI", resources/"Fonts/UI")
 
 
-def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False):
+def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False, steam_sdk=""):
     args = ["cmake","-S",ENGINE,"-B",build_dir,"-G","Ninja",f"-DCMAKE_BUILD_TYPE={config}",
             f"-DCNE_LOCKED_PROJECT={locked_project}",f"-DCNE_ENTRY={entry}",
-            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}"]
+            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}",f"-DCNE_STEAM_SDK={steam_sdk}"]
     if arch and NATIVE == "macos":
         args += [f"-DCMAKE_OSX_ARCHITECTURES={arch}"]
     run(args,log)
@@ -1114,6 +1114,14 @@ def build_project(args):
     startup = manifest["startup"]
     managed = not locked and "source" not in startup
     installed = bundled_player()
+    steam_sdk = args.steam_sdk.expanduser().resolve() if args.steam_sdk else ""
+    steam_app = None
+    if steam_sdk:
+        steam_app, _ = steam_tooling().release_settings(root,manifest)
+        if installed is not None or not managed or args.config != "Release":
+            raise ValueError("Build with the Steamworks SDK from the engine checkout using a standard Release project")
+        if not (steam_sdk/"public/steam/steam_api.h").is_file():
+            raise ValueError(f"Steamworks SDK is missing public/steam/steam_api.h: {steam_sdk}")
     if installed is not None and (not managed or args.config != "Release" or args.build_dir):
         raise ValueError("The Studio exporter supports standard projects in Release. Use Tools/cnovels from the engine checkout for native builds or custom build profiles.")
     if not managed:
@@ -1128,8 +1136,10 @@ def build_project(args):
     arch = args.arch or default_arch
     if arch != default_arch:
         raise ValueError(f"This profile uses the installed native toolchain ({default_arch}). Configure architecture-specific dependencies first.")
-    build_dir = Path(args.build_dir).resolve() if args.build_dir else root/"Output"/"Build"/f"CNE-{args.platform}-{arch}-{args.config}"
-    out = Path(args.output).resolve() if args.output else root/"Output"/"Dist"/args.platform
+    profile = "Steam" if steam_sdk else "CNE"
+    build_dir = Path(args.build_dir).resolve() if args.build_dir else root/"Output"/"Build"/f"{profile}-{args.platform}-{arch}-{args.config}"
+    dist = root/"Output"/"Dist"
+    out = Path(args.output).resolve() if args.output else (dist/"Steam" if steam_sdk else dist)/args.platform
     out.mkdir(parents=True,exist_ok=True)
     state = root/".cnovels"/"build.json"
     log = root/".cnovels"/"build.log"
@@ -1156,7 +1166,7 @@ def build_project(args):
         if installed is None:
             status("configure")
             entry = within(root,startup["source"]) if not locked and "source" in startup else ""
-            configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch)
+            configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch,steam_sdk=steam_sdk)
         with tempfile.TemporaryDirectory(prefix="cn-project-") as input_folder:
             snapshot = None
             if managed:
@@ -1202,6 +1212,12 @@ def build_project(args):
                     resources.mkdir()
                     shutil.copy2(project_file,resources/"project.cnproj")
                     copy_tree(root/"Assets",resources/"Assets")
+                if steam_sdk:
+                    steam = steam_tooling()
+                    staged_app, _ = steam.release_settings(resources,read(resources/"project.cnproj"))
+                    if staged_app != steam_app:
+                        raise ValueError("Steam App ID changed during export. Retry the build.")
+                    write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch))
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
                 if not locked:
@@ -1227,20 +1243,27 @@ def build_project(args):
                     (staged_game/"Contents"/"Info.plist").write_bytes(plistlib.dumps(info))
                     if installed is None:
                         mac_libraries(staged_game,[(binary,executable)],log)
+                        if steam_sdk and not (staged_game/"Contents"/"Frameworks"/"libsteam_api.dylib").is_file():
+                            raise ValueError("The macOS game bundle is missing the Steamworks library")
                     else:
                         copy_tree(installed.parent.parent/"Frameworks", staged_game/"Contents"/"Frameworks")
                         sign_mac_bundle(staged_game, log)
                 elif NATIVE == "windows":
                     for library in build_dir.glob("**/*.dll"):
-                        shutil.copy2(library,staged_game/library.name)
+                        if not managed or library.name.lower() not in {"steam_api.dll", "steam_api64.dll"}:
+                            shutil.copy2(library,staged_game/library.name)
+                    if steam_sdk:
+                        shutil.copy2(binary.with_name("steam_api64.dll"),staged_game/"steam_api64.dll")
                 else:
                     for line in subprocess.check_output(["ldd",binary],text=True).splitlines():
                         fields=line.split()
                         if len(fields)>2 and fields[1]=="=>" and fields[0].startswith(("libSDL","libfreetype","libharfbuzz")):
                             lib=Path(fields[2])
                             if lib.is_file(): shutil.copy2(lib,staged_game/lib.name)
+                    if steam_sdk:
+                        shutil.copy2(binary.with_name("libsteam_api.so"),staged_game/"libsteam_api.so")
                     if any(staged_game.glob("*.so*")):
-                        launcher = staged_game/"run"
+                        launcher = staged_game/("launch-game" if name=="run" else "run")
                         launcher.write_text('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\nexport LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec "./'+name+'" "$@"\n',encoding="utf-8")
                         launcher.chmod(0o755)
                 if managed:
@@ -1267,6 +1290,8 @@ def build_project(args):
         if managed:
             packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
                             playerProfile="bundled-release" if installed is not None else "source")
+        if steam_sdk:
+            packages["steamAppId"]=steam_app
         if smoke is not None:
             packages["smoke"] = smoke
         if editor_artifact:
@@ -1367,6 +1392,7 @@ def studio(args):
             shutil.copy2(Path(__file__).resolve().with_name("unity_sprites.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("grid_migration.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("unity_scene.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("steam_release.py"), tools)
             shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
@@ -1793,6 +1819,12 @@ class CommandParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def steam_tooling():
+    sys.dont_write_bytecode=True
+    import steam_release
+    return steam_release
+
+
 def main():
     parser=CommandParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
@@ -1846,6 +1878,13 @@ def main():
     build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
     build.add_argument("--arch")
     build.add_argument("--version")
+    build.add_argument("--steam-sdk",type=Path,help="link a local Steamworks SDK for this Release build")
+    steam=commands.add_parser("steam",help="prepare SteamPipe and Steam Auto-Cloud configuration")
+    steam.add_argument("project")
+    steam.add_argument("--artifact",action="append",default=[],metavar="PLATFORM=PATH",
+                       help="directory or .app returned by build; repeat for each depot")
+    steam.add_argument("--output",type=Path)
+    steam.add_argument("--preview",action="store_true",help="generate a SteamPipe preview build that skips upload")
     live=commands.choices["agent"]
     live.add_argument("action",choices=agent_protocol()["commands"])
     live.add_argument("--studio",choices=["qt"],help=argparse.SUPPRESS)
@@ -1879,6 +1918,8 @@ def main():
     if args.command=="migrate-maps": return migrate_maps(args)
     if args.command=="migrate-scene-model": return migrate_scene_model(args)
     root,manifest=project(args.project)
+    if args.command=="steam":
+        return steam_tooling().prepare(args,root,manifest,write)
     if args.command=="migrate-grid":
         sys.dont_write_bytecode=True
         from grid_migration import migrate_grid

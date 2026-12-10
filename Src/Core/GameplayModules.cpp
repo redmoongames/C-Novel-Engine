@@ -1,6 +1,7 @@
 #include "Core/GameplayModules.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <span>
 #include <stdexcept>
 
@@ -22,16 +23,20 @@ const Json& enabledModules(const Json& manifest) {
     return *modules;
 }
 
-std::vector<std::pair<std::string,std::string>> questTargets(const Json& config) {
+std::vector<std::pair<std::string,std::string>> namedTargets(const Json& config,std::string_view field) {
     std::vector<std::pair<std::string,std::string>> targets;
-    const auto quests=config.find("quests");
-    if (quests==config.end() || !quests->is_object()) return targets;
-    for (const auto& [id,quest]:quests->items()) {
-        if (!quest.is_object()) continue;
-        const auto title=quest.find("title");
-        targets.emplace_back(id,title!=quest.end() && title->is_string()?title->get<std::string>():id);
+    const auto entries=config.find(field);
+    if (entries==config.end() || !entries->is_object()) return targets;
+    for (const auto& [id,entry]:entries->items()) {
+        if (!entry.is_object()) continue;
+        const auto title=entry.find("title");
+        targets.emplace_back(id,title!=entry.end() && title->is_string()?title->get<std::string>():id);
     }
     return targets;
+}
+
+std::vector<std::pair<std::string,std::string>> questTargets(const Json& config) {
+    return namedTargets(config,"quests");
 }
 
 InteractionAction completeQuest(const Json& config,std::string_view id) {
@@ -57,8 +62,38 @@ void validateQuests(const Json& config,const Json& variables) {
     }
 }
 
+std::vector<std::pair<std::string,std::string>> achievementTargets(const Json& config) {
+    return namedTargets(config,"entries");
+}
+
+InteractionAction unlockAchievement(const Json& config,std::string_view id) {
+    const auto& entries=config.at("entries");
+    const auto entry=entries.find(id);
+    if (id.empty() || entry==entries.end()) throw std::runtime_error("Unknown achievement: "+std::string(id));
+    InteractionAction action{};
+    action.kind=InteractionAction::Kind::SetVariable;
+    action.variable=readVariableRef({{"scope","game"},{"name",entry->at("variable")}});
+    action.value=true;
+    return action;
+}
+
+void validateAchievements(const Json& config,const Json& variables) {
+    const auto& entries=config.at("entries");
+    if (!entries.is_object()) throw std::runtime_error("Achievement entries must be an object");
+    for (const auto& [id,entry]:entries.items()) {
+        if (id.empty() || id.find_first_of(" \t\r\n")!=std::string::npos || !entry.is_object() ||
+            (entry.contains("title") && !entry.at("title").is_string()))
+            throw std::runtime_error("Invalid achievement: "+id);
+        const auto action=unlockAchievement(config,id);
+        if (!variable(action.variable,variables,Json::object()).is_boolean())
+            throw std::runtime_error("Achievement "+id+" needs a boolean game variable");
+    }
+}
+
 constexpr ModuleActionDescriptor questActions[]={{"quest.complete","Complete quest",questTargets,completeQuest}};
-constexpr GameplayModuleDescriptor modules[]={{"questLog",1,questActions,validateQuests}};
+constexpr ModuleActionDescriptor achievementActions[]={{"achievement.unlock","Unlock achievement",achievementTargets,unlockAchievement}};
+constexpr GameplayModuleDescriptor achievementModule{"achievements",1,achievementActions,validateAchievements};
+constexpr GameplayModuleDescriptor modules[]={{"questLog",1,questActions,validateQuests},achievementModule};
 
 bool supportedConfig(const Json& config,const GameplayModuleDescriptor& module) {
     const auto version=config.find("version");
@@ -82,6 +117,45 @@ std::pair<const GameplayModuleDescriptor*,const ModuleActionDescriptor*> findAct
     return {};
 }
 
+}
+
+std::optional<std::uint32_t> steamAppId(const Json& manifest) {
+    const auto steam=manifest.find("steam");
+    if (steam==manifest.end()) return std::nullopt;
+    if (!steam->is_object()) throw std::runtime_error("Steam settings must be an object");
+    const auto& id=steam->at("appId");
+    if (!id.is_number_integer() || id<1 || id>std::numeric_limits<std::uint32_t>::max())
+        throw std::runtime_error("Steam App ID must be a positive 32-bit integer");
+    return id.get<std::uint32_t>();
+}
+
+Json steamAchievementMappings(const Json& manifest) {
+    const auto steam=manifest.find("steam");
+    if (steam!=manifest.end() && steam->contains("achievements")) return steam->at("achievements");
+    auto mappings=Json::object();
+    if (!enabledModules(manifest).contains(achievementModule.id)) return mappings;
+    const auto& config=moduleConfig(manifest,achievementModule);
+    for (const auto& [id,entry]:config.at("entries").items())
+        if (entry.contains("steam")) mappings[id]=entry.at("steam");
+    return mappings;
+}
+
+std::vector<SteamAchievementBinding> steamAchievementBindings(const Json& manifest) {
+    const auto mappings=steamAchievementMappings(manifest);
+    if (!mappings.is_object()) throw std::runtime_error("Steam achievement mappings must be an object");
+    std::vector<SteamAchievementBinding> bindings;
+    if (mappings.empty()) return bindings;
+    const auto& entries=moduleConfig(manifest,achievementModule).at("entries");
+    std::set<std::string> names;
+    for (const auto& [id,value]:mappings.items()) {
+        const auto entry=entries.find(id);
+        if (entry==entries.end()) throw std::runtime_error("Steam mapping refers to an unknown achievement: "+id);
+        const auto name=value.get<std::string>();
+        if (name.empty() || name.find('\0')!=std::string::npos || !names.insert(name).second)
+            throw std::runtime_error("Achievement "+id+" needs a unique Steam API Name");
+        bindings.push_back({entry->at("variable"),name});
+    }
+    return bindings;
 }
 
 void validateGameplayModules(const Json& manifest) {

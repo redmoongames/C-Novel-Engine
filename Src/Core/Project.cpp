@@ -1,10 +1,14 @@
 #include "Core/Combat.hpp"
 #include "Core/Inventory.hpp"
 #include "Core/ItemContainers.hpp"
+#include "Core/Production.hpp"
+#include "Core/Construction.hpp"
 #include "Core/GameClock.hpp"
 #include "Core/Crafting.hpp"
 #include "Core/QuestBook.hpp"
 #include "Core/Project.hpp"
+#include "Core/AssetPackage.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/GameScreen.hpp"
 #include "Core/SceneAsset.hpp"
 #include "Core/Gameplay.hpp"
@@ -62,7 +66,7 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
 
 void validateCanvasTarget(const Project& project,const Json& roots,const std::string& id,const GameScreen* screen) {
     const auto* target=findNode(roots,id);
-    if (!target || sceneObjectType(*target)!="Interface" || !target->value("enabled",true))
+    if (!target || sceneObjectType(*target)!="Interface" || target->contains("novelView") || !target->value("enabled",true))
         throw std::runtime_error("Unavailable scene Canvas "+id);
     const auto file=project.asset(target->at("asset"));
     if (file.extension()!=".ui" || uiDocument(file,UiRole::Rpg).version!=2)
@@ -167,8 +171,14 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
             if (document.version!=2) throw std::runtime_error(id+" requires a version 2 .ui asset for Canvas settings");
             applyCanvasSettings(document,canvas);
         }
+        if (node.contains("novelView")) {
+            readNovelView(project,node);
+            textNovelView(project.asset(node.at("asset")));
+        }
         bool textNovel=false;
         if (type=="VisualNovel") {
+            if (node.value("packageComponent",std::string{})==visualNovelPackage.component)
+                requireAssetComponent(project,visualNovelPackage);
             const auto mode=novelMode(node.value("mode",std::string{"modal"}));
             const auto asset=node.value("asset",std::string{});
             if (!asset.empty()) {
@@ -254,7 +264,10 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
             }
         }
         if (node.at("type")=="Object" && node.contains("sprite")) {
-            const auto file=node.at("sprite").value("asset",std::string{});
+            const auto& sprite=node.at("sprite");
+            if (spriteAnchorAtPosition(sprite) && (type=="Player" || node.contains("health")))
+                throw std::runtime_error(id+" sprite anchor mode is for map objects");
+            const auto file=sprite.value("asset",std::string{});
             if (!file.empty() && !fs::is_regular_file(project.asset(file)))
                 throw std::runtime_error(id + " references missing Sprite asset");
         }
@@ -262,6 +275,9 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
         if (node.contains("animation")) readSpriteAnimation(project,node);
         validateCombatComponents(project,node);
         if (node.contains("itemPickup")) readItemPickup(node,items);
+        if (!inMap && (node.contains("itemWorld") || node.contains("inventoryMagnet") || node.contains("carry") ||
+                       node.contains("resourceNode") || node.contains("craftStation") || node.contains("buildZone") || node.contains("buildDesk")))
+            throw std::runtime_error(id+" requires a map for its world gameplay component");
         if (node.contains("spawner")) {
             const auto prefab=node.at("spawner").value("asset",std::string{});
             if (!prefab.empty()) combatPrefab(project,prefab);
@@ -772,7 +788,7 @@ int tileLayerOrder(const Json& settings) {
     const auto order=settings.find("orderInLayers");
     if (order==settings.end()) return settings.value("foreground",false)?1:0;
     if (!order->is_number_integer() || order->get<double>() < -maxTileLayerOrder || order->get<double>() > maxTileLayerOrder)
-        throw std::runtime_error("Order In Layers должен быть целым числом от -100000 до 100000");
+        throw std::runtime_error("Order In Layers must be an integer from -100000 to 100000");
     return order->get<int>();
 }
 
@@ -1070,17 +1086,20 @@ Json Project::validate() const {
         if (paths.size()>1)
             issues.push_back({{"code","asset.duplicate_id"},{"severity","error"},{"path",paths.front()},
                               {"related",paths},{"message","Ambiguous Map 2D asset ID: "+id}});
+    std::optional<ContainerCatalog> containers;
+    std::optional<CraftingCatalog> crafting;
     try {
         validateGameplayModules(data);
-        const auto containers=readContainerCatalog(*this);
-        readCraftingCatalog(data,containers);
-        readQuestCatalog(data,containers);
+        containers=readContainerCatalog(*this);
+        crafting=readCraftingCatalog(data,*containers);
+        readQuestCatalog(data,*containers);
         (void)GameClock(data);
     } catch (const std::exception& error) {
         issues.push_back({{"code","module.invalid"},{"severity","error"},{"path",manifest.filename().generic_string()},
                           {"field","modules"},{"message",error.what()}});
     }
     try {
+        if (steamAppId(data)) (void)steamAchievementBindings(data);
         readAudioBusGains(data);
         readMusicDucking(data);
         const auto& startup = data.at("startup");
@@ -1124,6 +1143,37 @@ Json Project::validate() const {
             const auto scene = readScene(id);
             if (scene.contains("hudSafeArea")) hudInsets(scene.at("hudSafeArea"));
             if (scene.at("id") != id) throw std::runtime_error("Mismatched scene ID");
+            if (containers) addSceneContainers(*this,scene,*containers);
+            if (containers && crafting) {
+                const auto game=variableDefaults(data);
+                const auto production=[&](auto& self,const Json& nodes)->void {
+                    for (const auto& node:nodes) {
+                        try {
+                            validateProductionComponents(node,*containers,*crafting,game);
+                            if (node.contains("buildZone") || node.contains("buildDesk"))
+                                requireConstructionPackage(*this);
+                            if (node.contains("buildZone")) {
+                                const auto zone=readBuildZone(node,*containers);
+                                for (const auto& path:zone.blueprints)
+                                    validateZoneBlueprint(zone,readBlueprint(*this,path,*containers,*crafting));
+                            }
+                            if (node.contains("buildDesk")) {
+                                const auto desk=readBuildDesk(node);
+                                const auto* zone=findNode(scene.at("objects"),desk.zone);
+                                const auto& object=node.at("id").get_ref<const std::string&>();
+                                if (!zone || !zone->contains("buildZone") ||
+                                    sceneOwner(scene.at("objects"),object)!=sceneOwner(scene.at("objects"),desk.zone))
+                                    throw std::runtime_error("Build Desk needs a Build Zone on the same map: "+desk.zone);
+                            }
+                        }
+                        catch (const std::exception& error) {
+                            throw std::runtime_error(node.value("id",std::string{})+": "+error.what());
+                        }
+                        if (node.contains("children")) self(self,node.at("children"));
+                    }
+                };
+                production(production,scene.at("objects"));
+            }
             validateSceneMusic(*this,readSceneMusic(scene));
             const auto weather=readWeather(scene);
             if (!weather.phases.empty()) {

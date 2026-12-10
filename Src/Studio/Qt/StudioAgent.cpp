@@ -503,7 +503,7 @@ Json StudioWindow::agentProjectRequest(const std::string& action,const Json& req
     }
     const auto extension=path.extension();
     if (extension!=".novel" && extension!=".lua" && extension!=".ui" && extension!=".rml" &&
-        extension!=".rcss" && extension!=".prefab")
+        extension!=".rcss" && extension!=".prefab" && extension!=".blueprint")
         throw std::runtime_error("Choose an editable text asset");
     const auto disk=readText(path);
     const auto opened=assetEditors_.find(tab);

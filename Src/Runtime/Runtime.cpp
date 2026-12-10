@@ -4,12 +4,17 @@
 #include "Runtime/CombatWorld.hpp"
 #include "Runtime/LuaGameplay.hpp"
 #include "Runtime/MapPropEdit.hpp"
+#include "Runtime/SteamAchievements.hpp"
 #include "Runtime/World2D.hpp"
 #include "World/Navigation.hpp"
+#include "Core/AssetPackage.hpp"
+#include "Runtime/Construction.hpp"
+#include "World/WorldItems.hpp"
 #include "Core/FrameProfile.hpp"
 #include "Core/GameScreen.hpp"
 #include "Core/Gameplay.hpp"
 #include "Core/GameplayModules.hpp"
+#include "Core/Production.hpp"
 #include "Core/Project.hpp"
 #include "Core/Interface.hpp"
 #include "Core/Novel.hpp"
@@ -29,6 +34,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <variant>
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -260,6 +266,7 @@ struct Novel {
     std::optional<cn::NovelProgram> program;
     SDL_FRect box{14,168,452,89};
     std::optional<cn::UiDocument> ui;
+    std::optional<cn::NovelCast> cast;
 };
 
 std::vector<Element> rml(std::vector<cn::InterfaceElement> elements) {
@@ -338,6 +345,14 @@ struct SceneInstance : CameraView {
     cn::Map2D* map() { return world?&world->map:nullptr; }
     const cn::Map2D* map() const { return world?&world->map:nullptr; }
     cn::CombatWorld* combat() const { return world?world->combat.get():nullptr; }
+    std::string playerContainer;
+    cn::WorldItems::Items authoredItems;
+    std::vector<cn::WorldMagnet> magnets;
+    std::optional<cn::CarryDefinition> carry;
+    struct Spill { std::string object,container; int layer; };
+    std::vector<Spill> spillContainers;
+    std::map<std::string,cn::BuildZone,std::less<>> buildZones;
+    std::map<std::string,cn::Blueprint,std::less<>> blueprints;
     struct Trigger {
         std::string id, label;
         SDL_FRect bounds;
@@ -347,8 +362,12 @@ struct SceneInstance : CameraView {
         float reach = 20.f;
         std::optional<cn::VariableRef> require;
         Json conditions;
+        std::string container;
+        bool acceptCarry=false;
+        std::variant<std::monostate,cn::ResourceNode,cn::CraftStationPoint,cn::BuildDesk> production;
+        int layer=0;
     };
-    std::map<std::string,Json> visibility;
+    std::map<std::string,Json,std::less<>> visibility;
     std::map<std::string,std::set<std::string,std::less<>>,std::less<>> stateChoices;
     std::map<std::string,cn::VariableRef,std::less<>> stateVariables;
     Json objectStates=Json::object();
@@ -419,10 +438,8 @@ void moveNpc(SceneInstance& level,const std::string& id,SceneInstance::Npc& npc,
         sprite.depth+=delta.y;
         if (sprite.cover) translate(*sprite.cover);
     }
-    if (const auto shape=level.map()->furniture.find(id);shape!=level.map()->furniture.end()) {
-        translate(shape->second.artwork);
-        translate(shape->second.footprint);
-    }
+    if (const auto shape=level.map()->furniture.find(id);shape!=level.map()->furniture.end())
+        shape->second.translate(delta);
     for (auto& trigger:level.triggers) if (trigger.id==id) translate(trigger.bounds);
     for (auto& light:level.map()->lights) if (light.id==id) light.translate(delta);
     if (const auto emitter=level.audioSources.find(id);emitter!=level.audioSources.end()) {
@@ -450,9 +467,37 @@ void restoreNpcPositions(SceneInstance& level,const Json& positions) {
 
 using MapAddress=std::pair<std::string,std::string>;
 using DoorStates=std::map<std::string,bool,std::less<>>;
+struct ResourceProgress {
+    int hits=0;
+    bool depleted=false;
+};
+using ResourceLedger=std::map<std::string,ResourceProgress,std::less<>>;
+
+Json saveResources(const ResourceLedger& resources) {
+    auto data=Json::object();
+    for (const auto& [id,resource]:resources)
+        data[id]={{"hits",resource.hits},{"depleted",resource.depleted}};
+    return data;
+}
+
+ResourceLedger readResources(const Json& data) {
+    if (!data.is_object()) throw std::runtime_error("Invalid saved Resource Node progress");
+    ResourceLedger resources;
+    for (const auto& [id,resource]:data.items()) {
+        const auto& hits=resource.at("hits");
+        if (id.empty() || !hits.is_number_integer() || hits<1 || hits>100000 || !resource.at("depleted").is_boolean())
+            throw std::runtime_error("Invalid saved Resource Node: "+id);
+        resources.emplace(id,ResourceProgress{hits.get<int>(),resource.at("depleted").get<bool>()});
+    }
+    return resources;
+}
+
 struct MapProgress {
     DoorStates doors;
     Json combat;
+    cn::WorldItems worldItems;
+    ResourceLedger resources;
+    cn::Construction construction;
 };
 using MapProgressTable=std::map<MapAddress,MapProgress>;
 
@@ -500,11 +545,14 @@ Json saveMapProgress(const MapProgressTable& maps) {
         const auto& [scene,map]=address;
         if (!progress.doors.empty()) scenes[scene][map]["doors"]=progress.doors;
         if (hasCombatProgress(progress.combat)) scenes[scene][map]["combat"]=progress.combat;
+        if (auto items=progress.worldItems.save();!items.is_null()) scenes[scene][map]["worldItems"]=std::move(items);
+        if (!progress.resources.empty()) scenes[scene][map]["resources"]=saveResources(progress.resources);
+        if (auto sites=progress.construction.save();!sites.is_null()) scenes[scene][map]["construction"]=std::move(sites);
     }
     return {{"version",1},{"scenes",std::move(scenes)}};
 }
 
-MapProgressTable readMapProgress(const Project& project,const Json& save) {
+MapProgressTable readMapProgress(const Project& project,const Json& save,const cn::ContainerCatalog& catalog) {
     MapProgressTable maps;
     if (const auto state=save.find("mapState");state!=save.end()) {
         const auto& version=state->at("version");
@@ -516,7 +564,10 @@ MapProgressTable readMapProgress(const Project& project,const Json& save) {
             for (const auto& [map,entry]:entries.items()) {
                 if (map.empty() || !entry.is_object()) throw std::runtime_error("Invalid saved map state");
                 maps.emplace(MapAddress{scene,map},MapProgress{entry.value("doors",DoorStates{}),
-                    combatProgress(entry.value("combat",Json{}))});
+                    combatProgress(entry.value("combat",Json{})),
+                    cn::WorldItems::restore(entry.value("worldItems",Json{}),catalog),
+                    readResources(entry.value("resources",Json::object())),
+                    cn::Construction::restore(entry.value("construction",Json{}),catalog)});
             }
         }
         return maps;
@@ -561,7 +612,8 @@ MapProgressTable readMapProgress(const Project& project,const Json& save) {
 }
 
 SceneInstance load(const Project& project,const std::string& id,const cn::UiSources& overrides,
-           const cn::UiSources& novelSources,const cn::ItemCatalog& items,
+           const cn::UiSources& novelSources,const cn::ItemCatalog& items,const cn::ContainerCatalog& containers,
+           const cn::CraftingCatalog& crafting,
            std::string_view requestedMap={},const Json& objectStates=Json::object(),
            const Json* currentGame=nullptr,const Json* currentLocal=nullptr) {
     const auto layoutFor=[&](const fs::path& file,std::optional<cn::UiRole> role) {
@@ -708,10 +760,10 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                 for (const auto& entry:routine.schedule)
                     if (!entry.spawn.empty() && !level.map()->spawns.contains(entry.spawn))
                         throw std::runtime_error(id+" references unknown NPC spawn "+entry.spawn);
-                auto bounds=rectangle(node,16,16);
+                const auto bounds=rectangle(node,16,16);
+                SDL_FPoint feet{bounds.x+bounds.w*.5f,bounds.y+bounds.h};
                 if (const auto geometry=level.map()->furniture.find(id);geometry!=level.map()->furniture.end())
-                    bounds=geometry->second.footprint;
-                const SDL_FPoint feet{bounds.x+bounds.w*.5f,bounds.y+bounds.h};
+                    feet=geometry->second.feet();
                 level.npcs.emplace(id,SceneInstance::Npc{std::move(routine),feet});
                 level.entities.at(id).position=feet;
             }
@@ -734,7 +786,8 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                 const auto file=project.asset(asset);
                 auto layout=file.extension()==".ui"?std::optional{layoutFor(file,std::nullopt)}:std::nullopt;
                 if (layout && layout->version==2) {
-                    if (layout->role==cn::UiRole::Rpg && !novelCanvases.contains(node.at("id").get<std::string>())) {
+                    if (layout->role==cn::UiRole::Rpg && !node.contains("novelView") &&
+                        !novelCanvases.contains(node.at("id").get<std::string>())) {
                         cn::applyCanvasSettings(*layout,node.value("canvas",Json::object()));
                         if (screenLayer) layout->order=static_cast<int>(screenLayer-level.gameScreen->layers.data());
                         level.ui.emplace_back(node.at("id"),std::move(*layout));
@@ -750,6 +803,8 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                     }
                 }
             } else if (type == "VisualNovel" && !asset.empty()) {
+                if (node.value("packageComponent",std::string{})==cn::visualNovelPackage.component)
+                    cn::requireAssetComponent(project,cn::visualNovelPackage);
                 const auto* canvas=cn::novelViewCanvas(sceneObjects,node);
                 if (canvas && !canvas->value("enabled",true)) continue;
                 const auto mode=node.value("mode",std::string{"modal"});
@@ -766,7 +821,10 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                         const auto draft=overrides.find(fs::weakly_canonical(file));
                         novel.ui=cn::textNovelView(file,draft==overrides.end()?nullptr:&draft->second);
                     }
-                    if (canvas) cn::applyCanvasSettings(*novel.ui,canvas->value("canvas",Json::object()));
+                    if (canvas) {
+                        cn::applyCanvasSettings(*novel.ui,canvas->value("canvas",Json::object()));
+                        if (canvas->contains("novelView")) novel.cast=cn::readNovelView(project,*canvas);
+                    }
                     novel.ui->modal=novel.mode!=cn::NovelMode::Overlay;
                 } else {
                     if (canvas) throw std::runtime_error("A scene Canvas requires a text novel");
@@ -801,6 +859,60 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                     bounds=shape->second.artwork;
                 if (item.enabled && !item.item.empty()) level.pickups.push_back({id,bounds,std::move(item)});
             }
+            if (level.map() && position) {
+                if (node.contains("itemWorld"))
+                    level.authoredItems.emplace(id,cn::WorldItem{cn::readWorldItem(node,containers),*position,{},cn::objectLayer(node)});
+                if (node.contains("inventoryMagnet"))
+                    level.magnets.push_back({id,cn::readInventoryMagnet(level.id,node),*position});
+                if (node.contains("container") && node.at("container").value("dropOnDefeat",false))
+                    level.spillContainers.push_back({id,cn::objectContainerId(level.id,node),cn::objectLayer(node)});
+            }
+            if (level.map() && level.map()->playerObjectId==id && node.contains("carry")) level.carry=cn::readCarry(node);
+            if (level.map() && level.map()->playerObjectId==id && node.contains("container")) {
+                cn::requireContainerWorldPackage(project);
+                level.playerContainer=cn::objectContainerId(level.id,node);
+            }
+            if (level.map() && (node.contains("buildZone") || node.contains("buildDesk")))
+                cn::requireConstructionPackage(project);
+            if (level.map() && node.contains("buildZone")) {
+                auto zone=cn::readBuildZone(node,containers);
+                for (const auto& file:zone.blueprints) {
+                    if (!level.blueprints.contains(file))
+                        level.blueprints.emplace(file,cn::readBlueprint(project,file,containers,crafting));
+                    cn::validateZoneBlueprint(zone,level.blueprints.at(file));
+                }
+                level.buildZones.emplace(id,std::move(zone));
+            }
+            if (level.map() && (node.contains("containerWorld") || node.contains("resourceNode") || node.contains("craftStation") || node.contains("buildDesk"))) {
+                SceneInstance::Trigger point{id,node.value("label",node.value("editorName",node.value("name",id))),
+                    cn::mapInteractionBounds(*level.map(),node),{}, {},false,20.f,{},
+                    node.value("when",Json::object())};
+                if (node.contains("require")) {
+                    point.require=cn::readVariableRef(node.at("require"));
+                    if (!cn::variable(*point.require,game,level.variables).is_boolean())
+                        throw std::runtime_error("Production or storage condition requires a boolean variable");
+                }
+                if (node.contains("resourceNode")) {
+                    auto resource=cn::readResourceNode(node,containers,game);
+                    point.reach=resource.reach;
+                    point.layer=cn::objectLayer(node);
+                    point.production=std::move(resource);
+                } else if (node.contains("craftStation")) {
+                    auto station=cn::readCraftStationPoint(node,crafting);
+                    point.reach=station.reach;
+                    point.production=std::move(station);
+                } else if (node.contains("buildDesk")) {
+                    auto desk=cn::readBuildDesk(node);
+                    point.reach=desk.reach;
+                    point.production=std::move(desk);
+                } else {
+                    cn::requireContainerWorldPackage(project);
+                    point.container=cn::worldContainerTarget(level.id,node);
+                    point.reach=cn::worldContainerReach(node);
+                    point.acceptCarry=node.at("containerWorld").value("acceptCarry",false);
+                }
+                level.triggers.push_back(std::move(point));
+            }
             if (type == "Trigger" || node.contains("on_interaction") || node.contains("on_enter")) {
                 auto legacy = node.value("action", std::string{});
                 const auto novel = node.value("novel", std::string{});
@@ -809,12 +921,7 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                 const auto actions = cn::readInteraction(project, node, game, level.variables,
                                                          onEnter ? "on_enter" : "on_interaction");
                 if (!actions.empty() || !legacy.empty()) {
-                    auto region = rectangle(node, 16, 16);
-                    if (type == "Door2D" && level.map()) region = cn::doorBounds(node, level.map()->tileWidth, level.map()->tileHeight);
-                    if (node.at("type") == "Object" && type != "Door2D" && level.map()) {
-                        const auto geometry = level.map()->furniture.find(node.at("id").get<std::string>());
-                        if (geometry != level.map()->furniture.end()) region = geometry->second.footprint;
-                    }
+                    const auto region=level.map()?cn::mapInteractionBounds(*level.map(),node):rectangle(node,16,16);
                     std::optional<cn::VariableRef> require;
                     if (node.contains("require")) {
                         require = cn::readVariableRef(node.at("require"));
@@ -830,6 +937,7 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
         }
     };
     gather(gather,source.at("objects"));
+    std::ranges::sort(level.magnets,{},&cn::WorldMagnet::id);
     if (!level.gameScreen && !activeMap && !hasCamera)
         if (const auto* camera=cn::maplessMechanicCamera(sceneObjects)) setCamera(*camera);
     if (level.map()) for (const auto& light : level.map()->lights) {
@@ -921,6 +1029,9 @@ public:
           font_(nullptr,TTF_CloseFont), heading_(nullptr,TTF_CloseFont) {
         simulationSeed_=options.seed;
         debugEnabled_=options.debugConsole;
+        const bool normalLaunch=!options.frames && options.screenshot.empty();
+        if (normalLaunch && options.preview.empty() && options.saveFile.empty() && !debugEnabled_)
+            steam_.start(project_.data);
         playerInput_.configure(project_.data);
         int controllers=0;
         const std::unique_ptr<SDL_JoystickID,decltype(&SDL_free)> detected(SDL_GetGamepads(&controllers),SDL_free);
@@ -946,14 +1057,13 @@ public:
         font_.reset(TTF_OpenFont(fontPath.string().c_str(),13));
         heading_.reset(TTF_OpenFont(fontPath.string().c_str(),28));
         if (!font_ || !heading_) throw std::runtime_error(SDL_GetError());
-        defaultLanguage_=project_.data.value("language",std::string{});
+        defaultLanguage_=project_.language();
         language_ = options.language.empty() ? defaultLanguage_ : options.language;
         strings_=cn::uiTranslations(project_.root(),language_,defaultLanguage_);
         audio_.setBusGains(cn::readAudioBusGains(project_.data));
         audio_.setMusicDucking(cn::readMusicDucking(project_.data));
         saveFile_ = options.saveFile;
         gameId_=project_.data.value("packageName",std::string{});
-        const bool normalLaunch=!options.frames && options.screenshot.empty();
         const bool automaticSave=saveFile_.empty() && normalLaunch && project_.data.value("saveGame",false);
         session_.gameVariables = cn::variableDefaults(project_.data);
         items_=cn::readItemCatalog(project_);
@@ -1165,6 +1275,7 @@ public:
                 update(std::clamp(static_cast<float>(now-last) / 1000.f,0.f,.04f),ticks);
             }
             last = now;
+            steam_.update(session_.gameVariables);
             updateTimer.stop();
             draw(profile);
             cn::ProfileTimer uiTimer(profile?&sample.rmlUiMs:nullptr);
@@ -1220,7 +1331,9 @@ public:
                     {"novelVoicePlaying",audio_.dialogueState() == AudioSystem::State::Playing},
                     {"gameVariables",session_.gameVariables},{"sceneVariables",session_.sceneVariables.at(level_.id)},{"doors",doors},{"openCanvases",canvases},
                     {"objectStates",level_.objectStates},
-                    {"itemContainers",session_.containers.save()},{"clock",session_.clock.snapshot()},{"lights",lights},{"crafting",session_.crafting.save()},
+                    {"itemContainers",session_.containers.save()},
+                    {"worldStorage",worldStorage_?Json{{"object",worldStorage_->object},{"bag",worldStorage_->bag},
+                        {"storage",worldStorage_->storage}}:Json{}},{"clock",session_.clock.snapshot()},{"lights",lights},{"crafting",session_.crafting.save()},
                     {"questProgress",session_.quests.save()},
                     {"npcPositions",npcPositions(level_)},
                     {"animations",animationState()},
@@ -1230,6 +1343,12 @@ public:
                     {"debugResult",debugResult_},
                     {"mapObjects",mapObjectPositions()},
                     {"grabbedProp",grabbedProp_},
+                    {"worldItems",level_.map()?worldItems().save():Json{}},
+                    {"resourceWork",level_.map()?saveResources(session_.mapProgress.at({level_.id,level_.mapId}).resources):Json{}},
+                    {"construction",level_.map()?construction().save():Json{}},
+                    {"buildPreview",buildPreview_?Json{{"zone",buildPreview_->zone},{"selected",buildPreview_->selected},
+                        {"blueprint",level_.buildZones.at(buildPreview_->zone).blueprints.at(buildPreview_->selected)},
+                        {"quarterTurns",buildPreview_->quarterTurns},{"position",{buildPreview_->point.x,buildPreview_->point.y}}}:Json{}},
                     {"combat",level_.combat()?level_.combat()->state():Json{}},{"inventory",session_.inventory.save()},{"health",session_.health},
                     {"inventoryOpen",inventoryOpen_},{"inventoryFocus",inventoryFocus_},
                     {"inventorySelected",inventorySelected_},{"inventoryNotice",inventoryNotice_},{"speedBoost",speedBoost_}});
@@ -1257,6 +1376,7 @@ public:
         }
         if (!profilePath.empty()) saveProfile();
         if (quit_ || !opts.saveFile.empty()) checkpoint();
+        steam_.update(session_.gameVariables,true);
         if (!opts.expectedScene.empty() && level_.id != opts.expectedScene)
             throw std::runtime_error("Expected " + opts.expectedScene + ", reached " + level_.id);
         return 0;
@@ -1266,6 +1386,7 @@ private:
     Project project_;
     Commands commands_;
     UiSetup setupUi_;
+    cn::SteamAchievements steam_;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window_;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> previewSurface_{nullptr,SDL_DestroySurface};
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer_;
@@ -1321,10 +1442,10 @@ private:
     std::optional<std::uint32_t> simulationSeed_;
     PlayerInput playerInput_;
     std::string grabbedProp_;
-    bool debugEnabled_=false,debugOpen_=false;
+    bool debugEnabled_=false,debugOpen_=false,debugMapGeometry_=false;
     std::string debugInput_,debugResult_;
     cn::ItemCatalog items_;
-    cn::ContainerCatalog containerCatalog_=cn::readContainerCatalog(project_);
+    cn::ContainerCatalog containerCatalog_=cn::readWorldContainerCatalog(project_);
     cn::CraftingCatalog craftingCatalog_=cn::readCraftingCatalog(project_.data,containerCatalog_);
     cn::QuestCatalog questCatalog_=cn::readQuestCatalog(project_.data,containerCatalog_);
     GameSession session_{project_,containerCatalog_,craftingCatalog_,questCatalog_};
@@ -1340,6 +1461,18 @@ private:
     std::vector<DeferredInteraction> deferredInteractions_;
     std::optional<std::pair<std::string,int>> itemMenu_;
     bool inventoryOpen_=false;
+    struct WorldStorage {
+        std::string object, bag, storage, label;
+        std::optional<std::pair<std::string,int>> selected;
+    };
+    std::optional<WorldStorage> worldStorage_;
+    struct BuildPreview {
+        std::string desk,zone;
+        std::size_t selected=0;
+        SDL_FPoint point;
+        int quarterTurns=0;
+    };
+    std::optional<BuildPreview> buildPreview_;
     int inventoryFocus_=0,inventorySelected_=-1;
     std::string inventoryNotice_;
     float inventoryNoticeTime_=0.f,speedBoost_=0.f;
@@ -1948,7 +2081,7 @@ private:
                         world.apply();
                     }
                     projectVariableStates(next,game,local,prepared.state.objectStates.value(next.id,Json::object()),
-                        prepared.state.props,prepared.state.clock->phase(),next.combat(),false);
+                        prepared.state.props,prepared.state.clock->phase(),next.combat(),false,prepared.state.maps);
                     for (const auto& [id,clip]:changes.animations) playAnimation(next,id,clip);
                     prepared.canvasActions.insert(prepared.canvasActions.end(),changes.canvases.begin(),changes.canvases.end());
                     if (projectConditions(next,game,local,false,prepared.state.clock->phase()) && next.combat())
@@ -1972,7 +2105,7 @@ private:
         if (!prepared.state.quests) prepared.state.quests.emplace(questCatalog_);
         for (int hop=sceneOpenDepth_;hop<32;++hop) {
             const auto variables=prepared.state.variables.find(id);
-            prepared.level=load(project_,id,uiOverrides_,novelSources_,items_,map,
+            prepared.level=load(project_,id,uiOverrides_,novelSources_,items_,containerCatalog_,craftingCatalog_,map,
                 prepared.state.objectStates.value(id,Json::object()),&prepared.state.game,
                 variables==prepared.state.variables.end()?nullptr:&variables->second);
             auto& next=prepared.level;
@@ -1999,16 +2132,18 @@ private:
             prepared.background.reset();
             if (!next.backgroundScene.empty()) {
                 const auto variables=prepared.state.variables.find(next.backgroundScene);
-                prepared.background=load(project_,next.backgroundScene,uiOverrides_,novelSources_,items_,next.backgroundMap,
+                prepared.background=load(project_,next.backgroundScene,uiOverrides_,novelSources_,items_,containerCatalog_,craftingCatalog_,next.backgroundMap,
                     prepared.state.objectStates.value(next.backgroundScene,Json::object()),&prepared.state.game,
                     variables==prepared.state.variables.end()?nullptr:&variables->second);
                 auto& background=*prepared.background;
                 restoreProps(background,prepared.state.props);
+                restoreConstruction(background,prepared.state.maps);
                 if (background.map() && !next.backgroundSpawn.empty())
                     background.player=background.map()->spawns.at(next.backgroundSpawn);
             }
             if (next.map()) {
                 auto& progress=prepared.state.maps[{id,next.mapId}];
+                progress.worldItems.seed(next.authoredItems);
                 cn::applyLightConditions(*next.map(),game,local,prepared.state.clock->phase());
                 next.world->combat=std::make_unique<cn::CombatWorld>(project_,*next.map(),next.combatNodes,progress.combat,
                     scriptSources_,prepared.state.health,maxHealth(game),simulationSeed_);
@@ -2017,9 +2152,11 @@ private:
                     const auto found=progress.doors.find(door.id);
                     if (!door.openWhen && found!=progress.doors.end()) door.open=found->second;
                 }
+                projectConditions(next,game,local,true,prepared.state.clock->phase());
+                restoreConstruction(next,prepared.state.maps);
+                if (next.combat() && !progress.construction.sites.empty()) next.combat()->obstaclesChanged();
             }
             next.combatNodes.clear();
-            projectConditions(next,game,local,true,prepared.state.clock->phase());
             if (savedPlayer && next.map() && cn::canWalk(*next.map(),cn::playerBody(*next.map(),*savedPlayer)) &&
                 (!next.combat() || next.combat()->playerCanMove(*savedPlayer,*savedPlayer))) {
                 next.player=*savedPlayer;
@@ -2082,6 +2219,8 @@ private:
         grabbedProp_.clear();
         if (level_.world) level_.world->effects.reset(simulationSeed_.value_or(0));
         itemMenu_.reset();
+        worldStorage_.reset();
+        buildPreview_.reset();
         queueNotices(prepared.notices);
         queueScriptEvents(scriptEvents_,prepared.scriptEvents);
         if (prepared.music) audio_.transitionMusic(*prepared.music,prepared.musicFade,prepared.musicLoop);
@@ -2109,7 +2248,7 @@ private:
     }
 
     bool hasModalInterface() const {
-        return pauseMenuOpen_ || menu_!=Menu::None ||
+        return worldStorage_ || pauseMenuOpen_ || menu_!=Menu::None ||
             std::ranges::any_of(openCanvases_,[&](const auto& entry) {
                 return presentsCanvas(entry.id) && canvas(entry.id)->modal;
             });
@@ -2229,6 +2368,7 @@ private:
             showCanvas(entry,modalBelow);
             modalBelow=modalBelow || canvas(entry.id)->modal;
         }
+        if (worldStorage_) showWorldStorage();
         if (setupUi_) setupUi_(level_.id,ui());
     }
 
@@ -2255,7 +2395,58 @@ private:
             throw std::runtime_error(SDL_GetError());
     }
 
+    bool worldStorageAvailable() const {
+        return worldStorage_ && session_.health>0 && level_.playerContainer==worldStorage_->bag &&
+            std::ranges::any_of(level_.triggers,[&](const auto& trigger) {
+                return trigger.id==worldStorage_->object && trigger.container==worldStorage_->storage &&
+                    available(trigger) && distanceTo(trigger.bounds)<trigger.reach;
+            });
+    }
+
+    void showWorldStorage() {
+        const auto file=project_.asset(cn::containerWorldCanvas);
+        const auto draft=uiOverrides_.find(file);
+        auto layout=draft==uiOverrides_.end()?cn::uiDocument(file,cn::UiRole::Rpg)
+            :cn::uiDocument(file,draft->second,cn::UiRole::Rpg);
+        layout.order=std::numeric_limits<int>::max()-2;
+        ui().open("world-storage",layout,true);
+    }
+
+    void closeWorldStorage() {
+        if (!worldStorage_) return;
+        worldStorage_.reset();
+        itemMenu_.reset();
+        ui_->close("world-storage");
+        ui_->focusHighestModal();
+        if (previewHost_) previewHost_->clearKeys();
+    }
+
+    bool openWorldStorage(const SceneInstance::Trigger& trigger) {
+        const auto& bag=level_.playerContainer;
+        const auto& storage=trigger.container;
+        if (bag==storage || !containerCatalog_.containers.contains(bag) || !containerCatalog_.containers.contains(storage))
+            return false;
+        showWorldStorage();
+        worldStorage_.emplace(WorldStorage{trigger.id,bag,storage,trigger.label});
+        itemMenu_.reset();
+        worldPress_.reset();
+        press_.clear();
+        strikeRequested_=false;
+        if (previewHost_) previewHost_->clearKeys();
+        return true;
+    }
+
+    bool accessContainer(std::string& id) const {
+        if (!worldStorage_) return !id.starts_with('@');
+        if (!worldStorageAvailable()) return false;
+        if (id=="@bag") id=worldStorage_->bag;
+        else if (id=="@storage") id=worldStorage_->storage;
+        else return false;
+        return true;
+    }
+
     bool drawUi(cn::FrameProfile* profile=nullptr) {
+        if (worldStorage_ && !worldStorageAvailable()) closeWorldStorage();
         const auto* novel=activeNovel();
         const auto* document=novel && novel->ui?&*novel->ui:nullptr;
         if (ui_ || document) ui().setVariables(session_.gameVariables,session_.sceneVariables.at(level_.id));
@@ -2301,15 +2492,17 @@ private:
                     id+" · "+std::to_string(seconds)+" s",{},"craft.cancel "+id+" "+number});
             }
         }
-        for (const auto& [container,definition]:containerCatalog_.containers) {
-            state.itemContainers.push_back({container,container,{},{},"items.sort "+container});
+        const auto appendContainer=[&](const std::string& container,const std::string& key,std::string title) {
+            const auto& definition=containerCatalog_.containers.at(container);
+            state.itemContainers.push_back({key,std::move(title),{},{},"items.sort "+key});
             for (int index=1;index<=definition.capacity;++index) {
                 cn::UiItemSlot slot;
                 slot.index=index;
-                slot.container=container;
-                slot.dropKey=container+" "+std::to_string(index);
-                slot.action="items.select "+slot.dropKey;
-                slot.selected=session_.containers.selected(container)==index;
+                slot.container=key;
+                slot.dropKey=key+" "+std::to_string(index);
+                slot.action=(worldStorage_?"items.pick ":"items.select ")+slot.dropKey;
+                slot.selected=worldStorage_?worldStorage_->selected==std::pair{container,index}:
+                    session_.containers.selected(container)==index;
                 if (const auto* stack=session_.containers.stack(container,index)) {
                     slot.id=stack->item;
                     slot.count=stack->count;
@@ -2322,7 +2515,7 @@ private:
                     slot.weight=item.weight;
                     if (itemMenu_ && itemMenu_->first==container && itemMenu_->second==index) {
                         slot.contextMenu=true;
-                        if (!item.useEvent.empty())
+                        if (!worldStorage_ && !item.useEvent.empty())
                             state.itemMenu.push_back({"item-menu-use",translate("Use"),{},{},"items.use "+slot.dropKey});
                         bool split=false,merge=false;
                         const auto limit=std::min(item.stackLimit,definition.stackLimit);
@@ -2335,16 +2528,26 @@ private:
                         }
                         if (split) state.itemMenu.push_back({"item-menu-split",translate("Split in half"),{},{},"items.half "+slot.dropKey});
                         if (merge) state.itemMenu.push_back({"item-menu-merge",translate("Merge stacks"),{},{},"items.collect "+slot.dropKey});
-                        for (const auto& [target,rules]:containerCatalog_.containers) {
-                            if (target==container || !session_.containers.canAdd(target,slot.id,slot.count,slot.quality)) continue;
-                            state.itemMenu.push_back({"item-menu-move-"+target,translate("Move to")+" "+target,{}, {},
-                                                      "items.relocate "+slot.dropKey+" "+target});
-                        }
+                        const auto addMove=[&](const std::string& target,const std::string& targetKey,const std::string& title) {
+                            if (target==container || !session_.containers.canAdd(target,slot.id,slot.count,slot.quality)) return;
+                            state.itemMenu.push_back({"item-menu-move-"+targetKey,translate("Move to")+" "+title,{}, {},
+                                                      "items.relocate "+slot.dropKey+" "+targetKey});
+                        };
+                        if (worldStorage_) {
+                            addMove(worldStorage_->bag,"@bag",translate("Bag"));
+                            addMove(worldStorage_->storage,"@storage",translate(worldStorage_->label));
+                        } else for (const auto& [target,rules]:containerCatalog_.containers)
+                            if (!target.starts_with('@')) addMove(target,target,target);
                     }
                 } else slot.name=translate("Empty");
                 state.itemSlots.push_back(std::move(slot));
             }
-        }
+        };
+        if (worldStorage_) {
+            appendContainer(worldStorage_->bag,"@bag",translate("Bag"));
+            appendContainer(worldStorage_->storage,"@storage",translate(worldStorage_->label));
+        } else for (const auto& [container,definition]:containerCatalog_.containers)
+            if (!container.starts_with('@')) appendContainer(container,container,container);
         cn::applyRpgUiVariables(state,session_.gameVariables,session_.sceneVariables.at(level_.id),translate("Encounter"));
         if (level_.combat() && level_.combat()->engaged() && !cn::combatSafeAt(*level_.map(),level_.player)) {
             state.hasLives=true;
@@ -2370,20 +2573,27 @@ private:
         state.menuNotice=menuNotice_;
         state.savingSlots=menu_==Menu::Save;
         state.canSaveNovel=canSaveGame();
+        state.hasSaveMenu=!saveLayout_.empty();
+        state.hasSettingsMenu=!settingsLayout_.empty();
+        state.hasHistoryMenu=!historyLayout_.empty();
         state.textSize=textSize_;
         state.masterVolume=masterVolume_;
         if (textNovel_) {
             const auto& frame=textNovel_->frame();
-            cn::applyNovelFrame(state,project_,frame,novel->mode,[this](const auto& text){ return translateNovel(text); });
+            const cn::NovelCast emptyCast;
+            const auto& cast=novel->cast?*novel->cast:emptyCast;
+            const auto translate=[this](const std::string& text){ return translateNovel(text); };
+            cn::applyNovelFrame(state,project_,frame,novel->mode,translate,cast);
             state.novelLeftLift=spriteLift(0);
             state.novelCenterLift=spriteLift(1);
             state.novelRightLift=spriteLift(2);
             constexpr std::size_t recentMessages=4;
             const auto count=std::min(history_.size(),recentMessages);
             for (auto line=history_.end()-count;line!=history_.end();++line)
-                state.novelMessages.push_back({translateNovel(line->speaker),translateNovel(line->text),line->choice});
+                state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,*line,translate));
             if (state.novelMessages.empty() && frame.wait==cn::NovelFrame::Wait::Line)
-                state.novelMessages.push_back({state.speaker,state.text});
+                state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,
+                    {frame.speaker,frame.text,false,frame.speakerId},translate));
         } else if (document) {
             const auto& lines=novelLines_;
             if (line_<int(lines.size())) {
@@ -2492,7 +2702,7 @@ private:
             save["novel"]={{"id",novel_},{"block",block_},{"line",line_}};
             if (textNovel_) save["novel"]["session"]=textNovel_->snapshot(*novel->program);
         }
-        if (!historyLayout_.empty()) save["novelHistory"]=historyData();
+        if (!historyLayout_.empty() || !history_.empty()) save["novelHistory"]=historyData();
         if (!session_.mapProps.empty()) save["mapObjects"]=session_.mapProps;
         if (!scripts.empty()) save["scriptState"]={{"version",1},{"scenes",scripts}};
         if (!session_.objectStates.empty()) save["objectStates"]=session_.objectStates;
@@ -2506,8 +2716,11 @@ private:
 
     Json historyData() const {
         auto result=Json::array();
-        for (const auto& entry:history_)
-            result.push_back({{"speaker",entry.speaker},{"text",entry.text},{"choice",entry.choice}});
+        for (const auto& entry:history_) {
+            Json item={{"speaker",entry.speaker},{"text",entry.text},{"choice",entry.choice}};
+            if (!entry.speakerId.empty()) item["speakerId"]=entry.speakerId;
+            result.push_back(std::move(item));
+        }
         return result;
     }
 
@@ -2557,17 +2770,18 @@ private:
             if (save.contains("gameId") && save.at("gameId")!=gameId_)
                 throw std::runtime_error("The save belongs to another game");
             std::vector<cn::UiNovelHistoryEntry> history;
-            if (!historyLayout_.empty() && save.contains("novelHistory")) {
+            if (save.contains("novelHistory")) {
                 const auto& entries=save.at("novelHistory");
                 if (!entries.is_array()) throw std::runtime_error("Invalid novel history");
                 for (const auto& entry:entries)
-                    history.push_back({entry.at("speaker"),entry.at("text"),entry.at("choice")});
+                    history.push_back({entry.at("speaker"),entry.at("text"),entry.at("choice"),
+                                       entry.value("speakerId",std::string{})});
             }
             const auto scene = save.at("scene").get<std::string>();
             SceneState state;
             state.game=restoreVariables(cn::variableDefaults(project_.data),save.at("game"));
             state.variables=save.at("scenes").get<decltype(session_.sceneVariables)>();
-            state.maps=readMapProgress(project_,save);
+            state.maps=readMapProgress(project_,save,containerCatalog_);
             state.scripts=restoreScriptData(save);
             if (save.contains("itemContainers"))
                 state.containers=cn::ItemContainers::restore(containerCatalog_,save.at("itemContainers"));
@@ -2959,11 +3173,12 @@ private:
         const auto& frame=textNovel_->frame();
         canSkipLine_=false;
         readLineKey_.clear();
+        if (recordHistory && frame.wait==cn::NovelFrame::Wait::Line && (novelPlaybackAvailable() || novel.cast))
+            history_.push_back({frame.speaker,frame.text,false,frame.speakerId});
         if (frame.wait!=cn::NovelFrame::Wait::Line || !novelPlaybackAvailable()) {
             stopNovelPlayback();
             return;
         }
-        if (recordHistory) history_.push_back({frame.speaker,frame.text});
         readLineKey_=novel.program->file.lexically_relative(project_.root()).generic_string()+":"+
             std::to_string(novel.program->revision)+":"+std::to_string(frame.line);
         canSkipLine_=readNovelLines_.contains(readLineKey_);
@@ -3044,7 +3259,7 @@ private:
             if (textNovel_->frame().wait!=cn::NovelFrame::Wait::Choice || index>=options.size()) return false;
             rememberNovelPosition();
             if (!textNovel_->choose(index)) return false;
-            if (novelPlaybackAvailable()) history_.push_back({{},options[index],true});
+            if (novelPlaybackAvailable() || novel->cast) history_.push_back({{},options[index],true});
             advanceTextNovel(*novel);
             return true;
         }
@@ -3140,18 +3355,29 @@ private:
                 }
             }
         }
+        else if (kind=="close_world_storage") closeWorldStorage();
         else if (kind.starts_with("items.")) {
             std::istringstream input(param);
             std::string container,target,extra;
             int slot=0,to=0,count=0;
             bool changed=false;
-            if (kind=="items.context.close") {
+            if (kind=="items.pick") {
+                if (!worldStorage_ || !(input>>container>>slot) || (input>>extra) || !accessContainer(container) ||
+                    slot<1 || slot>containerCatalog_.containers.at(container).capacity) return;
+                auto& selection=worldStorage_->selected;
+                const auto clicked=std::pair{container,slot};
+                if (selection==clicked) selection.reset();
+                else if (selection && session_.containers.transfer(selection->first,selection->second,container,slot)) changed=true;
+                else if (session_.containers.stack(container,slot)) selection=clicked;
+                itemMenu_.reset();
+            } else if (kind=="items.context.close") {
                 itemMenu_.reset();
             } else if (kind=="items.context") {
-                if ((input>>container>>slot) && !(input>>extra) && session_.containers.stack(container,slot)) itemMenu_.emplace(container,slot);
+                if ((input>>container>>slot) && !(input>>extra) && accessContainer(container) && session_.containers.stack(container,slot)) itemMenu_.emplace(container,slot);
                 else itemMenu_.reset();
             } else if (kind=="items.half" || kind=="items.collect" || kind=="items.use") {
-                if ((input>>container>>slot) && !(input>>extra)) {
+                if (worldStorage_ && kind=="items.use") return;
+                if ((input>>container>>slot) && !(input>>extra) && accessContainer(container)) {
                     if (kind=="items.half") changed=session_.containers.splitHalf(container,slot);
                     else if (kind=="items.collect") changed=session_.containers.mergeStack(container,slot);
                     else if (const auto* stack=session_.containers.stack(container,slot)) {
@@ -3162,15 +3388,15 @@ private:
                 }
                 itemMenu_.reset();
             } else if (kind=="items.relocate") {
-                if ((input>>container>>slot>>target) && !(input>>extra)) changed=session_.containers.relocate(container,slot,target);
+                if ((input>>container>>slot>>target) && !(input>>extra) && accessContainer(container) && accessContainer(target)) changed=session_.containers.relocate(container,slot,target);
                 itemMenu_.reset();
             } else if (kind=="items.sort") {
-                if ((input>>container) && !(input>>extra)) changed=session_.containers.sort(container);
+                if ((input>>container) && !(input>>extra) && accessContainer(container)) changed=session_.containers.sort(container);
             } else if (kind=="items.select") {
-                if ((input>>container>>slot) && !(input>>extra)) changed=session_.containers.select(container,slot);
+                if ((input>>container>>slot) && !(input>>extra) && accessContainer(container)) changed=session_.containers.select(container,slot);
             }
             else if (kind=="items.move" || kind=="items.split" || kind=="items.merge") {
-                if (input>>container>>slot>>target>>to) {
+                if ((input>>container>>slot>>target>>to) && accessContainer(container) && accessContainer(target)) {
                     input>>std::ws;
                     if (input.eof() || ((input>>count) && !(input>>extra))) {
                         using Transfer=cn::ItemContainers::Transfer;
@@ -3180,6 +3406,7 @@ private:
                 }
             }
             if (changed) {
+                if (worldStorage_) worldStorage_->selected.reset();
                 itemMenu_.reset();
                 checkpoint();
             }
@@ -3220,6 +3447,13 @@ private:
     }
 
     bool available(const SceneInstance::Trigger& trigger) const {
+        if ((!trigger.container.empty() || !std::holds_alternative<std::monostate>(trigger.production)) &&
+            !worldObjectVisible(trigger.id)) return false;
+        if (const auto* resource=std::get_if<cn::ResourceNode>(&trigger.production)) {
+            if (resourceProgress(trigger.id).depleted) return false;
+            if (!resource->depletedState.empty() &&
+                level_.objectStates.value(trigger.id,std::string{})==resource->depletedState) return false;
+        }
         return meets(trigger.conditions) && (trigger.actions.empty() ||
             std::ranges::any_of(trigger.actions,[&](const auto& entry){ return meets(entry.conditions); })) && (!trigger.require ||
             cn::variable(*trigger.require, session_.gameVariables, session_.sceneVariables.at(level_.id)).get<bool>());
@@ -3291,8 +3525,8 @@ private:
     }
 
     void rebuildObjectStates(SceneInstance& level,const Json& game,const Json& local,const Json& requested,const Json& props,
-                             std::string_view phase,cn::CombatWorld* combat,bool active) {
-        auto next=load(project_,level.id,uiOverrides_,novelSources_,items_,level.mapId,requested,&game,&local);
+                             std::string_view phase,cn::CombatWorld* combat,bool active,const MapProgressTable& maps) {
+        auto next=load(project_,level.id,uiOverrides_,novelSources_,items_,containerCatalog_,craftingCatalog_,level.mapId,requested,&game,&local);
         restoreProps(next,props);
         next.player=level.player;
         if (level.map() && next.map()) {
@@ -3306,6 +3540,7 @@ private:
                 if (previous!=level.map()->lights.end()) light.enabled=previous->enabled;
             }
             projectConditions(next,game,local,false,phase);
+            restoreConstruction(next,maps);
             restoreNpcPositions(next,npcPositions(level));
             if (cn::canWalk(*level.map(),cn::playerBody(*level.map(),level.player)) &&
                 !cn::canWalk(*next.map(),cn::playerBody(*next.map(),level.player)))
@@ -3314,6 +3549,14 @@ private:
             if (combat) combat->obstaclesChanged();
         }
         level.visibility=std::move(next.visibility);
+        level.playerContainer=std::move(next.playerContainer);
+        level.authoredItems=std::move(next.authoredItems);
+        level.magnets=std::move(next.magnets);
+        level.carry=std::move(next.carry);
+        level.spillContainers=std::move(next.spillContainers);
+        level.buildZones=std::move(next.buildZones);
+        level.blueprints=std::move(next.blueprints);
+        if (active && level.map()) worldItems().seed(level.authoredItems);
         level.triggers=std::move(next.triggers);
         level.npcs=std::move(next.npcs);
         level.entities=std::move(next.entities);
@@ -3339,17 +3582,17 @@ private:
     }
 
     void projectVariableStates(SceneInstance& level,const Json& game,const Json& local,const Json& requested,
-                               const Json& props,std::string_view phase,cn::CombatWorld* combat,bool active) {
+                               const Json& props,std::string_view phase,cn::CombatWorld* combat,bool active,const MapProgressTable& maps) {
         if (std::ranges::any_of(level.stateVariables,[&](const auto& binding) {
                 return cn::variable(binding.second,game,local)!=level.objectStates.at(binding.first);
-            })) rebuildObjectStates(level,game,local,requested,props,phase,combat,active);
+            })) rebuildObjectStates(level,game,local,requested,props,phase,combat,active,maps);
     }
 
     void syncStateVariables(Json& local) {
         if (level_.stateVariables.empty()) return;
         try {
             projectVariableStates(level_,session_.gameVariables,local,session_.objectStates.value(level_.id,Json::object()),
-                session_.mapProps,session_.clock.phase(),level_.combat(),true);
+                session_.mapProps,session_.clock.phase(),level_.combat(),true,session_.mapProgress);
         } catch (const std::exception& error) {
             for (const auto& [id,ref]:level_.stateVariables)
                 cn::setVariable(ref,session_.gameVariables,local,level_.objectStates.at(id));
@@ -3368,7 +3611,7 @@ private:
             auto requested=session_.objectStates.value(level_.id,Json::object());
             if (bound) cn::setVariable(binding->second,game,local,state);
             else requested[object]=state;
-            rebuildObjectStates(level_,game,local,requested,session_.mapProps,session_.clock.phase(),level_.combat(),true);
+            rebuildObjectStates(level_,game,local,requested,session_.mapProps,session_.clock.phase(),level_.combat(),true,session_.mapProgress);
             if (!bound) session_.objectStates[level_.id]=std::move(requested);
             return true;
         } catch (const std::exception& error) {
@@ -3577,8 +3820,366 @@ private:
         return std::hypot(level_.player.x-x,level_.player.y-y);
     }
 
+    cn::WorldItems& worldItems() {
+        return session_.mapProgress.at({level_.id,level_.mapId}).worldItems;
+    }
+
+    const cn::WorldItems& worldItems() const {
+        return session_.mapProgress.at({level_.id,level_.mapId}).worldItems;
+    }
+
+    bool worldObjectVisible(std::string_view id) const {
+        const auto condition=level_.visibility.find(id);
+        return (condition==level_.visibility.end() || meets(condition->second)) &&
+            (!level_.combat() || !level_.combat()->defeatedPosition(id));
+    }
+
+    bool worldItemVisible(std::string_view id) const {
+        return cn::WorldItems::dynamic(id) || (level_.authoredItems.contains(id) && worldObjectVisible(id));
+    }
+
+    const cn::ContainerStack* carriedStack() const {
+        return level_.carry?session_.containers.stack(level_.carry->target,1):nullptr;
+    }
+
+    bool takeWorldItem(const std::string& id) {
+        const auto& item=worldItems().items().at(id);
+        const auto& spec=item.definition;
+        const auto name=containerCatalog_.items.at(spec.stack.item).name;
+        const auto* target=&level_.playerContainer;
+        if (spec.carry) {
+            if (!level_.carry) return false;
+            if (carriedStack()) {
+                inventoryNotice(translate("Hands are full"));
+                return false;
+            }
+            target=&level_.carry->target;
+        }
+        if (!worldItems().collect(id,*target,session_.containers)) {
+            inventoryNotice(translate("No space for this item"));
+            return false;
+        }
+        inventoryNotice(translate("Picked up")+" · "+translate(name));
+        checkpoint();
+        return true;
+    }
+
+    std::optional<SDL_FPoint> dropPosition(SDL_FPoint center) const {
+        if (cn::canStand(*level_.map(),center,4.f)) return center;
+        constexpr SDL_FPoint directions[]={{0,1},{1,0},{0,-1},{-1,0},{1,1},{1,-1},{-1,-1},{-1,1}};
+        for (float radius=4.f;radius<=2.f*std::max(level_.map()->tileWidth,level_.map()->tileHeight);radius+=4.f)
+            for (const auto& direction:directions) {
+                const SDL_FPoint position{center.x+radius*direction.x,center.y+radius*direction.y};
+                if (cn::canStand(*level_.map(),position,4.f)) return position;
+            }
+        return {};
+    }
+
+    bool dropCarried() {
+        if (!carriedStack()) return false;
+        const auto position=dropPosition({level_.player.x+level_.facing.x*12.f,level_.player.y+level_.facing.y*12.f});
+        if (!position) return true;
+        const auto stack=session_.containers.takeSlot(level_.carry->target,1);
+        worldItems().drop({*stack,20.f,24.f,0.f,true},*position,level_.map()->playerLayer);
+        checkpoint();
+        return true;
+    }
+
+    cn::Construction& construction() {
+        return session_.mapProgress.at({level_.id,level_.mapId}).construction;
+    }
+
+    const cn::Construction& construction() const {
+        return session_.mapProgress.at({level_.id,level_.mapId}).construction;
+    }
+
+    void restoreConstruction(SceneInstance& level,const MapProgressTable& maps) const {
+        const auto progress=maps.find({level.id,level.mapId});
+        if (!level.map() || progress==maps.end()) return;
+        auto& map=*level.map();
+        for (const auto& [id,site]:progress->second.construction.sites) {
+            const auto zone=level.buildZones.find(site.zone);
+            const auto blueprint=level.blueprints.find(site.blueprint);
+            if (zone==level.buildZones.end() || blueprint==level.blueprints.end() || level.objectIds.contains(id) ||
+                map.props.contains(id) || std::ranges::find(zone->second.blueprints,site.blueprint)==zone->second.blueprints.end())
+                throw std::runtime_error("Saved construction site has lost its zone or blueprint: "+id);
+            auto artwork=cn::constructionArtwork(project_,map,blueprint->second,id,site.position,site.quarterTurns,site.remaining==0);
+            if (const auto* reason=cn::checkBuildZonePlacement(zone->second,artwork.furniture.footprint))
+                throw std::runtime_error("Saved construction site "+id+": "+reason);
+            if (const auto* reason=cn::checkMapPropPlacement(map,artwork.furniture.footprint,level.player))
+                throw std::runtime_error("Saved construction site "+id+": "+reason);
+            cn::addMapProp(map,id,site.position,std::move(artwork));
+        }
+    }
+
+    bool beginConstruction(const SceneInstance::Trigger& trigger,const cn::BuildDesk& desk) {
+        const auto zone=level_.buildZones.find(desk.zone);
+        if (zone==level_.buildZones.end() || !worldObjectVisible(desk.zone) || session_.health<=0) return false;
+        buildPreview_.emplace(BuildPreview{trigger.id,desk.zone,0,cn::snapToBuildZone(zone->second,
+            {zone->second.x,zone->second.y})});
+        worldPress_.reset();
+        strikeRequested_=false;
+        level_.walkTime=0.f;
+        if (previewHost_) previewHost_->clearKeys();
+        return true;
+    }
+
+    bool canBuildHere() const {
+        if (!buildPreview_ || session_.health<=0 || !level_.buildZones.contains(buildPreview_->zone) ||
+            !worldObjectVisible(buildPreview_->zone)) return false;
+        const auto desk=std::ranges::find(level_.triggers,buildPreview_->desk,&SceneInstance::Trigger::id);
+        return desk!=level_.triggers.end() && available(*desk) && distanceTo(desk->bounds)<desk->reach;
+    }
+
+    struct BuildCandidate {
+        cn::MapPropArtwork artwork;
+        const char* refused;
+    };
+
+    BuildCandidate constructionCandidate(const cn::BuildZone& zone,const cn::Blueprint& blueprint) const {
+        auto artwork=cn::constructionArtwork(project_,*level_.map(),blueprint,"@build.preview",buildPreview_->point,buildPreview_->quarterTurns,true);
+        const auto footprint=artwork.furniture.footprint;
+        if (const auto* reason=cn::checkBuildZonePlacement(zone,footprint)) return {std::move(artwork),reason};
+        if (cn::checkMapPropPlacement(*level_.map(),footprint,level_.player,level_.combat())) return {std::move(artwork),"Placement is occupied"};
+        if (std::ranges::any_of(blueprint.materials,[&](const auto& stack) {
+                return session_.containers.count(zone.materials,stack.item,stack.quality)<stack.count;
+            })) return {std::move(artwork),"Not enough building materials"};
+        return {std::move(artwork),nullptr};
+    }
+
+    void confirmConstruction() {
+        if (!canBuildHere()) { buildPreview_.reset(); return; }
+        const auto& zone=level_.buildZones.at(buildPreview_->zone);
+        const auto& path=zone.blueprints.at(buildPreview_->selected);
+        const auto& blueprint=level_.blueprints.at(path);
+        if (constructionCandidate(zone,blueprint).refused) return;
+        auto inventory=session_.containers;
+        for (const auto& stack:blueprint.materials)
+            if (!inventory.remove(zone.materials,stack.item,stack.count,stack.quality)) return;
+        auto& progress=construction();
+        const auto id="@build."+std::to_string(progress.nextId);
+        if (progress.sites.contains(id) || level_.objectIds.contains(id) || level_.map()->props.contains(id)) return;
+        const auto point=buildPreview_->point;
+        const auto turns=buildPreview_->quarterTurns;
+        auto artwork=cn::constructionArtwork(project_,*level_.map(),blueprint,id,point,turns,false);
+        progress.sites.emplace(id,cn::ConstructionSite{buildPreview_->zone,path,zone.materials,point,
+            blueprint.steps,turns,blueprint.materials,blueprint.refund});
+        ++progress.nextId;
+        cn::addMapProp(*level_.map(),id,point,std::move(artwork));
+        if (level_.combat()) level_.combat()->obstaclesChanged();
+        session_.containers=std::move(inventory);
+        buildPreview_.reset();
+        checkpoint();
+    }
+
+    bool workConstruction(const std::string& id) {
+        if (session_.health<=0) return false;
+        auto& site=construction().sites.at(id);
+        const auto& blueprint=level_.blueprints.at(site.blueprint);
+        if (!site.remaining) return blueprint.station && useCraftStation(*blueprint.station);
+        if (site.remaining==1) {
+            auto artwork=cn::constructionArtwork(project_,*level_.map(),blueprint,id,site.position,site.quarterTurns,true);
+            cn::removeMapProp(*level_.map(),id);
+            cn::addMapProp(*level_.map(),id,site.position,std::move(artwork));
+            if (level_.combat()) level_.combat()->obstaclesChanged();
+        }
+        --site.remaining;
+        checkpoint();
+        return true;
+    }
+
+    void demolishConstruction() {
+        auto& sites=construction().sites;
+        auto found=sites.end();
+        auto nearest=24.f;
+        for (auto it=sites.begin();it!=sites.end();++it) {
+            const auto distance=distanceTo(level_.map()->furniture.at(it->first).footprint);
+            if (distance<nearest) {
+                found=it;
+                nearest=distance;
+            }
+        }
+        if (found==sites.end()) return;
+        const auto& site=found->second;
+        const auto& blueprint=level_.blueprints.at(site.blueprint);
+        if (!site.remaining && blueprint.station) {
+            const auto& recipe=craftingCatalog_.recipes.at(blueprint.station->recipe);
+            if (!session_.crafting.queue(recipe.station).empty()) {
+                inventoryNotice(translate("Finish the station orders before demolition"));
+                return;
+            }
+        }
+        auto inventory=session_.containers;
+        for (const auto& stack:site.remaining?site.paid:site.refund)
+            if (!inventory.add(site.container,stack.item,stack.count,stack.quality)) {
+                inventoryNotice(translate("No space for refunded materials"));
+                return;
+            }
+        cn::removeMapProp(*level_.map(),found->first);
+        sites.erase(found);
+        if (level_.combat()) level_.combat()->obstaclesChanged();
+        session_.containers=std::move(inventory);
+        checkpoint();
+    }
+
+    void handleBuildPreview(const SDL_Event& event) {
+        if (!canBuildHere()) { buildPreview_.reset(); return; }
+        const auto& zone=level_.buildZones.at(buildPreview_->zone);
+        if (event.type==SDL_EVENT_KEY_DOWN) {
+            auto& point=buildPreview_->point;
+            const auto key=event.key.scancode;
+            if (key==SDL_SCANCODE_LEFT || key==SDL_SCANCODE_A) point.x-=zone.grid;
+            else if (key==SDL_SCANCODE_RIGHT || key==SDL_SCANCODE_D) point.x+=zone.grid;
+            else if (key==SDL_SCANCODE_UP || key==SDL_SCANCODE_W) point.y-=zone.grid;
+            else if (key==SDL_SCANCODE_DOWN || key==SDL_SCANCODE_S) point.y+=zone.grid;
+            else if (!event.key.repeat) {
+                if (key==SDL_SCANCODE_ESCAPE) buildPreview_.reset();
+                else if (key==SDL_SCANCODE_TAB) {
+                    buildPreview_->selected=(buildPreview_->selected+1)%zone.blueprints.size();
+                    buildPreview_->quarterTurns=0;
+                } else if (key==SDL_SCANCODE_R && level_.blueprints.at(zone.blueprints.at(buildPreview_->selected)).rotatable)
+                    buildPreview_->quarterTurns=(buildPreview_->quarterTurns+1)%4;
+                else if (key==SDL_SCANCODE_RETURN || key==SDL_SCANCODE_SPACE || key==SDL_SCANCODE_E) confirmConstruction();
+            }
+        } else if (event.type==SDL_EVENT_MOUSE_MOTION || event.type==SDL_EVENT_MOUSE_BUTTON_UP) {
+            const auto motion=event.type==SDL_EVENT_MOUSE_MOTION;
+            SDL_FPoint screen{motion?event.motion.x:event.button.x,motion?event.motion.y:event.button.y};
+            if (window_) SDL_RenderCoordinatesFromWindow(renderer_.get(),screen.x,screen.y,&screen.x,&screen.y);
+            else if (!level_.usesViewports()) {
+                SDL_FRect logical{};
+                if (SDL_GetRenderLogicalPresentationRect(renderer_.get(),&logical) && logical.w>0 && logical.h>0)
+                    screen={(screen.x-logical.x)*level_.width/logical.w,(screen.y-logical.y)*level_.height/logical.h};
+            }
+            if (const auto world=worldAt(screen)) {
+                buildPreview_->point=cn::snapToBuildZone(zone,*world);
+                if (!motion && event.button.button==SDL_BUTTON_LEFT) confirmConstruction();
+            }
+        }
+    }
+
+    ResourceProgress resourceProgress(std::string_view id) const {
+        const auto& resources=session_.mapProgress.at({level_.id,level_.mapId}).resources;
+        const auto found=resources.find(id);
+        return found==resources.end()?ResourceProgress{}:found->second;
+    }
+
+    bool gatherResource(const SceneInstance::Trigger& trigger,const cn::ResourceNode& resource) {
+        const auto object=trigger.id;
+        const auto title=translate(trigger.label);
+        const auto toolContainer=resource.toolContainer.empty()?level_.playerContainer:resource.toolContainer;
+        if (session_.health<=0) return false;
+        if (!resource.tool.empty() && !session_.containers.count(toolContainer,resource.tool)) {
+            inventoryNotice(translate("Required tool")+" · "+translate(containerCatalog_.items.at(resource.tool).name));
+            return false;
+        }
+        auto& game=session_.gameVariables;
+        if (resource.energy && game.at(resource.energyVariable)<resource.energy) {
+            inventoryNotice(translate("Not enough energy"));
+            return false;
+        }
+        const auto previous=resourceProgress(object);
+        const int hits=std::min(100000,previous.hits+1);
+        const bool finished=hits>=resource.hits;
+        if (finished) {
+            const auto center=level_.entities.at(object).position.value_or(SDL_FPoint{
+                trigger.bounds.x+trigger.bounds.w/2.f,trigger.bounds.y+trigger.bounds.h/2.f});
+            std::vector<std::pair<cn::WorldItemDefinition,SDL_FPoint>> drops;
+            for (const auto& drop:resource.drops) {
+                const auto position=dropPosition({center.x+drop.x,center.y+drop.y});
+                if (!position) {
+                    inventoryNotice(translate("No room to drop the resources"));
+                    return false;
+                }
+                drops.emplace_back(drop.item,*position);
+            }
+            const auto layer=trigger.layer;
+            if (!resource.depletedState.empty() &&
+                !setObjectState(object,resource.depletedState,game,session_.sceneVariables.at(level_.id))) return false;
+            for (auto& [item,position]:drops) worldItems().drop(std::move(item),position,layer);
+        }
+        if (resource.energy) {
+            auto& energy=game.at(resource.energyVariable);
+            energy=energy.get<std::int64_t>()-resource.energy;
+        }
+        session_.mapProgress.at({level_.id,level_.mapId}).resources[object]={hits,finished};
+        inventoryNotice(finished?translate("Resources gathered"):
+            title+" · "+std::to_string(hits)+"/"+std::to_string(resource.hits));
+        syncWorld();
+        checkpoint();
+        return true;
+    }
+
+    bool deliverCarried(const std::string& target) {
+        const auto* stack=carriedStack();
+        if (!stack || target==level_.carry->target) return false;
+        if (!session_.containers.add(target,stack->item,stack->count,stack->quality)) {
+            inventoryNotice(translate("No space for this item"));
+            return false;
+        }
+        session_.containers.takeSlot(level_.carry->target,1);
+        checkpoint();
+        return true;
+    }
+
+    bool useCraftStation(const cn::CraftStationPoint& point) {
+        if (session_.health<=0) return false;
+        const auto& recipe=craftingCatalog_.recipes.at(point.recipe);
+        const auto& station=craftingCatalog_.stations.at(recipe.station);
+        if (point.acceptCarry && carriedStack()) return deliverCarried(station.input);
+        auto& crafting=session_.crafting;
+        const auto queue=crafting.queue(recipe.station);
+        bool applied;
+        if (station.manual && !queue.empty()) {
+            applied=crafting.work(recipe.station,point.workTicks,session_.containers);
+            if (!applied) inventoryNotice(translate("Waiting for output space"));
+        } else {
+            applied=crafting.start(point.recipe,session_.containers,session_.gameVariables);
+            if (!applied) inventoryNotice(translate("Cannot start this recipe"));
+        }
+        if (!applied) return false;
+        syncWorld();
+        checkpoint();
+        return true;
+    }
+
+    bool spillDefeatedContainers() {
+        auto& world=worldItems();
+        bool changed=false;
+        for (const auto& spill:level_.spillContainers) {
+            if (world.spilled(spill.object)) continue;
+            const auto defeated=level_.combat()->defeatedPosition(spill.object);
+            if (!defeated) continue;
+            const auto position=dropPosition(*defeated);
+            if (!position) continue;
+            const auto capacity=containerCatalog_.containers.at(spill.container).capacity;
+            for (int slot=1;slot<=capacity;++slot)
+                if (const auto* stack=session_.containers.stack(spill.container,slot))
+                    world.drop({*stack},*position,spill.layer);
+            for (int slot=1;slot<=capacity;++slot) session_.containers.takeSlot(spill.container,slot);
+            world.markSpilled(spill.object);
+            changed=true;
+        }
+        return changed;
+    }
+
+    bool stepWorldItems(float dt) {
+        auto& world=worldItems();
+        if (world.items().empty()) return false;
+        std::vector<cn::WorldMagnet> active;
+        for (auto magnet:level_.magnets) {
+            if (!worldObjectVisible(magnet.id)) continue;
+            if (magnet.id==level_.map()->playerObjectId) magnet.position=level_.player;
+            else if (const auto prop=level_.map()->props.find(magnet.id);prop!=level_.map()->props.end())
+                magnet.position=prop->second.position;
+            else if (const auto position=level_.entities.at(magnet.id).position) magnet.position=*position;
+            active.push_back(std::move(magnet));
+        }
+        return world.step(dt,containerCatalog_,session_.containers,active,
+            [this](std::string_view id){ return worldItemVisible(id); });
+    }
+
     bool interact(std::string_view target = {}, const SDL_FPoint* pressed = nullptr, const SDL_FPoint* released = nullptr) {
-        if (!level_.map() || (textNovel_ && novelPausesWorld())) return false;
+        if (!level_.map() || worldStorage_ || buildPreview_ || (textNovel_ && novelPausesWorld())) return false;
         float reach = std::numeric_limits<float>::max();
         const SceneInstance::Trigger* picked = nullptr;
         const SceneInstance::Pickup* item = nullptr;
@@ -3598,6 +4199,25 @@ private:
                 item=&candidate;
             }
         }
+        const std::string* worldItem=nullptr;
+        if (session_.health>0) for (const auto& [id,candidate]:worldItems().items()) {
+            if ((!target.empty() && target!=id) || candidate.definition.stack.count==0 || !worldItemVisible(id)) continue;
+            const auto current=distance(candidate.bounds());
+            if (current<std::min(reach,candidate.definition.reach)) {
+                reach=current;
+                worldItem=&id;
+            }
+        }
+        const std::string* site=nullptr;
+        if (session_.health>0) for (const auto& [id,building]:construction().sites) {
+            if (!target.empty() && target!=id) continue;
+            const auto& blueprint=level_.blueprints.at(building.blueprint);
+            const auto limit=building.remaining || !blueprint.station?24.f:blueprint.station->reach;
+            if (const auto current=distance(level_.map()->furniture.at(id).footprint);current<std::min(reach,limit)) {
+                reach=current;
+                site=&id;
+            }
+        }
         for (auto& candidate : level_.map()->doors) {
             if (candidate.openWhen || (!target.empty() && target != candidate.id)) continue;
             if (const auto current = distance(candidate.bounds); current < std::min(reach, 20.f)) {
@@ -3613,6 +4233,8 @@ private:
             checkpoint();
             return true;
         }
+        if (site) return workConstruction(*site);
+        if (worldItem) return takeWorldItem(*worldItem);
         if (item) {
             if (session_.inventory.collect(items_,item->item,level_.id,item->id)) {
                 inventoryNotice(translate("Picked up")+" · "+translate(items_.item(item->item.item).name));
@@ -3622,7 +4244,21 @@ private:
             inventoryNotice(translate("No space for this item"));
             return false;
         }
-        if (picked) { perform(*picked); return true; }
+        if (picked) {
+            if (const auto* resource=std::get_if<cn::ResourceNode>(&picked->production)) {
+                const auto definition=*resource;
+                return gatherResource(*picked,definition);
+            }
+            if (const auto* station=std::get_if<cn::CraftStationPoint>(&picked->production))
+                return useCraftStation(*station);
+            if (const auto* desk=std::get_if<cn::BuildDesk>(&picked->production)) return beginConstruction(*picked,*desk);
+            if (!picked->container.empty()) {
+                if (picked->acceptCarry && carriedStack()) return deliverCarried(picked->container);
+                return openWorldStorage(*picked);
+            }
+            perform(*picked);
+            return true;
+        }
         return false;
     }
 
@@ -3741,6 +4377,17 @@ private:
         const auto binding=playerInput_.padmap.find(button);
         auto key=binding==playerInput_.padmap.end()?SDL_SCANCODE_UNKNOWN:binding->second;
         SDL_Keymod modifier=SDL_KMOD_NONE;
+        if (buildPreview_ && key==SDL_SCANCODE_UNKNOWN) switch (button) {
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: key=SDL_SCANCODE_LEFT; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: key=SDL_SCANCODE_RIGHT; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: key=SDL_SCANCODE_UP; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: key=SDL_SCANCODE_DOWN; break;
+            case SDL_GAMEPAD_BUTTON_SOUTH: key=SDL_SCANCODE_RETURN; break;
+            case SDL_GAMEPAD_BUTTON_EAST: key=SDL_SCANCODE_ESCAPE; break;
+            case SDL_GAMEPAD_BUTTON_WEST: key=SDL_SCANCODE_R; break;
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: key=SDL_SCANCODE_TAB; break;
+            default: break;
+        }
         if (key==SDL_SCANCODE_UNKNOWN && (!level_.map() || !worldRunning() || pauseMenuOpen_ || menu_!=Menu::None)) {
             if (button==SDL_GAMEPAD_BUTTON_DPAD_DOWN || button==SDL_GAMEPAD_BUTTON_DPAD_RIGHT)
                 key=inventoryOpen_?(button==SDL_GAMEPAD_BUTTON_DPAD_DOWN?SDL_SCANCODE_DOWN:SDL_SCANCODE_RIGHT):SDL_SCANCODE_TAB;
@@ -3801,6 +4448,10 @@ private:
             else handleUi(event);
             return;
         }
+        if (buildPreview_) {
+            handleBuildPreview(event);
+            return;
+        }
         if (inventoryOpen_) {
             if (event.type==SDL_EVENT_KEY_DOWN) inventoryKey(event.key.scancode,event.key.repeat);
             else handleUi(event);
@@ -3808,6 +4459,12 @@ private:
         }
         if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_ESCAPE && itemMenu_) {
             itemMenu_.reset();
+            return;
+        }
+        if (worldStorage_) {
+            if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_ESCAPE)
+                closeWorldStorage();
+            else handleUi(event);
             return;
         }
         if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.scancode==SDL_SCANCODE_ESCAPE)
@@ -3962,7 +4619,9 @@ private:
             if (novelBlocksGameplay()) { nextLine(); return; }
             interact();
         }
-        if (key==SDL_SCANCODE_G && level_.map() && !novelBlocksGameplay()) grabProp();
+        if (key==SDL_SCANCODE_DELETE && level_.map() && session_.health>0 && !novelBlocksGameplay())
+            demolishConstruction();
+        if (key==SDL_SCANCODE_G && level_.map() && !novelBlocksGameplay() && !dropCarried()) grabProp();
         if (key == SDL_SCANCODE_F && level_.map()) {
             if (items_.layout.empty()) level_.map()->lamp = !level_.map()->lamp;
             else if (!novelBlocksGameplay()) {
@@ -4012,7 +4671,7 @@ private:
 
     bool worldRunning() const {
         // A mapless scene can run its own script-driven UI under a modal Canvas.
-        return !debugOpen_ && !inventoryOpen_ && !novelPausesWorld() && (!level_.map() || !hasModalInterface());
+        return !debugOpen_ && !buildPreview_ && !inventoryOpen_ && !novelPausesWorld() && (!level_.map() || !hasModalInterface());
     }
 
     void debugCommand(std::string_view line) {
@@ -4046,8 +4705,12 @@ private:
                 bool valid=bool(input>>id);
                 if (valid && !claim && !done()) valid=bool(input>>count);
                 changed=valid && done() && count>=1 && count<=100000 && questAction(id,claim,count);
+            } else if (command=="map_geometry" && done()) {
+                debugMapGeometry_=!debugMapGeometry_;
+                debugResult_=debugMapGeometry_?"Map geometry on":"Map geometry off";
+                return;
             } else if (command=="help") {
-                debugResult_="teleport x y | give container item [count quality] | time [day seconds] | quest id | quest.signal event | quest.claim id";
+                debugResult_="teleport x y | give container item [count quality] | time [day seconds] | quest id | quest.signal event | quest.claim id | map_geometry";
                 return;
             }
             debugResult_=changed?"OK":"Command rejected. Enter help for syntax.";
@@ -4162,6 +4825,7 @@ private:
         if (level_.combat()) {
             if (std::exchange(strikeRequested_,false)) level_.combat()->strike(level_.player,level_.facing,1+int(playerUpgrade("heavyStrike")));
             bool changed=level_.combat()->step(dt,level_.player,session_.gameVariables);
+            changed=spillDefeatedContainers() || changed;
             session_.health=level_.combat()->lives();
             if (!level_.combatClearedFlag.empty() && level_.combat()->cleared() && !flag(level_.combatClearedFlag)) {
                 session_.gameVariables.at(level_.combatClearedFlag)=true;
@@ -4174,9 +4838,11 @@ private:
             }
             if (level_.combat()->lives()==0) { level_.walkTime=0; return; }
         }
+        if (stepWorldItems(dt)) checkpoint();
         const auto length=std::hypot(input.x,input.y);
         if (length == 0) { level_.walkTime = 0; return; }
-        const auto drag=grabbedProp_.empty()?1.f:level_.portable.at(grabbedProp_).speedFactor;
+        const auto drag=(grabbedProp_.empty()?1.f:level_.portable.at(grabbedProp_).speedFactor)*
+            (carriedStack()?level_.carry->speedFactor:1.f);
         const auto distance=dt*level_.map()->playerSpeed*(speedBoost_>0.f?1.25f:1.f)*(playerUpgrade("lightBoots")?1.1f:1.f)*drag;
         move(input.x/length*distance,input.y/length*distance,dt);
     }
@@ -4219,10 +4885,8 @@ private:
             if (animation.clip.empty() || std::ranges::find(suppressed,id)!=suppressed.end()) continue;
             auto point=animation.anchor;
             if (id==map.playerObjectId) point=level_.player;
-            else if (const auto geometry=map.furniture.find(id);geometry!=map.furniture.end()) {
-                const auto& bounds=geometry->second.footprint;
-                point={bounds.x+bounds.w*.5f,bounds.y+bounds.h};
-            } else if (const auto npc=level_.npcs.find(id);npc!=level_.npcs.end()) point=npc->second.position;
+            else if (const auto geometry=map.furniture.find(id);geometry!=map.furniture.end()) point=geometry->second.feet();
+            else if (const auto npc=level_.npcs.find(id);npc!=level_.npcs.end()) point=npc->second.position;
             const auto& frame=animation.data.clips.at(animation.clip).frames[animation.frame];
             for (const auto& layer:frame.layers) {
                 std::optional<SDL_FRect> source;
@@ -4414,6 +5078,31 @@ private:
         std::vector<std::string_view> picked;
         for (const auto& id:session_.inventory.pickups(level_.id)) picked.push_back(id);
         for (const auto& [id,condition]:level_.visibility) if (!meets(condition)) picked.push_back(id);
+        for (const auto& [id,item]:level_.authoredItems) picked.push_back(id);
+        const auto submitItem=[&](const cn::WorldItem& item) {
+            const auto& asset=containerCatalog_.items.at(item.definition.stack.item);
+            const auto& image=asset.worldSprite.empty()?asset.icon:asset.worldSprite;
+            actorSprites_.push_back(cn::worldItemSprite(item,image.empty()?fs::path{}:project_.root()/image));
+        };
+        if (level_.map()) {
+            for (const auto& [id,item]:worldItems().items())
+                if (item.definition.stack.count>0 && worldItemVisible(id)) submitItem(item);
+            if (const auto* stack=carriedStack()) {
+                const auto point=SDL_FPoint{level_.player.x+12.f*level_.facing.x,level_.player.y-15.f};
+                auto carried=cn::WorldItem{{*stack,20.f,24.f,0.f,true},point,{},level_.map()->playerLayer};
+                submitItem(carried);
+                actorSprites_.back().depth=level_.player.y+1.f;
+            }
+        }
+        if (buildPreview_) {
+            const auto& zone=level_.buildZones.at(buildPreview_->zone);
+            const auto& blueprint=level_.blueprints.at(zone.blueprints.at(buildPreview_->selected));
+            auto candidate=constructionCandidate(zone,blueprint);
+            for (auto& sprite:candidate.artwork.sprites) {
+                sprite.opacity*=.55f;
+                actorSprites_.push_back(std::move(sprite));
+            }
+        }
         submitAnimations(picked);
         std::ranges::sort(picked);
         return picked;
@@ -4428,17 +5117,67 @@ private:
                                     level_.walkTime,actorSprites_,lights,profile);
         if (level_.combat()) level_.combat()->drawEffects(renderer_.get(),origin);
         level_.world->effects.draw(renderer_.get(),activeWeather(),origin,width,height);
+        if (buildPreview_) {
+            const auto& zone=level_.buildZones.at(buildPreview_->zone);
+            const auto& blueprint=level_.blueprints.at(zone.blueprints.at(buildPreview_->selected));
+            const auto candidate=constructionCandidate(zone,blueprint);
+            const SDL_FRect boundary{zone.x-origin.x,zone.y-origin.y,zone.width,zone.height};
+            const auto footprint=candidate.artwork.furniture.footprint;
+            const SDL_FRect outline{footprint.x-origin.x,footprint.y-origin.y,footprint.w,footprint.h};
+            SDL_SetRenderDrawColor(renderer_.get(),198,176,112,255);
+            SDL_RenderRect(renderer_.get(),&boundary);
+            SDL_SetRenderDrawColor(renderer_.get(),222,130,96,255);
+            for (const auto& reservation:zone.reserved) {
+                const SDL_FRect area{reservation.x-origin.x,reservation.y-origin.y,reservation.width,reservation.height};
+                SDL_RenderRect(renderer_.get(),&area);
+            }
+            const auto tint=candidate.refused?SDL_Color{223,104,96,255}:SDL_Color{116,217,144,255};
+            SDL_SetRenderDrawColor(renderer_.get(),tint.r,tint.g,tint.b,tint.a);
+            SDL_RenderRect(renderer_.get(),&outline);
+        }
+        if (debugMapGeometry_) {
+            const auto& map=*level_.map();
+            std::vector<cn::MapInteractionArea> interactions;
+            interactions.reserve(level_.triggers.size()+level_.pickups.size()+map.doors.size());
+            for (const auto& trigger:level_.triggers)
+                if (available(trigger)) interactions.push_back({trigger.bounds,trigger.onEnter?0.f:trigger.reach});
+            for (const auto& pickup:level_.pickups)
+                if (!session_.inventory.picked(level_.id,pickup.id))
+                    interactions.push_back({pickup.bounds,pickup.item.reach});
+            for (const auto& door:map.doors)
+                if (!door.openWhen) interactions.push_back({door.bounds,20.f});
+            cn::drawMapGeometry(renderer_.get(),map,viewport,level_.player,interactions);
+        }
     }
 
     std::string interactionHint() const {
-        if (!level_.map() || !level_.drawWorld || pauseMenuOpen_ || inventoryOpen_ || novelBlocksGameplay() ||
+        if (buildPreview_) {
+            const auto& zone=level_.buildZones.at(buildPreview_->zone);
+            const auto& blueprint=level_.blueprints.at(zone.blueprints.at(buildPreview_->selected));
+            const auto candidate=constructionCandidate(zone,blueprint);
+            return translate(blueprint.name)+" · "+(candidate.refused?translate(candidate.refused):translate("Enter to build"))+
+                (blueprint.rotatable?" · "+translate("R to rotate"):std::string{})+
+                (zone.blueprints.size()>1?" · "+translate("Tab to change blueprint"):std::string{});
+        }
+        if (!level_.map() || !level_.drawWorld || pauseMenuOpen_ || inventoryOpen_ || worldStorage_ || novelBlocksGameplay() ||
             !project_.data.value("interactionHints",false)) return {};
         std::string label;
         float best=std::numeric_limits<float>::max();
         for (const auto& candidate:level_.triggers) {
             if (candidate.onEnter || !available(candidate) || candidate.label.empty()) continue;
             const auto distance=distanceTo(candidate.bounds);
-            if (distance<std::min(best,candidate.reach)) { label=candidate.label; best=distance; }
+            if (distance>=std::min(best,candidate.reach)) continue;
+            label=candidate.label;
+            best=distance;
+            if (const auto* resource=std::get_if<cn::ResourceNode>(&candidate.production))
+                label+=" · "+std::to_string(resourceProgress(candidate.id).hits)+"/"+std::to_string(resource->hits);
+            if (const auto* station=std::get_if<cn::CraftStationPoint>(&candidate.production)) {
+                const auto queue=session_.crafting.queue(craftingCatalog_.recipes.at(station->recipe).station);
+                if (!queue.empty()) {
+                    const auto seconds=std::ceil(queue.front().at("seconds").get<double>());
+                    label+=" · "+(seconds>0?std::to_string(static_cast<int>(seconds))+" s":translate("Waiting for output space"));
+                }
+            }
         }
         for (const auto& candidate:level_.pickups) {
             if (session_.inventory.picked(level_.id,candidate.id)) continue;
@@ -4447,6 +5186,24 @@ private:
                 label=items_.item(candidate.item.item).name;
                 best=distance;
             }
+        }
+        for (const auto& [id,item]:worldItems().items()) {
+            if (item.definition.stack.count==0 || !worldItemVisible(id)) continue;
+            const auto range=distanceTo(item.bounds());
+            if (range<std::min(best,item.definition.reach)) {
+                best=range;
+                label=translate(containerCatalog_.items.at(item.definition.stack.item).name);
+                if (item.definition.stack.count>1) label+=" × "+std::to_string(item.definition.stack.count);
+            }
+        }
+        for (const auto& [id,site]:construction().sites) {
+            const auto distance=distanceTo(level_.map()->furniture.at(id).footprint);
+            const auto& blueprint=level_.blueprints.at(site.blueprint);
+            const auto reach=site.remaining || !blueprint.station?24.f:blueprint.station->reach;
+            if (distance>=std::min(best,reach)) continue;
+            best=distance;
+            label=blueprint.name;
+            if (site.remaining) label+=" · "+std::to_string(blueprint.steps-site.remaining)+"/"+std::to_string(blueprint.steps);
         }
         return label.empty()?label:"[E] "+translate(label);
     }
@@ -4490,6 +5247,7 @@ private:
     }
 
     void draw(cn::FrameProfile* profile) {
+        if (buildPreview_ && !canBuildHere()) buildPreview_.reset();
         cn::ProfileTimer worldTimer(profile?&profile->worldMs:nullptr);
         SDL_SetRenderDrawColor(renderer_.get(),32,25,32,255);
         SDL_RenderClear(renderer_.get());

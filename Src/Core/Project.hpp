@@ -90,6 +90,10 @@ struct Project {
     Json readScene(std::string_view id) const;
     void indexMapAssets();
     std::string name() const { return data.at("name"); }
+    std::string language() const {
+        const auto configured=data.value("language",std::string{});
+        return configured.empty()?"en":configured;
+    }
     std::string startupScene() const { return data.at("startup").at("scene"); }
     bool locked() const { return data.value("runtime", std::string{}) == "locked"; }
     Json validate() const;

@@ -37,6 +37,7 @@ public:
     void setRootGizmos(const Json& scene,const Json* map);
     void selectObject(const std::string& id);
     void showCombatGuides(bool visible);
+    void showMapGeometry(bool visible);
     void setCombatPreview(const Json& combat);
     void frameSelection();
     void frameMap();
@@ -144,6 +145,7 @@ private:
     std::vector<CameraGuide> cameraGuides_;
     std::vector<ActorRoute> actorRoutes_;
     bool combatGuidesVisible_=true;
+    bool mapGeometryVisible_=false;
     std::vector<std::string> selection_;
     std::set<std::string> hidden_;
     std::map<std::string_view,std::vector<const MapSprite*>> objectSprites_;

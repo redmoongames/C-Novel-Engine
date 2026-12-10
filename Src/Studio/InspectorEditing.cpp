@@ -1,6 +1,8 @@
+#include "Core/Production.hpp"
 #include "Core/Combat.hpp"
 #include "Core/GameScreen.hpp"
 #include "Studio/InspectorEditing.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/SmartTile.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Core/Inventory.hpp"
@@ -75,7 +77,7 @@ void validateSpritePlacement(const Project& project,Json& node,const Json& scene
 }
 
 void setProperty(Json& node,const InspectorEdit& edit) {
-    if (edit.value.is_null() && (edit.field=="enabledWhen" || edit.field=="openWhen"))
+    if (edit.value.is_null() && (edit.field=="enabledWhen" || edit.field=="openWhen" || edit.field=="colliderBounds"))
         node.erase(edit.field);
     else node[edit.field]=edit.value;
 }
@@ -129,6 +131,23 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
     if (edit.section=="component") {
         if (ids.size()!=1) throw std::runtime_error("Выберите один объект");
         setObjectComponent(project,document,ids.front(),edit.field,edit.value);
+        return;
+    }
+    if (edit.section=="container" || edit.section=="containerWorld" || edit.section=="itemWorld" ||
+        edit.section=="inventoryMagnet" || edit.section=="carry" ||
+        edit.section=="resourceNode" || edit.section=="craftStation" || edit.section=="buildZone" || edit.section=="buildDesk") {
+        if (ids.size()!=1) throw std::runtime_error("Выберите один объект");
+        const auto* node=findNode(document.data.at("objects"),ids.front());
+        if (!node) throw std::runtime_error("Объект исчез из открытой сцены");
+        auto settings=node->at(edit.section);
+        if (edit.field=="capacity" || edit.field=="stackLimit" || edit.field=="count" || edit.field=="quality" ||
+            edit.field=="hits" || edit.field=="energy" || edit.field=="workTicks") settings[edit.field]=edit.value.get<int>();
+        else if (edit.section=="container" && edit.field=="target" && edit.value=="") {
+            settings["target"]="";
+            if (!settings.contains("capacity")) settings["capacity"]=8;
+        }
+        else settings[edit.field]=edit.value;
+        setObjectComponent(project,document,ids.front(),edit.section,settings);
         return;
     }
     if (pathField(edit.field)) checkAsset(project,edit.value);
@@ -303,6 +322,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 target["orderInLayers"]=static_cast<int>(order);
                 target.erase("foreground");
             } else setProperty(target,edit);
+            if (edit.section=="novelView") readNovelView(project,*node);
             if (edit.section=="crtScanlines") {
                 const auto scanlines=readCrtScanlines(*node);
                 if (edit.field=="pitch") {
@@ -331,6 +351,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 if (type=="Interface" && edit.field=="asset" && !edit.value.get_ref<const std::string&>().empty()) {
                     const auto file=project.asset(edit.value);
                     if (file.extension()!=".ui" || uiDocument(file).version==1) interfaceElements(file,UiRole::Rpg);
+                    if (node->contains("novelView")) textNovelView(file);
                     for (const auto& owner:data.at("objects"))
                         if (owner.value("viewCanvas",std::string{})==id) textNovelView(file);
                 }

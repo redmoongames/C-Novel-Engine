@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "object": {
+    "type": "Object",
+    "name": "Garden Bench",
+    "sprite": {
+      "asset": "Assets/Asset-Store/C-Novel/Construction/garden-bench.png",
+      "anchorAtPosition": true,
+      "anchorX": 16,
+      "anchorY": 17,
+      "width": 32,
+      "height": 24
+    },
+    "collider": true,
+    "colliderBounds": [
+      -14,
+      -3,
+      28,
+      8
+    ]
+  }
+}

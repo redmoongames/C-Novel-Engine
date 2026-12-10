@@ -1,9 +1,14 @@
+#include "Core/Construction.hpp"
+#include "Core/ItemContainers.hpp"
 #include "Studio/Qt/MapCanvas.hpp"
 #include "Studio/Qt/AssetEditor.hpp"
 #include "Studio/Qt/ProjectLauncher.hpp"
 #include "Studio/Qt/ProjectCreationPage.hpp"
 #include "Studio/Qt/AssetStorePanel.hpp"
 #include "Core/ProjectDirectory.hpp"
+#include "Core/AssetPackage.hpp"
+#include "Core/ProjectPreparation.hpp"
+#include "Studio/NovelChapter.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
 #include "Studio/HierarchyEditing.hpp"
@@ -2741,6 +2746,35 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         studio.findChild<QAction*>("redoScene")->trigger();
         require(canvas->world()->furniture.at(worldItemId).artwork.w==160,"Redo restores the state artwork edit");
         const auto itemAt=inspectorPosition(studio);
+        selectInspectorMenuAction(*button("inspectorAddComponent"),QStringLiteral("Sprite"));
+        auto* anchorMode=inspector->widget()->findChild<QCheckBox*>("inspector.sprite.anchorAtPosition");
+        require(anchorMode && !anchorMode->isChecked(),"A regular Sprite can opt into anchored coordinates");
+        anchorMode->click();
+        const auto anchored=canvas->world()->furniture.at(worldItemId);
+        require(anchored.artwork.x==itemAt.x()-80 && anchored.artwork.y==itemAt.y()-180 &&
+                anchored.feet().x==itemAt.x() && anchored.feet().y==itemAt.y(),
+                "The map canvas previews the authored state about the new Sprite anchor");
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            const double bounds[]{-8,-6,16,8};
+            for (int i=0;i<4;++i) {
+                auto* field=dialog->findChild<QDoubleSpinBox*>(QStringLiteral("colliderBound%1").arg(i));
+                if (!field) { dialog->reject(); return; }
+                field->setValue(bounds[i]);
+            }
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        });
+        button("editColliderBounds")->click();
+        const auto edited=canvas->world()->furniture.at(worldItemId);
+        require(edited.footprint.x==itemAt.x()-8 && edited.footprint.y==itemAt.y()-6 &&
+                edited.footprint.w==16 && edited.footprint.h==8 && edited.artwork.x==anchored.artwork.x,
+                "The collider editor changes contact geometry independently of the Sprite anchor");
+        studio.findChild<QAction*>("undoScene")->trigger();
+        require(canvas->world()->furniture.at(worldItemId).footprint.w==anchored.footprint.w,
+                "Undo restores automatic collider bounds");
+        studio.findChild<QAction*>("redoScene")->trigger();
+        require(canvas->world()->furniture.at(worldItemId).footprint.h==8,"Redo reapplies custom collider bounds");
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
         auto* mechanicGrid=inspector->widget()->findChild<QComboBox*>("inspector..tileSize");
         require(mechanicGrid,"The mechanic exposes the shared grid");
@@ -3223,12 +3257,19 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     const auto catalog=assetCatalog(packages,{});
     const std::set<std::string> fontTitles{"Not Jam Novel 16","Not Jam Laika 14","Vyaz Pixel","Tiny5",
                                            "Departure Mono","Press Start 2P","Bone Pixel"};
-    require(catalog.errors.empty() && catalog.packages.size()==6+fontTitles.size(),
-            "Studio should ship the five Locked packs and seven readable font packs");
+    require(catalog.errors.empty(),"All bundled Asset Store manifests must load");
+    for (const auto* id:{"Visual-Novel","Achievements","Steam-Publishing","Construction","Container-World","Inventory","Locked-Furniture"}) {
+        require(std::ranges::find(catalog.packages,std::string(id),&AssetPackage::id)!=catalog.packages.end(),
+                (std::string("Missing bundled Asset Store package: ")+id).c_str());
+    }
+    const auto inventory=std::ranges::find(catalog.packages,std::string("Inventory"),&AssetPackage::id);
+    require(inventory!=catalog.packages.end(),"The Inventory sample should appear in Asset Store");
     const auto before=cn::readText(project.manifest);
 
     {
         const auto empty=cn::Project::create(root,"Empty Tiles",starter);
+        require(importAssetPackage(empty,*inventory) && cn::readContainerCatalog(empty).items.contains("cne.inventory.token"),
+                "Installing Inventory should register its Item assets in a new project");
         StudioWindow studio;
         studio.openProject(empty.manifest,"interactions");
         studio.show();
@@ -3252,6 +3293,128 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         studio.findChild<QAction*>("visualOpenTilePalette")->trigger();
         require(sets->count()>0 && sceneCanvas(studio,"interactions")->world()->atlases.empty(),
                 "Imported atlases should appear in the project palette without attaching them all to the map");
+
+        qt::AssetStorePanel cleanStore(packages,root/"Library");
+        cleanStore.setProject(&empty);
+        cleanStore.show();
+        auto* cleanCards=cleanStore.findChild<QListWidget*>("assetStorePackages");
+        const auto cards=cleanCards->findItems("Container World",Qt::MatchExactly);
+        require(cards.size()==1 && !cn::hasContainerWorldPackage(empty),"A new project offers the Container World package");
+        cleanCards->setCurrentItem(cards.front());
+        cleanStore.findChild<QPushButton*>("assetStoreImport")->click();
+        require(cn::hasContainerWorldPackage(empty),"Asset Store must enable Container World in the current project");
+        cleanStore.hide();
+
+        auto* mechanic=tree->currentItem()->parent();
+        tree->setCurrentItem(mechanic->child(3));
+        auto* creation=studio.findChild<QPushButton*>("hierarchyAdd")->menu();
+        QMetaObject::invokeMethod(creation,"aboutToShow");
+        creation->findChild<QAction*>("createMapObject")->trigger();
+        const auto chestId=tree->currentItem()->data(0,Qt::UserRole).toString().toStdString();
+        selectInspectorMenuAction(*studio.findChild<QPushButton*>("inspectorAddComponent"),"Container");
+        selectInspectorMenuAction(*studio.findChild<QPushButton*>("inspectorAddComponent"),"Container World");
+        require(studio.findChild<QDoubleSpinBox*>("inspector.container.capacity") &&
+                studio.findChild<QDoubleSpinBox*>("inspector.containerWorld.reach"),
+                "Installed components must appear with editable parameters in the Inspector");
+        studio.findChild<QAction*>("saveScene")->trigger();
+        auto authored=empty.readScene("interactions");
+        const auto* chest=cn::findNode(authored.at("objects"),chestId);
+        require(chest && chest->contains("container") && chest->contains("containerWorld"),
+                "Studio must round-trip both components through the scene format");
+
+        const auto prefab=empty.asset("Assets/StorageChest.prefab");
+        cn::writeJson(prefab,cn::prefabFromObject(*chest));
+        auto* browser=studio.findChild<QTreeView*>("projectAssets");
+        const auto instantiate=[&]{
+            auto* menu=assetMenu(*browser,prefab);
+            auto* command=menu->findChild<QAction*>("useAssetOnMap");
+            require(command && command->isEnabled(),"A Container prefab must be placeable on the map");
+            menu->close();
+            command->trigger();
+            return tree->currentItem()->data(0,Qt::UserRole).toString().toStdString();
+        };
+        const auto first=instantiate(),second=instantiate();
+        require(first!=second,"Prefab placements must receive unique object IDs");
+        studio.findChild<QAction*>("saveScene")->trigger();
+        authored=empty.readScene("interactions");
+        const auto catalog=cn::readWorldContainerCatalog(empty);
+        const auto containerId=[&](const std::string& id) {
+            return cn::objectContainerId("interactions",*cn::findNode(authored.at("objects"),id));
+        };
+        require(containerId(first)!=containerId(second) && catalog.containers.contains(containerId(first)) &&
+                catalog.containers.contains(containerId(second)),
+                "Two placements of the same prefab must create independent Containers");
+    }
+
+    {
+        const auto example=cn::Project::create(root,"Construction Example",starter);
+        const auto construction=std::ranges::find(catalog.packages,std::string("Construction"),&AssetPackage::id);
+        require(construction!=catalog.packages.end() && !cn::hasConstructionPackage(example),
+                "A clean project can select Construction separately");
+        const auto library=root/"Construction Library";
+        qt::AssetStorePanel store(packages,library);
+        store.setProject(&example);
+        store.show();
+        auto* cards=store.findChild<QListWidget*>("assetStorePackages");
+        auto* install=store.findChild<QPushButton*>("assetStoreImport");
+        cards->setCurrentItem(cards->findItems("Construction",Qt::MatchExactly).front());
+        install->click();
+        require(cn::hasConstructionPackage(example) && !cn::hasContainerWorldPackage(example),
+                "Construction installs without Container World");
+        const auto folder=example.asset(construction->projectFolder());
+        const auto blueprint=folder/"garden-bench.blueprint";
+        auto authored=cn::readJson(blueprint);
+        authored["name"]="Author's bench";
+        cn::writeJson(blueprint,authored);
+
+        const auto next=library/"C-Novel/Construction/0.1.1";
+        fs::create_directories(next.parent_path());
+        fs::copy(construction->directory,next,fs::copy_options::recursive);
+        auto manifest=cn::readJson(next/"package.json");
+        manifest["version"]="0.1.1";
+        cn::writeJson(next/"package.json",manifest);
+        cn::writeText(next/"Content/changes.txt","New example notes");
+        qt::AssetStorePanel updateStore(packages,library);
+        updateStore.setProject(&example);
+        updateStore.show();
+        auto* versions=updateStore.findChild<QListWidget*>("assetStorePackages");
+        versions->setCurrentItem(versions->findItems("Construction",Qt::MatchExactly).front());
+        auto* update=updateStore.findChild<QPushButton*>("assetStoreImport");
+        require(update->isEnabled(),"A compatible Construction update must be available in the Store");
+        update->click();
+        require(cn::readJson(folder/"package.json").at("version")=="0.1.1" &&
+                cn::readJson(blueprint)==authored && cn::readText(folder/"changes.txt")=="New example notes",
+                "Construction updates add files and preserve author edits");
+        require(!update->isEnabled(),"Installing the same version twice must be unnecessary");
+
+        StudioWindow studio;
+        studio.openProject(example.manifest,"interactions");
+        studio.show();
+        studio.findChild<QPushButton*>("addInspectorTopDownMechanic")->click();
+        auto* tree=studio.findChild<QTreeWidget*>("sceneHierarchy");
+        auto* items=tree->currentItem()->child(3);
+        require(items,"A new Top Down Mechanic contains a Map Items branch");
+        const auto itemsId=items->data(0,Qt::UserRole).toString().toStdString();
+        auto* creation=studio.findChild<QPushButton*>("hierarchyAdd")->menu();
+        const auto place=[&] {
+            tree->setCurrentItem(hierarchyItem(*tree,itemsId));
+            QMetaObject::invokeMethod(creation,"aboutToShow");
+            auto* action=creation->findChild<QAction*>("createMapObject");
+            require(action,"Map Items must offer a world object for Construction");
+            action->trigger();
+            return tree->currentItem()->data(0,Qt::UserRole).toString().toStdString();
+        };
+        const auto zoneId=place();
+        selectInspectorMenuAction(*studio.findChild<QPushButton*>("inspectorAddComponent"),"Build Zone");
+        const auto deskId=place();
+        selectInspectorMenuAction(*studio.findChild<QPushButton*>("inspectorAddComponent"),"Build Desk");
+        studio.findChild<QAction*>("saveScene")->trigger();
+        const auto scene=example.readScene("interactions");
+        const auto* zone=cn::findNode(scene.at("objects"),zoneId);
+        const auto* desk=cn::findNode(scene.at("objects"),deskId);
+        require(zone && desk && zone->at("buildZone").at("materials")=="" &&
+                desk->at("buildDesk").at("zone")==zoneId,
+                "The example can be authored with both installed components in a clean project");
     }
 
     qt::AssetStorePanel panel(packages,root/"Library");
@@ -3338,6 +3501,287 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                 "Reimporting a pack should keep the existing author files");
     }
     require(cn::readText(project.manifest)==before,"Import must not rewrite the game project manifest");
+    const auto inventoryItems=cn::readContainerCatalog(project);
+    const auto& token=inventoryItems.items.at("cne.inventory.token");
+    require(token.stackLimit==64 && token.icon==inventory->projectFolder()+"/token.png" && token.worldSprite==token.icon,
+            "The same packaged Item should be available with its assets in an existing project");
+
+    {
+        const auto pack=std::ranges::find(catalog.packages,std::string("Steam-Publishing"),&AssetPackage::id);
+        require(pack!=catalog.packages.end(),"The Steam Publishing package must be bundled");
+        StudioWindow studio;
+        studio.openProject(project.manifest,"interactions");
+        studio.show();
+        studio.findChild<QAction*>("openAssetStore")->trigger();
+        auto* list=studio.findChild<QListWidget*>("assetStorePackages");
+        const auto achievements=std::ranges::find(catalog.packages,std::string("Achievements"),&AssetPackage::id);
+        require(achievements!=catalog.packages.end(),"The Achievements package must be bundled");
+        const auto gameCards=list->findItems(QString::fromStdString(achievements->title),Qt::MatchExactly);
+        require(gameCards.size()==1,"The Store must show the Achievements package");
+        list->setCurrentItem(gameCards.front());
+        auto* editAchievements=studio.findChild<QPushButton*>("assetStoreConfigureAchievements");
+        require(editAchievements && editAchievements->isVisible(),"The imported package must offer game achievement settings");
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* table=dialog->findChild<QTableWidget*>("projectAchievements");
+            if (table) {
+                table->insertRow(0);
+                table->setItem(0,0,new QTableWidgetItem("ending.first"));
+                dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            }
+            if (dialog->isVisible()) dialog->reject();
+        });
+        editAchievements->click();
+        const auto game=cn::Project::open(project.manifest).data;
+        require(!game.contains("steam") && game.at("variables").at("achievement_ending_first")==false &&
+                !game.at("modules").at("achievements").at("entries").at("ending.first").contains("steam"),
+                "Game achievements must work without Steam settings");
+        const auto cards=list->findItems(QString::fromStdString(pack->title),Qt::MatchExactly);
+        require(cards.size()==1,"The Store must show the Steam Publishing package");
+        list->setCurrentItem(cards.front());
+        auto* configure=studio.findChild<QPushButton*>("assetStoreConfigureSteam");
+        require(configure && configure->isVisible(),"The imported package must offer Steam settings");
+        bool configured=false;
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* app=dialog->findChild<QLineEdit*>("steamAppId");
+            auto* slug=dialog->findChild<QLineEdit*>("steamSaveProfileId");
+            auto* table=dialog->findChild<QTableWidget*>("steamAchievements");
+            if (app && slug && table && table->rowCount()==1) {
+                app->setText("1234560");
+                slug->setText("catalog-project");
+                table->setItem(0,2,new QTableWidgetItem("ACH_FIRST_ENDING"));
+                dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+                configured=!dialog->isVisible();
+            }
+            if (!configured) dialog->reject();
+        });
+        configure->click();
+        const auto data=cn::Project::open(project.manifest).data;
+        require(configured && data.at("steam").at("appId")==1234560 &&
+                data.at("variables")==game.at("variables") && data.at("modules")==game.at("modules") &&
+                data.at("steam").at("achievements").at("ending.first")=="ACH_FIRST_ENDING",
+                "Studio must save the Steam mapping separately from the game achievement");
+    }
+
+    const auto selectNovelCard=[&](StudioWindow& studio){
+        studio.findChild<QAction*>("openAssetStore")->trigger();
+        auto* list=studio.findChild<QListWidget*>("assetStorePackages");
+        const auto cards=list->findItems("Visual Novel · Beta",Qt::MatchExactly);
+        require(cards.size()==1,"The Store must show the latest official Visual Novel package");
+        list->setCurrentItem(cards.front());
+    };
+    const auto startChapter=[&](StudioWindow& studio,QMessageBox::StandardButton answer){
+        selectNovelCard(studio);
+        auto* create=studio.findChild<QPushButton*>("assetStoreCreateNovel");
+        auto* install=studio.findChild<QPushButton*>("assetStoreImport");
+        if (install->isEnabled()) install->click();
+        require(create && create->isVisible(),"The installed Preview offers Create Novel");
+        QTimer::singleShot(0,&studio,[answer]{
+            if (auto* message=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                message->button(answer)->click();
+        });
+        create->click();
+    };
+    {
+        StudioWindow studio;
+        const auto previousScene=project.readScene("interactions");
+        auto configured=cn::Project::open(project.manifest);
+        const auto authorPause=configured.asset("Assets/UI/author-pause.ui");
+        const auto authorMarkup="<rml version=\"2\" role=\"rpg\" input=\"modal\"><body>Author Pause</body></rml>";
+        cn::writeText(authorPause,authorMarkup);
+        configured.data["pauseMenu"]="Assets/UI/author-pause.ui";
+        cn::writeJson(configured.manifest,configured.data);
+        studio.openProject(project.manifest,"interactions");
+        studio.show();
+        startChapter(studio,QMessageBox::No);
+        const auto after=cn::Project::open(project.manifest);
+        require(after.startupScene()==project.startupScene() && after.readScene("interactions")==previousScene &&
+                after.data.at("pauseMenu")==configured.data.at("pauseMenu") &&
+                after.data.at("scenes").contains("visual_novel_menu") && cn::prepareProject(after).at("ok")==true,
+                "Creating a chapter in a game must preserve its starting scene, menu binding, and existing scene");
+        auto* browser=studio.findChild<QTreeView*>("projectAssets");
+        const auto prefab=after.asset(cn::visualNovelPackage.folder()+"/Prefabs/pause-novel-menu.prefab");
+        const auto folder=QString::fromStdU16String(prefab.parent_path().u16string());
+        const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
+        require(QTest::qWaitFor([&]{return model->index(folder).isValid();},3000),"Menu prefabs must be listed in Assets");
+        browser->setRootIndex(model->index(folder));
+        const auto usePause=[&](QMessageBox::StandardButton answer){
+            auto* menu=assetMenu(*browser,prefab);
+            auto* action=menu->findChild<QAction*>("useNovelMenuPrefab");
+            require(action,"The Assets context menu must recognize a menu prefab");
+            QTimer::singleShot(0,&studio,[answer]{
+                if (auto* dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) dialog->button(answer)->click();
+            });
+            QTest::mouseClick(menu,Qt::LeftButton,Qt::NoModifier,menu->actionGeometry(action).center());
+        };
+        usePause(QMessageBox::Cancel);
+        require(cn::Project::open(project.manifest).data==after.data,"Cancel must preserve the bound author menu");
+        usePause(QMessageBox::Yes);
+        const auto replaced=cn::Project::open(project.manifest);
+        auto expected=after.data;
+        expected["pauseMenu"]="Assets/UI/Novel-Menus/novel_pause/screen.ui";
+        require(replaced.data==expected && replaced.readScene("interactions")==previousScene &&
+                cn::readText(authorPause)==authorMarkup && cn::prepareProject(replaced).at("ok")==true,
+                "Only the requested binding may change, preserving Steam metadata, RPG scenes, and the original pause file");
+        browser->setRootIndex(model->index(folder));
+        auto* menu=assetMenu(*browser,prefab.parent_path()/"main-novel-menu.prefab");
+        auto* action=menu->findChild<QAction*>("useNovelMenuPrefab");
+        require(action,"The main menu prefab must expose its scene creation action");
+        QTimer::singleShot(0,&studio,[]{
+            if (auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
+                auto* start=dialog->findChild<QComboBox*>("novelMenuStart");
+                if (start) { start->setCurrentText("visual_novel_phone"); dialog->accept(); }
+                else dialog->reject();
+            }
+        });
+        QTest::mouseClick(menu,Qt::LeftButton,Qt::NoModifier,menu->actionGeometry(action).center());
+        const auto created=cn::Project::open(project.manifest);
+        require(created.startupScene()==after.startupScene() && created.data.at("scenes").contains("novel_main") &&
+                cn::readText(created.asset("Assets/UI/Novel-Menus/novel_main/screen.ui")).find("new_game visual_novel_phone")!=std::string::npos,
+                "A main menu prefab must create a separate scene using the selected story and preserve the current startup by default");
+    }
+    {
+        const auto clean=cn::Project::create(root,"Preview Novel","Preview-Novel",packages.parent_path().parent_path()/"Templates/Starter",true);
+        StudioWindow studio;
+        studio.openProject(clean.manifest);
+        studio.show();
+        startChapter(studio,QMessageBox::Yes);
+        const auto first=cn::Project::open(clean.manifest);
+        require(first.startupScene()=="visual_novel_menu" && first.data.contains("saveMenu") &&
+                first.data.contains("packageName") && first.validate().empty() &&
+                first.data.at("scenes").contains("visual_novel_portraits") &&
+                first.data.at("scenes").contains("visual_novel_phone"),
+                "A new Starter project must have all three screens and its save menus");
+        for (const auto* id:{"visual_novel_phone","visual_novel_portraits"}) {
+            const auto objects=first.readScene(id).at("objects");
+            const auto* novel=cn::findNode(objects,"story");
+            const auto* view=novel?cn::novelViewCanvas(objects,*novel):nullptr;
+            require(view && novel->at("asset")=="Assets/Novels/visual_novel/story.novel" &&
+                    view->at("novelView").at("cast")=="Assets/Novels/visual_novel/Casts/window.novel-cast.json",
+                    "The alternate layouts must share the chapter's scenario and editable cast");
+        }
+        const auto story=first.asset("Assets/Novels/visual_novel/story.novel");
+        cn::writeText(story,cn::readText(story)+"\n# An author edit.\n");
+        startChapter(studio,QMessageBox::No);
+        const auto second=cn::Project::open(clean.manifest);
+        const auto prepared=cn::prepareProject(second);
+        require(second.startupScene()==first.startupScene() && second.data.at("scenes").contains("visual_novel_2_ending") &&
+                second.data.at("variables").contains("visual_novel_2_light_on") && prepared.at("ok")==true &&
+                cn::readText(story).ends_with("# An author edit.\n"),
+                "Creating another chapter must use distinct IDs and preserve the author's first chapter");
+        const auto installed=second.asset(cn::visualNovelPackage.manifest());
+        const auto savedPackage=cn::readText(installed);
+        fs::remove(installed);
+        const auto missing=cn::prepareProject(second);
+        require(missing.at("ok")==false && missing.at("issues").dump().find("Missing Asset Store dependency C-Novel / Visual Novel")!=std::string::npos,
+                "Preparation must identify the missing component package");
+        auto incompatible=Json::parse(savedPackage);
+        incompatible["components"]["visualNovel"]=2;
+        cn::writeJson(installed,incompatible);
+        const auto wrongApi=cn::prepareProject(second);
+        require(wrongApi.at("ok")==false && wrongApi.at("issues").dump().find("Required component API: 1")!=std::string::npos,
+                "Preparation must report the expected component API for an incompatible package");
+        cn::writeText(installed,savedPackage);
+
+        auto standalone=cn::Project::open(clean.manifest);
+        const auto addMenu=[&](const std::string& role,const NovelMenuTargets& targets){
+            const auto file=standalone.asset(cn::visualNovelPackage.folder()+"/Prefabs/"+role+"-novel-menu.prefab");
+            return installNovelMenu(standalone,cn::readNovelMenuPrefab(standalone.root(),file,cn::readJson(file)),targets,"unused-profile");
+        };
+        for (const auto& [role,field]:std::map<std::string,std::string>{{"pause","pauseMenu"},{"saves","saveMenu"},
+                                                                     {"settings","settingsMenu"},{"history","historyMenu"}}) {
+            const auto previous=standalone.data.at(field).get<std::string>();
+            const auto old=cn::readText(standalone.asset(previous));
+            const auto added=addMenu(role,{{},{},previous});
+            require(added.scene.empty() && fs::is_regular_file(added.layout.parent_path()/"menus.rcss") &&
+                    standalone.asset(standalone.data.at(field).get<std::string>())==added.layout &&
+                    cn::readText(standalone.asset(previous))==old,
+                    "Installing a project menu must create an editable layout with its stylesheet and preserve the old file");
+        }
+        const auto main=addMenu("main",{"visual_novel_phone",{},{},true});
+        const auto ending=addMenu("ending",{"visual_novel_phone",main.scene,{}});
+        require(main.scene=="novel_main" && ending.scene=="novel_ending" &&
+                standalone.startupScene()==main.scene &&
+                cn::readText(ending.layout).find("data-action=\"load_scene novel_main\"")!=std::string::npos &&
+                standalone.data.at("packageName")==first.data.at("packageName") && cn::prepareProject(standalone).at("ok")==true,
+                "Standalone screens must resolve their actions, preserve the profile, and validate for export");
+    }
+    {
+        const auto previousRoot=root/"PreviewCatalog";
+        const auto previous=previousRoot/"C-Novel/Visual-Novel/0.1.0";
+        fs::create_directories(previous.parent_path());
+        fs::copy(packages/"C-Novel/Visual-Novel/0.1.0",previous,fs::copy_options::recursive);
+        const auto older=assetCatalog(previousRoot,{});
+        const auto priorBetaRoot=root/"BetaCatalog";
+        const auto priorBeta=priorBetaRoot/"C-Novel/Visual-Novel/0.2.0";
+        fs::create_directories(priorBeta.parent_path());
+        fs::copy(packages/"C-Novel/Visual-Novel/0.2.0",priorBeta,fs::copy_options::recursive);
+        const auto previousBeta=assetCatalog(priorBetaRoot,{});
+        const auto beta=std::ranges::find(catalog.packages,std::string("Visual-Novel"),&AssetPackage::id);
+        require(older.errors.empty() && older.packages.size()==1 && previousBeta.errors.empty() && previousBeta.packages.size()==1 &&
+                beta!=catalog.packages.end() && beta->version=="0.3.0","All package versions must be independently installable");
+        const auto previewContent=previous/"Content";
+        const auto betaContent=beta->directory/"Content";
+        for (const auto& entry:fs::recursive_directory_iterator(previewContent)) if (entry.is_regular_file())
+            require(cn::readText(entry.path())==cn::readText(betaContent/entry.path().lexically_relative(previewContent)),
+                    "Beta cannot alter a file already shipped in Preview");
+        for (const auto& entry:fs::recursive_directory_iterator(priorBeta/"Content")) if (entry.is_regular_file())
+            require(cn::readText(entry.path())==cn::readText(betaContent/entry.path().lexically_relative(priorBeta/"Content")),
+                    "The new version cannot replace files from the preceding Beta");
+
+        auto legacy=cn::Project::create(root,"Preview Upgrade","Preview-Upgrade",
+                                      packages.parent_path().parent_path()/"Templates/Starter",true);
+        require(importAssetPackage(legacy,older.packages.front()) && packageState(legacy,*beta)==PackageState::UpdateAvailable,
+                "An installed Preview should offer an additive update");
+        createNovelChapter(legacy,true,"preview-upgrade");
+        const auto scenario=legacy.asset("Assets/Novels/visual_novel/story.novel");
+        const auto markup=legacy.asset("Assets/Novels/visual_novel/UI/story.ui");
+        const auto authorStory=cn::readText(scenario)+"\n# Author scenario.\n";
+        const auto authorMarkup=cn::readText(markup)+"<!-- Author Canvas -->\n";
+        const auto authorTemplate=legacy.asset(beta->projectFolder()+"/UI/story.ui");
+        cn::writeText(scenario,authorStory);
+        cn::writeText(markup,authorMarkup);
+        cn::writeText(authorTemplate,authorMarkup);
+        const auto manifest=cn::readText(legacy.manifest);
+        const auto collision=legacy.asset(beta->projectFolder()+"/UI/phone.ui");
+        cn::writeText(collision,"Author already owns this path");
+        bool rejected=false;
+        try { importAssetPackage(legacy,*beta); }
+        catch (const std::exception& error) { rejected=std::string(error.what()).find("UI/phone.ui")!=std::string::npos; }
+        require(rejected && packageState(legacy,*beta)==PackageState::UpdateAvailable &&
+                cn::readText(collision)=="Author already owns this path" &&
+                !fs::exists(legacy.asset(beta->projectFolder()+"/Casts")),
+                "An occupied addition must leave every package file and its version untouched");
+        fs::remove(collision);
+
+        StudioWindow studio;
+        studio.openProject(legacy.manifest);
+        studio.show();
+        selectNovelCard(studio);
+        auto* install=studio.findChild<QPushButton*>("assetStoreImport");
+        require(install && install->isEnabled(),"The Store should offer the update for Preview");
+        install->click();
+        require(packageState(legacy,*beta)==PackageState::Imported && !install->isEnabled() &&
+                !importAssetPackage(legacy,*beta) && cn::readText(legacy.manifest)==manifest &&
+                cn::readText(authorTemplate)==authorMarkup && cn::readText(markup)==authorMarkup &&
+                cn::readText(scenario)==authorStory && cn::prepareProject(legacy).at("ok")==true,
+                "Updating must keep edited files and the existing chapter, and a repeated import must be a no-op");
+        for (const auto* name:{"phone","portraits"}) {
+            const auto prefab=legacy.asset(beta->projectFolder()+"/Prefabs/"+name+"-novel-screen.prefab");
+            const auto screen=cn::readNovelScreenPrefab(legacy.root(),prefab,cn::readJson(prefab));
+            require(screen.layout==beta->projectFolder()+"/UI/"+name+".ui" &&
+                    screen.cast==beta->projectFolder()+"/Casts/window.novel-cast.json",
+                    "Additive updates must install both complete prefabs and their cast");
+        }
+        const auto betaProject=cn::Project::create(root,"Beta Menu Upgrade",starter);
+        require(importAssetPackage(betaProject,previousBeta.packages.front()) &&
+                packageState(betaProject,*beta)==PackageState::UpdateAvailable && importAssetPackage(betaProject,*beta) &&
+                fs::is_regular_file(betaProject.asset(beta->projectFolder()+"/Prefabs/ending-novel-menu.prefab")),
+                "The preceding Beta must update directly to the new menu prefabs");
+    }
 
     {
         StudioWindow studio;
@@ -3351,6 +3795,26 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
         require(model && model->fileName(browser->rootIndex())==QString::fromStdString(catalog.packages.front().id) &&
                 all->isVisible(),"Revealing a package must open its folder in the project browser");
+        store->revealInProject(inventory->projectFolder());
+        const auto itemFile=project.asset(inventory->projectFolder()+"/sample-token.item");
+        auto* itemMenu=assetMenu(*browser,itemFile);
+        auto* openItem=itemMenu->findChild<QAction*>("openProjectAsset");
+        require(openItem,"The asset menu must allow opening an Item");
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* name=dialog->findChild<QLineEdit*>("itemName");
+            auto* stack=dialog->findChild<QSpinBox*>("itemStackLimit");
+            auto* buttons=dialog->findChild<QDialogButtonBox*>();
+            if (!name || !stack || !buttons) { dialog->reject(); return; }
+            name->setText(QStringLiteral("Edited token"));
+            stack->setValue(12);
+            buttons->button(QDialogButtonBox::Save)->click();
+        });
+        QTest::mouseClick(itemMenu,Qt::LeftButton,Qt::NoModifier,itemMenu->actionGeometry(openItem).center());
+        const auto edited=cn::readContainerCatalog(project).items.at("cne.inventory.token");
+        require(edited.name=="Edited token" && edited.stackLimit==12,
+                "Studio edits an imported Item while retaining its ID");
         QTest::mouseClick(all,Qt::LeftButton);
         require(model->fileName(browser->rootIndex())=="Assets" && !all->isVisible(),
                 "The author must be able to return to the project's complete Assets folder");
@@ -3472,7 +3936,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     }
 
     newMapAssetWorkflow(project,atlas);
-    const auto& package=catalog.packages.front();
+    const auto& package=*std::ranges::find(catalog.packages,std::string("Container-World"),&AssetPackage::id);
     const auto localRoot=root/"Library";
     const auto local=localRoot/package.publisher/package.id/"1.1.0";
     fs::create_directories(local.parent_path());
@@ -3481,14 +3945,15 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     manifest["version"]="1.1.0";
     cn::writeJson(local/"package.json",manifest);
     const auto newer=assetCatalog(packages,localRoot);
-    require(newer.errors.empty() && newer.packages.front().version=="1.1.0" && !newer.packages.front().bundled,
+    const auto selected=std::ranges::find(newer.packages,package.id,&AssetPackage::id);
+    require(newer.errors.empty() && selected!=newer.packages.end() && selected->version=="1.1.0" && !selected->bundled,
             "A newer locally stored package should appear without keeping a duplicate entry");
-    require(packageState(project,newer.packages.front())==PackageState::Conflict,
+    require(packageState(project,*selected)==PackageState::Conflict,
             "A different version should not replace files in an imported package");
     const auto fresh=cn::Project::create(root,"Fresh Project",starter);
     cn::writeText(local/"Content/package.json","conflicting package file");
     bool rejected=false;
-    try { importAssetPackage(fresh,newer.packages.front()); }
+    try { importAssetPackage(fresh,*selected); }
     catch (const std::exception&) { rejected=true; }
     require(rejected && !fs::exists(fresh.asset(package.projectFolder())),
             "An import that fails after copying content must not expose a partial package");
@@ -3657,7 +4122,7 @@ void gameplayTutorialWorkflow(const fs::path& font) {
     auto* source=editor?editor->findChild<QPlainTextEdit*>("assetSource"):nullptr;
     auto* check=editor?editor->findChild<QPushButton*>("validateLuaGameplay"):nullptr;
     require(source && check,"The Lua editor must expose gameplay validation");
-    require(source->find(QStringLiteral("Страж готовит тяжёлый выпад.")),"The Lua fixture must contain the initial intent");
+    require(source->find(QStringLiteral("The guard prepares a heavy thrust.")),"The Lua fixture must contain the initial intent");
     auto draft=source->textCursor();
     draft.insertText(QStringLiteral("Draft intent"));
     check->click();
@@ -3706,11 +4171,11 @@ void gameplayTutorialWorkflow(const fs::path& font) {
     const auto key=[&](Qt::Key value){ QTest::keyClick(game,value); };
     const auto enterBattle=[&]{
         wait([&](const Json& s){ return game->property("hasFrame").toBool() && s.at("frame")>0 &&
-            s.at("novelText").get<std::string>().starts_with("Страж опустил"); },
+            s.at("novelText").get<std::string>().starts_with("The guard lowered"); },
              "The embedded Player must show the opening line");
         game->setFocus();
         key(Qt::Key_Return);
-        wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Один поединок"); },
+        wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("One duel"); },
              "The dialogue must advance to the guard's challenge");
         key(Qt::Key_Return);
         wait([](const Json& s){ return s.at("scene")=="battle" && s.at("map")=="" &&
@@ -3730,10 +4195,10 @@ void gameplayTutorialWorkflow(const fs::path& font) {
     wait([](const Json& s){ return s.at("sceneVariables").at("finished")==true &&
         s.at("gameVariables").at("battle_won")==true; },"Careful moves must win the duel");
     key(Qt::Key_Return);
-    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Переправа твоя"); },
+    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("The crossing is yours"); },
          "Victory must choose the winning line in the novel");
     key(Qt::Key_Return);
-    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Страж отступил"); },
+    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("The guard stepped aside"); },
          "The winning story branch must continue");
     key(Qt::Key_Return);
     wait([](const Json& s){ return s.at("scene")=="aftermath" && s.at("novel")==""; },
@@ -3744,7 +4209,7 @@ void gameplayTutorialWorkflow(const fs::path& font) {
     wait([](const Json& s){ return s.at("sceneVariables").at("finished")==true &&
         s.at("gameVariables").at("battle_won")==false; },"Ignoring the heavy attack must lose the duel");
     key(Qt::Key_Return);
-    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("Сегодня мост закрыт"); },
+    wait([](const Json& s){ return s.at("novelText").get<std::string>().starts_with("The bridge is closed today"); },
          "Defeat must choose a different line in the novel");
     require(cn::readText(script)==original,"Play must leave the saved Lua file intact");
     stop->trigger();
@@ -3847,7 +4312,7 @@ void mapPropsTutorialWorkflow(const fs::path& font) {
     key(Qt::Key_S);
     wait([](const Json& s){ return s.at("menu")=="save"; },"A map must support saving to a slot");
     key(Qt::Key_1);
-    const auto saved=wait([](const Json& s){ return s.at("menuNotice")=="Двор сохранён."; },
+    const auto saved=wait([](const Json& s){ return s.at("menuNotice")=="Game saved"; },
                           "The first slot must save the map");
     stopPlayer();
 
@@ -4117,6 +4582,108 @@ void tutorialProjectWorkflow(const fs::path& font) {
     StudioWindow reopened(projects);
     openTutorial(reopened);
     require(cn::readText(script)==edited,"Opening the tutorial again must keep existing author edits");
+
+    const auto copy=cn::Project::open(root);
+    reopened.openProject(copy.manifest,"menu");
+
+    const auto prefab=copy.asset("Assets/Prefabs/classic-novel-screen.prefab");
+    const auto phonePrefab=copy.asset("Assets/Prefabs/phone-novel-screen.prefab");
+    const auto phoneScreen=cn::readNovelScreenPrefab(copy.root(),phonePrefab,cn::readJson(phonePrefab));
+    require(phoneScreen.layout=="Assets/UI/phone.ui" && phoneScreen.cast=="Assets/Novels/window.novel-cast.json",
+            "The chat prefab must resolve its layout and cast inside the new project");
+    const auto story=copy.asset("Assets/Novels/story.novel");
+    const auto alternate=copy.asset("Assets/Novels/alternate.novel");
+    cn::writeText(alternate,"label start:\n    \"This screen uses its own scenario.\"\n    return\n");
+    auto* browser=reopened.findChild<QTreeView*>("projectAssets");
+    require(browser && fs::is_regular_file(prefab),"The new project must include the classic screen prefab");
+    const auto* model=qobject_cast<QFileSystemModel*>(browser->model());
+    require(model,"The Assets view must use the project file model");
+    const auto folder=QString::fromStdU16String(prefab.parent_path().u16string());
+    require(QTest::qWaitFor([&]{ return model->index(folder).isValid(); },3000),"Studio must list the Prefabs folder");
+    browser->expand(model->index(folder));
+    const auto insert=[&](const fs::path& scenario) {
+        auto* menu=assetMenu(*browser,prefab);
+        auto* action=menu->findChild<QAction*>("insertNovelScreenPrefab");
+        require(action && action->isEnabled(),"A screen prefab must be insertable into a scene without a map");
+        bool choseStory=false;
+        QTimer picker;
+        QObject::connect(&picker,&QTimer::timeout,&reopened,[&]{
+            auto* dialog=qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            picker.stop();
+            const auto directory=QString::fromStdU16String(scenario.parent_path().u16string());
+            const auto name=QString::fromStdU16String(scenario.filename().u16string());
+            dialog->setDirectory(directory);
+            dialog->selectFile(name);
+            QTimer::singleShot(60,dialog,[dialog,name,&choseStory]{
+                if (auto* input=dialog->findChild<QLineEdit*>("fileNameEdit")) input->setText(name);
+                static_cast<QDialog*>(dialog)->accept();
+                choseStory=true;
+            });
+        });
+        QTimer cancel;
+        cancel.setSingleShot(true);
+        QObject::connect(&cancel,&QTimer::timeout,&reopened,[]{
+            if (auto* dialog=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())) dialog->reject();
+        });
+        picker.start(20);
+        cancel.start(2000);
+        QTest::mouseClick(menu,Qt::LeftButton,Qt::NoModifier,menu->actionGeometry(action).center());
+        require(choseStory,"Inserting the screen must ask for the scenario");
+    };
+    const auto savedMenu=[&]{
+        reopened.findChild<QAction*>("saveScene")->trigger();
+        return copy.readScene("menu").at("objects");
+    };
+    const auto originalMenu=copy.readScene("menu").at("objects");
+    insert(story);
+    const auto firstScreen=savedMenu();
+    insert(alternate);
+    const auto twoScreens=savedMenu();
+    require(firstScreen.size()==originalMenu.size()+2 && twoScreens.size()==originalMenu.size()+4 &&
+            twoScreens.front()==originalMenu.front(),"Each prefab must add only a new Canvas and its controller");
+    std::map<std::string,std::string> canvasIds;
+    for (const auto& node:twoScreens) if (node.at("type")=="VisualNovel") {
+        const auto* view=cn::novelViewCanvas(twoScreens,node);
+        require(view && view->at("asset")=="Assets/UI/story.ui" && view->contains("novelView") && node.at("mode")=="fullscreen" &&
+                !node.value("autoplay",false),
+                "The inserted controller must use the chosen story and the prefab layout");
+        canvasIds.emplace(node.at("asset"),view->at("id"));
+    }
+    require(canvasIds.contains("Assets/Novels/story.novel") && canvasIds.contains("Assets/Novels/alternate.novel") &&
+            canvasIds.at("Assets/Novels/story.novel")!=canvasIds.at("Assets/Novels/alternate.novel") && copy.validate().empty(),
+            "Screen instances must bind their own scenarios and Canvas IDs");
+    reopened.findChild<QAction*>("undoScene")->trigger();
+    require(savedMenu()==firstScreen,"One Undo must remove both objects of the last inserted screen");
+    reopened.findChild<QAction*>("redoScene")->trigger();
+    require(savedMenu()==twoScreens,"One Redo must restore both original IDs and their binding");
+
+    auto* tree=reopened.findChild<QTreeWidget*>("sceneHierarchy");
+    require(tree,"Studio must expose the inserted Canvas objects in the scene hierarchy");
+    const auto selectCanvas=[&](const char* scenario) {
+        auto* item=hierarchyItem(*tree,canvasIds.at(scenario));
+        require(item,"The inserted Canvas must be selectable");
+        tree->setCurrentItem(item);
+    };
+    const auto previewFrame=[&]() -> QImage {
+        for (auto* view:reopened.findChildren<QGraphicsView*>("uiPreview")) if (view->isVisible()) {
+            for (auto* item:view->scene()->items())
+                if (auto* pixmap=qgraphicsitem_cast<QGraphicsPixmapItem*>(item)) return pixmap->pixmap().toImage();
+        }
+        return {};
+    };
+    selectCanvas("Assets/Novels/story.novel");
+    require(QTest::qWaitFor([&]{ return !previewFrame().isNull(); },1500),"The first Canvas must show a preview");
+    QTest::qWait(100);
+    const auto firstPreview=previewFrame();
+    selectCanvas("Assets/Novels/alternate.novel");
+    require(QTest::qWaitFor([&]{
+        const auto frame=previewFrame();
+        return !frame.isNull() && frame!=firstPreview;
+    },1500),"Canvases sharing a prefab must preview their own scenarios");
+    selectCanvas("Assets/Novels/story.novel");
+    require(QTest::qWaitFor([&]{ return previewFrame()==firstPreview; },1500),
+            "Switching back must restore the first scenario preview");
 }
 
 void firstLaunchWorkflow(QApplication& app) {

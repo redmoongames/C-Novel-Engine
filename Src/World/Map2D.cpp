@@ -1,4 +1,8 @@
 #include "World/Map2D.hpp"
+
+#include "World/WorldItems.hpp"
+#include "Core/Production.hpp"
+#include "World/Navigation.hpp"
 #include "Core/FrameProfile.hpp"
 #include "Core/MapInstance.hpp"
 #include "Core/SmartTile.hpp"
@@ -9,6 +13,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 #include <tuple>
 
@@ -430,9 +435,11 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
     using Plane=MapSprite::Plane;
     const auto placement=spritePlacement(artworkProperties);
     auto kind=placement.value_or(FurnitureKind::FloorObject);
+    const auto reference=node.find(stateSpriteReferenceField);
+    const bool anchored=object && spriteAnchorAtPosition(reference==node.end()?artworkProperties:*reference);
     const auto depth = [&](SDL_FRect imageBounds) {
         return artworkProperties.value("overhead", false) ? std::numeric_limits<float>::infinity()
-            : imageBounds.y + imageBounds.h + artworkProperties.value("depthOffset", 0.f);
+            : (anchored?rect.y:imageBounds.y+imageBounds.h) + artworkProperties.value("depthOffset", 0.f);
     };
     fs::path image;
     std::optional<SDL_FRect> region;
@@ -467,7 +474,7 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
         region=spriteRegion(artworkProperties);
         flip=artworkProperties.value("flipX",false);
     }
-    if (const auto reference=node.find(stateSpriteReferenceField);reference!=node.end()) {
+    if (reference!=node.end()) {
         SDL_FRect base{rect.x,rect.y,reference->value("width",node.value("width",defaultWidth)),
                       reference->value("height",node.value("height",16.f))};
         auto baseFootprint=base;
@@ -486,14 +493,17 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
         footprint=baseFootprint;
         footprint.w=node.value("width",footprint.w);
         footprint.h=node.value("height",footprint.h);
-        artwork.x=base.x+reference->value("anchorX",base.w*.5f)
-            -artworkProperties.value("anchorX",artwork.w*.5f)+artworkProperties.value("offsetX",0.f);
-        artwork.y=base.y+reference->value("anchorY",base.h)
-            -artworkProperties.value("anchorY",artwork.h)+artworkProperties.value("offsetY",0.f);
-    } else {
-        artwork.x+=artworkProperties.value("offsetX",0.f);
-        artwork.y+=artworkProperties.value("offsetY",0.f);
+        if (!anchored) {
+            artwork.x=base.x+reference->value("anchorX",base.w*.5f)-artworkProperties.value("anchorX",artwork.w*.5f);
+            artwork.y=base.y+reference->value("anchorY",base.h)-artworkProperties.value("anchorY",artwork.h);
+        }
     }
+    if (anchored) {
+        artwork.x=rect.x-artworkProperties.value("anchorX",artwork.w*.5f);
+        artwork.y=rect.y-artworkProperties.value("anchorY",artwork.h);
+    }
+    artwork.x+=artworkProperties.value("offsetX",0.f);
+    artwork.y+=artworkProperties.value("offsetY",0.f);
     if (node.contains("colliderBounds")) {
         const auto& box=node.at("colliderBounds");
         footprint={rect.x+box.at(0).get<float>(),rect.y+box.at(1).get<float>(),box.at(2),box.at(3)};
@@ -527,7 +537,8 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
         }
     }
     if (!id.empty() && (!object || node.contains("sprite") || node.value("collider",false)))
-        map.furniture.emplace(id,MapFurniture{artwork,footprint,std::move(surface),kind});
+        map.furniture.emplace(id,MapFurniture{artwork,footprint,std::move(surface),kind,
+            anchored?std::optional{SDL_FPoint{rect.x,rect.y}}:std::nullopt});
     const bool collider=object?node.value("collider",false):node.value("solid",solid);
     const auto health=node.find("health");
     const bool actor=object && health!=node.end() && health->is_object() && health->value("enabled",true);
@@ -541,7 +552,7 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
 }
 
 void loadObjects(Map2D& map,const Project& project,const Json& nodes,std::map<fs::path,Json>& furnitureAssets,
-                 std::string_view omittedObject,const std::set<std::string>& hidden,const Json& game,const Json* scene) {
+                 std::optional<ContainerCatalog>& worldItems,std::string_view omittedObject,const std::set<std::string>& hidden,const Json& game,const Json* scene) {
     for (const auto& authored : nodes) {
         std::optional<Json> effective;
         if (authored.contains("states")) effective=applyObjectState(authored,readInitialObjectState(authored,&game,scene));
@@ -601,7 +612,15 @@ void loadObjects(Map2D& map,const Project& project,const Json& nodes,std::map<fs
             map.walkFrames=std::clamp(sprite.value("walkFrames",0),0,60);
             map.walkCycle=std::max(.01f,sprite.value("walkCycle",.43f));
         }
-        if (type=="Furniture" || (object && type!="Player"))
+        if (node.contains("itemWorld")) {
+            if (!worldItems) worldItems=readContainerCatalog(project);
+            const auto definition=readWorldItem(node,*worldItems);
+            const auto& item=worldItems->items.at(definition.stack.item);
+            const auto& image=item.worldSprite.empty()?item.icon:item.worldSprite;
+            const WorldItem entry{definition,{node.value("x",0.f),node.value("y",0.f)},{},layer};
+            map.sprites.push_back(worldItemSprite(entry,image.empty()?fs::path{}:project.asset(image),id));
+            map.authoredInteractionAreas.push_back({entry.bounds(),definition.reach});
+        } else if (type=="Furniture" || (object && type!="Player"))
             loadFurniture(map,project,node,object,id,layer,furnitureAssets);
         if (type == "Interaction2D") {
             const auto rect = bounds(node, 16, 16);
@@ -629,11 +648,20 @@ void loadObjects(Map2D& map,const Project& project,const Json& nodes,std::map<fs
             const auto rect = bounds(node, 16, 16);
             if (rect.w > 0 && rect.h > 0) map.casters.push_back(rect);
         }
+        for (const auto* key:{"resourceNode","craftStation","buildDesk"})
+            if (node.contains(key)) map.authoredInteractionAreas.push_back({mapInteractionBounds(map,node),
+                productionReach(node.at(key))});
+        if (node.contains("containerWorld"))
+            map.authoredInteractionAreas.push_back({mapInteractionBounds(map,node),worldContainerReach(node)});
+        if (node.contains("on_enter"))
+            map.authoredInteractionAreas.push_back({mapInteractionBounds(map,node)});
+        else if (node.contains("on_interaction") || (type=="Trigger" && (node.contains("action") || node.contains("novel"))))
+            map.authoredInteractionAreas.push_back({mapInteractionBounds(map,node),std::max(0.f,node.value("reach",20.f))});
         for (auto index=spriteStart; index<map.sprites.size(); ++index) {
             map.sprites[index].objectId=id;
             map.sprites[index].layer=layer;
         }
-        if (node.contains("children")) loadObjects(map,project,node.at("children"),furnitureAssets,omittedObject,hidden,game,scene);
+        if (node.contains("children")) loadObjects(map,project,node.at("children"),furnitureAssets,worldItems,omittedObject,hidden,game,scene);
     }
 }
 
@@ -763,6 +791,15 @@ SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight) {
             float((vertical ? 2 : width) * tileWidth), float((vertical ? width : 2) * tileHeight)};
 }
 
+SDL_FRect mapInteractionBounds(const Map2D& map,const Json& node) {
+    if (sceneObjectType(node)=="Door2D") return doorBounds(node,map.tileWidth,map.tileHeight);
+    if (node.at("type")=="Object") {
+        const auto shape=map.furniture.find(node.at("id").get_ref<const std::string&>());
+        if (shape!=map.furniture.end()) return shape->second.footprint;
+    }
+    return bounds(node,16,16);
+}
+
 MapSprite playerSprite(const Map2D& map,SDL_FPoint player,SDL_Point facing,float walkTime) {
     auto heroSource = map.playerSource;
     if (heroSource && map.walkFrames > 0) {
@@ -784,6 +821,64 @@ bool canWalk(const Map2D& map, SDL_FRect body) {
     for (const auto& door : map.doors)
         if (!door.open && SDL_HasRectIntersectionFloat(&body, &door.bounds)) return false;
     return true;
+}
+
+void drawMapGeometry(SDL_Renderer* renderer,const Map2D& map,const MapViewport& view,SDL_FPoint player,
+                     std::span<const MapInteractionArea> interactions) {
+    const SDL_FRect screen{0,0,float(view.width),float(view.height)};
+    const auto project=[&](SDL_FRect rect) {
+        return SDL_FRect{(rect.x-view.origin.x)*view.scale,(rect.y-view.origin.y)*view.scale,
+                         rect.w*view.scale,rect.h*view.scale};
+    };
+    const auto outline=[&](SDL_FRect rect,SDL_Color color) {
+        if (!SDL_HasRectIntersectionFloat(&screen,&rect)) return;
+        SDL_SetRenderDrawColor(renderer,color.r,color.g,color.b,36);
+        SDL_RenderFillRect(renderer,&rect);
+        SDL_SetRenderDrawColor(renderer,color.r,color.g,color.b,color.a);
+        SDL_RenderRect(renderer,&rect);
+    };
+    SDL_BlendMode blend=SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(renderer,&blend);
+    SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
+    constexpr SDL_Color blocker{250,97,102,230};
+    constexpr SDL_Color target{255,202,99,235};
+    for (const auto& rect:map.obstacles) outline(project(rect),blocker);
+    for (const auto& obstacle:map.conditionalObstacles)
+        if (obstacle.active) outline(project(obstacle.bounds),blocker);
+    for (const auto& door:map.doors)
+        if (!door.open) outline(project(door.bounds),blocker);
+    for (const auto& interaction:interactions) {
+        const auto rect=project(interaction.bounds);
+        const auto radius=interaction.reach*view.scale;
+        outline(rect,target);
+        if (radius<=0) continue;
+        const SDL_FRect envelope{rect.x-radius,rect.y-radius,rect.w+2*radius,rect.h+2*radius};
+        if (!SDL_HasRectIntersectionFloat(&screen,&envelope)) continue;
+        const SDL_FPoint corners[]{{rect.x+rect.w,rect.y},{rect.x+rect.w,rect.y+rect.h},
+                                   {rect.x,rect.y+rect.h},{rect.x,rect.y}};
+        constexpr int segments=6;
+        std::array<SDL_FPoint,4*(segments+1)+1> points;
+        for (int corner=0;corner<4;++corner) for (int step=0;step<=segments;++step) {
+            const auto angle=(float(corner-1)+float(step)/segments)*std::numbers::pi_v<float>/2;
+            points[corner*(segments+1)+step]={corners[corner].x+radius*std::cos(angle),
+                                            corners[corner].y+radius*std::sin(angle)};
+        }
+        points.back()=points.front();
+        SDL_SetRenderDrawColor(renderer,target.r,target.g,target.b,144);
+        SDL_RenderLines(renderer,points.data(),points.size());
+    }
+    const auto drawSpawn=[&](SDL_FPoint spawn) {
+        const auto point=project({spawn.x,spawn.y,0.f,0.f});
+        constexpr float radius=5.f;
+        SDL_SetRenderDrawColor(renderer,104,197,245,245);
+        SDL_RenderLine(renderer,point.x-radius,point.y,point.x+radius,point.y);
+        SDL_RenderLine(renderer,point.x,point.y-radius,point.x,point.y+radius);
+    };
+    drawSpawn(map.spawn);
+    for (const auto& [name,spawn]:map.spawns)
+        if (spawn.x!=map.spawn.x || spawn.y!=map.spawn.y) drawSpawn(spawn);
+    outline(project(playerBody(map,player)),{100,233,163,245});
+    SDL_SetRenderDrawBlendMode(renderer,blend);
 }
 
 MapPropArtwork readMapProp(const Project& project,const Map2D& map,const Json& object) {
@@ -820,13 +915,27 @@ void addMapProp(Map2D& map,const std::string& id,SDL_FPoint position,MapPropArtw
     map.obstacles.push_back(footprint);
 }
 
+SDL_FPoint MapFurniture::feet() const {
+    return spriteAnchor.value_or(SDL_FPoint{footprint.x+footprint.w*.5f,footprint.y+footprint.h});
+}
+
+void MapFurniture::translate(SDL_FPoint delta) {
+    artwork.x+=delta.x;
+    artwork.y+=delta.y;
+    footprint.x+=delta.x;
+    footprint.y+=delta.y;
+    if (spriteAnchor) {
+        spriteAnchor->x+=delta.x;
+        spriteAnchor->y+=delta.y;
+    }
+}
+
 void moveMapProp(Map2D& map,const std::string& id,SDL_FPoint position) {
     auto& prop=map.props.at(id);
     const SDL_FPoint delta{position.x-prop.position.x,position.y-prop.position.y};
     const auto shift=[&](SDL_FRect& bounds) { bounds.x+=delta.x; bounds.y+=delta.y; };
     auto& furniture=map.furniture.at(id);
-    shift(furniture.artwork);
-    shift(furniture.footprint);
+    furniture.translate(delta);
     map.obstacles.at(prop.obstacle)=furniture.footprint;
     if (prop.caster) map.casters.at(*prop.caster)=furniture.footprint;
     for (auto& sprite : map.sprites) if (sprite.objectId==id) {
@@ -834,6 +943,19 @@ void moveMapProp(Map2D& map,const std::string& id,SDL_FPoint position) {
         sprite.depth+=delta.y;
     }
     prop.position=position;
+}
+
+void removeMapProp(Map2D& map,const std::string& id) {
+    const auto prop=map.props.at(id);
+    map.props.erase(id);
+    map.furniture.erase(id);
+    std::erase_if(map.sprites,[&](const auto& sprite){ return sprite.objectId==id; });
+    map.obstacles.erase(map.obstacles.begin()+prop.obstacle);
+    if (prop.caster) map.casters.erase(map.casters.begin()+*prop.caster);
+    for (auto& [key,other]:map.props) {
+        if (other.obstacle>prop.obstacle) --other.obstacle;
+        if (prop.caster && other.caster && *other.caster>*prop.caster) --*other.caster;
+    }
 }
 
 float cameraOffset(float center, float frame, float world) {
@@ -1042,8 +1164,9 @@ Map2D loadMap2D(const Project& project,const Json& node,std::string_view omitted
     for (auto& door : map.doors) door.layer=map.layer;
     for (auto& light : map.lights) light.layer=map.layer;
     std::map<fs::path, Json> furnitureAssets;
+    std::optional<ContainerCatalog> worldItems;
     const auto baseBack=map.back.size(),baseFront=map.front.size();
-    loadObjects(map,project,node.value("children",Json::array()),furnitureAssets,omittedObject,hidden,
+    loadObjects(map,project,node.value("children",Json::array()),furnitureAssets,worldItems,omittedObject,hidden,
                 variableDefaults(project.data),sceneVariables);
     const auto byOrder=[](const TileLayer& a,const TileLayer& b){ return a.orderInLayers<b.orderInLayers; };
     std::stable_sort(map.back.begin()+baseBack,map.back.end(),byOrder);
@@ -1264,6 +1387,8 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
                 SDL_RenderTextureRotated(renderer,tex,source,&dst,sprite->rotation,&pivot,flip);
             else SDL_RenderTexture(renderer,tex,source,&dst);
             if (opacity!=1.f) SDL_SetTextureAlphaModFloat(tex,alpha);
+        } else if (sprite->fallback) {
+            fill(sprite->bounds,*sprite->fallback);
         } else if (sprite == &hero) {
             fill({player.x - 4, player.y - 8, 8, 12}, {111, 199, 177, 255});
             fill({player.x - 3, player.y - 11, 6, 6}, {253, 213, 167, 255});

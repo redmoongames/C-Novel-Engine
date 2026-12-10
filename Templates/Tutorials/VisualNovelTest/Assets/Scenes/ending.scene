@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "id": "ending",
-  "name": "Конец",
+  "name": "The End",
   "objects": [
     {
       "id": "ending-screen",
       "type": "Interface",
-      "name": "Конец",
+      "name": "The End",
       "asset": "Assets/UI/ending.ui"
     }
   ]

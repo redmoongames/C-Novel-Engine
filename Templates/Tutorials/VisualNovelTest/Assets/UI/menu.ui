@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="modal" focus="new-game">
   <head>
-    <title>Огонёк в окне</title>
+    <title>A Light in the Window</title>
     <link type="text/rcss" href="menus.rcss" />
     <style>
       body { justify-content: flex-start; }
@@ -14,13 +14,13 @@
     <img class="backdrop" src="../Art/room.png" />
     <div class="shade"></div>
     <div class="panel">
-      <h1>Огонёк в окне</h1>
-      <button id="new-game" data-action="new_game startup" data-key="Return">Спрайты в полный рост</button>
-      <button id="play-portraits" data-action="new_game portraits">Портреты по краям</button>
-      <button id="play-phone" data-action="new_game phone">Переписка в телефоне</button>
-      <button id="load-game" data-action="saves.open load">Загрузить</button>
-      <button id="open-settings" data-action="settings.open">Настройки</button>
-      <button id="quit" data-action="quit">Выйти</button>
+      <h1 data-loc="A Light in the Window">A Light in the Window</h1>
+      <button id="new-game" data-action="new_game startup" data-key="Return" data-loc="Full-Body Sprites">Full-Body Sprites</button>
+      <button id="play-portraits" data-action="new_game portraits" data-loc="Side Portraits">Side Portraits</button>
+      <button id="play-phone" data-action="new_game phone" data-loc="Phone Chat">Phone Chat</button>
+      <button id="load-game" data-action="saves.open load" data-loc="Load">Load</button>
+      <button id="open-settings" data-action="settings.open" data-loc="Settings">Settings</button>
+      <button id="quit" data-action="quit" data-loc="Quit">Quit</button>
     </div>
   </body>
 </rml>

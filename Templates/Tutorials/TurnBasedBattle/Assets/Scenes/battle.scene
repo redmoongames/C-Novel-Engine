@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "battle",
-  "name": "Дуэль на переправе",
+  "name": "Duel at the Crossing",
   "variables": {
     "hero_hp": 6,
     "guard_hp": 8,
@@ -9,11 +9,13 @@
     "guard_max_hp": 8,
     "intent": "",
     "report": "",
+    "damage_dealt": 0,
+    "damage_taken": 0,
     "finished": false
   },
   "objects": [
-    { "id": "duel", "name": "Правила дуэли", "type": "Object",
+    { "id": "duel", "name": "Duel Rules", "type": "Object",
       "script": { "mode": "gameplay", "asset": "Assets/Scripts/duel.lua" } },
-    { "id": "battle-ui", "name": "Интерфейс дуэли", "type": "Interface", "asset": "Assets/UI/battle.ui" }
+    { "id": "battle-ui", "name": "Duel Interface", "type": "Interface", "asset": "Assets/UI/battle.ui" }
   ]
 }

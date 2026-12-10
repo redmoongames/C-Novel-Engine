@@ -343,6 +343,8 @@ def main(cli, executable, starter, font):
             ("duplicate", {"id": "map", "type": "Interface"}, "Duplicate object ID: map (Map2D and Canvas)"),
             ("states", {"id": "bad-anchor", "type": "Object", "states": [
                 {"id": "test", "sprite": {"anchorX": "auto"}}]}, "sprite anchorX must be a finite number"),
+            ("sprite", {"id": "bad-base-anchor", "type": "Object",
+                        "sprite": {"anchorAtPosition": True, "anchorY": "auto"}}, "Sprite anchorY must be a finite number"),
         ):
             invalid = json.loads(original)
             if field == "hudSafeArea":

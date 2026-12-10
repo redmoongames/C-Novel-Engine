@@ -173,6 +173,16 @@ def main(executable, prepare, font):
         run("--window-size", "960x540")
         assert pixel_color(shot, 508, 250) != hint_color
 
+        trigger_pixel = (601, 97)
+        baseline = pixel_color(shot, *trigger_pixel)
+        outside = pixel_color(shot, 20, 20)
+        show_geometry = ("--window-size", "960x540", "--debug-console", "--input", "debug:map_geometry")
+        geometry = run(*show_geometry)
+        assert geometry["cameraPasses"] == 2 and geometry["debugResult"] == "Map geometry on", geometry
+        assert pixel_color(shot, *trigger_pixel) != baseline and pixel_color(shot, 20, 20) == outside
+        hidden = run(*show_geometry, "--input", "debug:map_geometry")
+        assert hidden["debugResult"] == "Map geometry off" and pixel_color(shot, *trigger_pixel) == baseline
+
         write_json(scene, {key: value for key, value in world.items() if key != "gameScreen"})
         write_json(manifest_path, manifest)
         inherited = run("--activate", "open")

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "phone",
-  "name": "Огонёк в окне · Переписка",
+  "name": "A Light in the Window · Chat",
   "saveNovel": true,
   "objects": [
     {
@@ -18,8 +18,9 @@
       "id": "phone-canvas",
       "type": "Interface",
       "name": "Canvas",
-      "editorName": "Переписка в телефоне",
-      "asset": "Assets/UI/phone.ui"
+      "editorName": "Phone Chat",
+      "asset": "Assets/UI/phone.ui",
+      "novelView": { "cast": "Assets/Novels/window.novel-cast.json" }
     }
   ]
 }

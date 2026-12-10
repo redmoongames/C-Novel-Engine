@@ -3,6 +3,7 @@
 #include "Core/Project.hpp"
 
 #include <map>
+#include <set>
 
 namespace cn::studio {
 
@@ -18,6 +19,8 @@ struct ProjectSavePlan {
     std::vector<fs::path> drafts;
     std::vector<ProjectFileMove> moves;
     std::vector<fs::path> deletes;
+    std::set<fs::path> newFiles;
+    fs::path publishLast;
 };
 
 fs::path projectSaveJournalPath(const Project& project);

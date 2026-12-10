@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="modal" focus="container-close">
   <head>
-    <title>Инвентарь</title>
+    <title>Inventory</title>
     <style>
       .inventory { position: absolute; left: 8%; top: 8%; width: 84%; height: 84%;
                    padding: 16dp; box-sizing: border-box; overflow: auto; background-color: #20232a; color: #f0efe6; }
@@ -18,11 +18,11 @@
   </head>
   <body data-model="ui">
     <section class="inventory" data-input="capture">
-      <button id="container-close" data-action="close_ui containers">Закрыть инвентарь</button>
+      <button id="container-close" data-action="close_ui containers" data-loc="Close Inventory">Close Inventory</button>
       <div data-for="container : item_containers">
         <div class="container-title">
           <strong>{{ container.title }}</strong>
-          <button data-attr-data-action="container.action">Сортировать</button>
+          <button data-attr-data-action="container.action" data-loc="Sort">Sort</button>
         </div>
         <div class="tile" data-for="slot : item_slots" data-if="slot.container == container.id">
           <button class="item" data-class-selected="slot.selected"
@@ -37,7 +37,7 @@
           <div class="context" data-if="slot.context_menu">
             <button type="button" data-for="entry : item_menu" data-attr-id="entry.id"
                     data-attr-data-action="entry.action">{{ entry.title }}</button>
-            <button id="item-menu-close" data-action="items.context.close">Закрыть меню</button>
+            <button id="item-menu-close" data-action="items.context.close" data-loc="Close Menu">Close Menu</button>
           </div>
         </div>
       </div>

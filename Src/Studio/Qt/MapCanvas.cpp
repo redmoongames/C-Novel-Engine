@@ -1,4 +1,5 @@
 #include "Studio/Qt/MapCanvas.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/GizmoIcon.hpp"
 
 #include <QApplication>
@@ -183,6 +184,12 @@ void MapCanvas::showCombatGuides(bool visible) {
     update();
 }
 
+void MapCanvas::showMapGeometry(bool visible) {
+    mapGeometryVisible_=visible;
+    frameDirty_=true;
+    update();
+}
+
 void MapCanvas::setCombatPreview(const Json& combat) {
     if (combat.is_null() && actorRoutes_.empty()) return;
     actorRoutes_.clear();
@@ -297,6 +304,7 @@ void MapCanvas::renderMap() {
         break;
     }
     mapRenderer_->draw(renderer,frame,view,frame.spawn,frame.playerFacing);
+    if (mapGeometryVisible_) drawMapGeometry(renderer,frame,view,frame.spawn,frame.authoredInteractionAreas);
     SDL_RenderPresent(renderer);
     frameDirty_=false;
 }
@@ -334,7 +342,7 @@ void MapCanvas::paintEvent(QPaintEvent*) {
         drawLightMarkers(painter);
         drawGizmos(painter);
     } catch (const std::exception& error) {
-        painter.drawText(rect(),Qt::AlignCenter,QString::fromUtf8(error.what()));
+        painter.drawText(rect(),Qt::AlignCenter,studioDiagnostic(error.what()));
     }
     drawSceneOrigin(painter);
 }

@@ -9,6 +9,52 @@ namespace {
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+void novelCastWorkflow(const cn::Project& project) {
+    const auto program=cn::compileNovel(R"(character local "Alex"
+character guest "Alex"
+image neutral "Assets/Art/Medical/alpina.png"
+image startled "Assets/Art/Medical/alpina-relieved.png"
+label start:
+    show guest neutral at left
+    show local neutral at right
+    pose guest startled
+    guest "Incoming."
+    local "Outgoing."
+    return
+)",project.asset("Assets/Novels/cast-test.novel"));
+    cn::Json settings={
+        {"schema",1},
+        {"chatTitle","Namesakes"},
+        {"characters",{
+            {"local",{{"outgoing",true},{"avatar","Assets/Art/Medical/alpina.png"}}},
+            {"guest",{{"avatar","Assets/Art/Medical/hoshi.png"},
+                      {"portrait","Assets/Art/Medical/alpina.png"},
+                      {"poses",{{"Assets/Art/Medical/alpina-relieved.png","Assets/Art/Medical/hoshi.png"}}}}}
+        }}
+    };
+    const auto cast=cn::readNovelCast(project.root(),settings);
+    auto game=cn::Json::object(),scene=cn::Json::object();
+    cn::NovelSession session(program,"start");
+    session.advance(program,game,scene);
+    cn::UiState state;
+    const auto translate=[](const std::string& value){ return value=="Alex"?std::string{"Алекс"}:value; };
+    cn::applyNovelFrame(state,project,session.frame(),cn::NovelMode::Fullscreen,translate,cast);
+    require(state.novelLeftPortrait=="/Assets/Art/Medical/hoshi.png" && state.novelLeftSpeaking &&
+            !state.novelRightSpeaking && state.speaker=="Алекс" && state.novelChatTitle=="Namesakes",
+            "The stage must resolve portraits and speaker highlight by actor and pose");
+    const auto message=[&](const cn::NovelFrame& frame){
+        return cn::novelMessage(project,cast,program,{frame.speaker,frame.text,false,frame.speakerId},translate);
+    };
+    const auto restored=cn::NovelSession::restore(program,session.snapshot(program));
+    const auto incoming=message(restored.frame());
+    session.advance(program,game,scene);
+    const auto outgoing=message(session.frame());
+    require(restored.frame().speakerId=="guest" && !incoming.outgoing && outgoing.outgoing &&
+            incoming.speaker==outgoing.speaker && incoming.avatar!=outgoing.avatar,
+            "A translated namesake and a restored line must keep their own avatar and message side");
+    const auto oldHistory=cn::novelMessage(project,cast,program,{"Alex","Old caption."},translate);
+    require(oldHistory.avatar.empty() && !oldHistory.outgoing,"Ambiguous legacy history must remain readable without assigning the wrong actor");
+}
 SDL_Color pixel(SDL_Surface* surface,int x,int y) {
     SDL_Color color{};
     require(SDL_ReadSurfacePixel(surface,x,y,&color.r,&color.g,&color.b,&color.a),SDL_GetError());
@@ -20,6 +66,7 @@ int main(int argc,char** argv) {
     try {
         require(argc==4,"Expected starter, font and inventory template paths");
         const cn::fs::path project=argv[1],font=argv[2];
+        novelCastWorkflow(cn::Project::open(project));
         const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
             SDL_CreateSurface(1920,1080,SDL_PIXELFORMAT_RGBA32),SDL_DestroySurface);
         const std::unique_ptr<SDL_Renderer,decltype(&SDL_DestroyRenderer)> renderer(
@@ -48,6 +95,30 @@ int main(int argc,char** argv) {
             if (!problems.empty()) throw std::runtime_error(problems.front());
         };
         frame(960,540);
+        const auto localization=cn::uiDocument(project/"localization.ui",R"(<rml version="2" role="rpg">
+            <head><title>Localization</title></head><body data-model="ui">
+            <p id="localized-static" data-loc="Static label">Static label</p>
+            <p id="localized-condition" data-if="(scene_vars.caption | loc) == 'Translated caption'">Result</p>
+            </body></rml>)");
+        bool translatedStatic=false;
+        ui.setTranslations([&](const std::string& key) {
+            if (key=="Static label") {
+                translatedStatic=true;
+                return std::string{"Translated label"};
+            }
+            return key=="Source caption"?std::string{"Translated caption"}:key;
+        });
+        ui.setVariables(cn::Json::object(),{{"caption","Other caption"}});
+        ui.open("localization",localization);
+        frame(960,540);
+        require(translatedStatic && !ui.bounds("localized-condition","localization"),"The Canvas must translate static labels");
+        ui.setVariables(cn::Json::object(),{{"caption","Source caption"}});
+        frame(960,540);
+        require(ui.bounds("localized-condition","localization").has_value(),"The locale transform must translate reactive Canvas bindings");
+        ui.close("localization");
+        frame(960,540);
+        ui.setTranslations({});
+        ui.setVariables(cn::Json::object(),cn::Json::object());
         auto dock=cn::uiDocument(project/"dock.ui",R"(<rml version="2" role="rpg"><head><style>
             #dock-button { position: absolute; right: 0px; bottom: 0px; width: 40px; height: 24px; }
             </style></head><body><button id="dock-button" data-action="dock">Dock</button></body></rml>)");

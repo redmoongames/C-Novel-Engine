@@ -20,6 +20,7 @@ struct CraftRecipe {
 struct CraftStation {
     std::string input,output,fuel,automatic;
     int queueLimit;
+    bool manual=false;
 };
 
 struct CraftingCatalog {
@@ -36,6 +37,7 @@ public:
     bool canCraft(std::string_view recipe,const ItemContainers& inventory,const Json& game) const;
     bool start(std::string_view recipe,ItemContainers& inventory,Json& game);
     bool cancel(std::string_view station,int index,ItemContainers& inventory,Json& game);
+    bool work(std::string_view station,int ticks,ItemContainers& inventory);
     bool step(ItemContainers& inventory,Json& game);
     Json queue(std::string_view station) const;
     Json output(std::string_view recipe) const;
@@ -46,6 +48,7 @@ private:
     struct Job { std::string recipe; int ticks; };
     std::optional<ItemContainers> reserve(std::string_view recipe,const ItemContainers& inventory,const Json& game) const;
     bool finish(std::string_view station,const Job& job,ItemContainers& inventory) const;
+    bool advance(std::string_view station,int ticks,ItemContainers& inventory);
     const CraftingCatalog* catalog_;
     std::map<std::string,std::vector<Job>,std::less<>> queues_;
 };

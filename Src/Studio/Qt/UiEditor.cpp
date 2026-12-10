@@ -1,4 +1,5 @@
 #include "Studio/Qt/UiEditor.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/GizmoIcon.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 #include "Studio/Qt/TreeNameEditor.hpp"
@@ -370,7 +371,7 @@ struct UiEditor::Preview {
 UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& font,QPlainTextEdit* source,QWidget* parent,bool docked)
     :QWidget(parent),path_(file),root_(project.root()),font_(font),
      gameVariables_(variableDefaults(project.data)),
-     language_(project.data.value("language",std::string{})),projectName_(project.name()),source_(source),tree_(docked?nullptr:new LayoutTree(this)),
+     language_(project.language()),projectName_(project.name()),source_(source),tree_(docked?nullptr:new LayoutTree(this)),
      fields_(new QFormLayout),scene_(new QGraphicsScene(this)),view_(new PreviewView(scene_,this)),
      size_(new QComboBox(this)),state_(new QComboBox(this)),interactive_(new QCheckBox(tr("Проверка ввода"),this)),status_(new QLabel(this)) {
     legacy_=path_.extension()==".rml";
@@ -516,7 +517,7 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     connect(&animation_,&QTimer::timeout,this,[this]{
         if (legacy_ || !preview_ || !isVisible()) return;
         try { paintPreview(*preview_,false); }
-        catch (const std::exception& error) { animation_.stop(); showError(QString::fromUtf8(error.what())); }
+        catch (const std::exception& error) { animation_.stop(); showError(studioDiagnostic(error.what())); }
     });
     connect(source_,&QPlainTextEdit::textChanged,this,[this]{ refresh(); });
     connect(size_,&QComboBox::currentIndexChanged,this,[this]{ saveCanvasSettings(); refresh(); });
@@ -562,6 +563,11 @@ void UiEditor::refresh() { update_.start(); }
 void UiEditor::setOwnerGizmo(std::string_view icon) {
     static_cast<PreviewView*>(view_)->ownerGizmo=gizmoIcon(icon);
     view_->viewport()->update();
+}
+
+void UiEditor::setNovelPreview(std::optional<UiState> novel) {
+    novelPreview_=std::move(novel);
+    refresh();
 }
 
 void UiEditor::attachInspector(QStackedWidget& inspector) { inspector.addWidget(inspectorPanel_); }
@@ -677,7 +683,7 @@ bool UiEditor::syncDocument() {
         return true;
     } catch (const std::exception& error) {
         valid_=false;
-        showError(QString::fromUtf8(error.what()));
+        showError(studioDiagnostic(error.what()));
         return false;
     }
 }
@@ -688,7 +694,7 @@ void UiEditor::reload() {
         render();
         showError({});
     } catch (const std::exception& error) {
-        showError(QString::fromUtf8(error.what()));
+        showError(studioDiagnostic(error.what()));
     }
     inspect();
 }
@@ -900,7 +906,7 @@ void UiEditor::previewInput(const SDL_Event& event,QPointF point,SDL_Keymod modi
             status_->setText(tr("Действие · %1").arg(string(actions.back())));
             status_->show();
         }
-    } catch (const std::exception& error) { showError(QString::fromUtf8(error.what())); }
+    } catch (const std::exception& error) { showError(studioDiagnostic(error.what())); }
 }
 
 void UiEditor::saveCanvasSettings() const {
@@ -1759,7 +1765,7 @@ void UiEditor::commit() {
         if (legacy_) interfaceElements(text.toStdString(),path_);
         else uiDocument(path_,text.toStdString());
     } catch (const std::exception& error) {
-        showError(QString::fromUtf8(error.what()));
+        showError(studioDiagnostic(error.what()));
         const auto original=source_->toPlainText();
         markup_.setContent(original,QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
         return;
@@ -1911,7 +1917,7 @@ void UiEditor::selectProjectFont(const QString& elementPath) {
         setInlineStyle(node,"font-family",family);
         selection_=nodePath(node);
         commit();
-    } catch (const std::exception& error) { showError(QString::fromUtf8(error.what())); }
+    } catch (const std::exception& error) { showError(studioDiagnostic(error.what())); }
 }
 
 void UiEditor::chooseUiLink(const QString& type,const QString& elementPath) {
@@ -1938,7 +1944,7 @@ void UiEditor::chooseUiLink(const QString& type,const QString& elementPath) {
             linkUiAsset(part.ownerDocument().documentElement(),relative,type);
             if (isTemplate && part.tagName()=="template") part.setAttribute("src",name);
         });
-    } catch (const std::exception& error) { showError(QString::fromUtf8(error.what())); }
+    } catch (const std::exception& error) { showError(studioDiagnostic(error.what())); }
 }
 
 void UiEditor::openStyleSheet(const QString& location) {

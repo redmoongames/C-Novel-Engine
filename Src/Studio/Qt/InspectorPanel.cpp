@@ -1,4 +1,9 @@
+#include "Core/ItemContainers.hpp"
+#include "Core/Production.hpp"
+#include "Core/AssetPackage.hpp"
+#include "Core/Construction.hpp"
 #include "Studio/Qt/InspectorPanel.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 #include "Studio/Qt/GizmoIcon.hpp"
 #include "Studio/Qt/StudioComponentFiles.hpp"
@@ -27,6 +32,8 @@
 #include <QFormLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QListWidget>
+#include <QInputDialog>
 #include <QLineEdit>
 #include <QKeyEvent>
 #include <QKeySequence>
@@ -56,7 +63,7 @@ QString pathString(const fs::path& path) { return QString::fromStdU16String(path
 std::optional<Json> editSpawnPoints(QWidget* parent,const Json& points) {
     try { validateMapSpawnPoints(points); }
     catch (const std::exception& error) {
-        QMessageBox::warning(parent,QObject::tr("Точки появления экземпляра"),QString::fromUtf8(error.what()));
+        QMessageBox::warning(parent,QObject::tr("Точки появления экземпляра"),studioDiagnostic(error.what()));
         return std::nullopt;
     }
     QDialog dialog(parent);
@@ -102,6 +109,36 @@ std::optional<Json> editSpawnPoints(QWidget* parent,const Json& points) {
         dialog.accept();
     });
     return dialog.exec()==QDialog::Accepted?std::optional(std::move(updated)):std::nullopt;
+}
+
+std::optional<Json> editColliderBounds(QWidget* parent,const Json& bounds) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle(QObject::tr("Границы коллайдера"));
+    auto* layout=new QFormLayout(&dialog);
+    const QString labels[]{QObject::tr("Смещение X"),QObject::tr("Смещение Y"),
+                           QObject::tr("Ширина"),QObject::tr("Высота")};
+    QDoubleSpinBox* fields[4];
+    for (int i=0;i<4;++i) {
+        fields[i]=new QDoubleSpinBox(&dialog);
+        fields[i]->setObjectName(QStringLiteral("colliderBound%1").arg(i));
+        fields[i]->setDecimals(2);
+        fields[i]->setRange(i<2?-100000.:.01,100000.);
+        fields[i]->setValue(bounds.at(i).get<double>());
+        layout->addRow(labels[i],fields[i]);
+    }
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    auto* reset=buttons->addButton(QObject::tr("Из спрайта"),QDialogButtonBox::ResetRole);
+    constexpr int defaultBounds=QDialog::Accepted+1;
+    layout->addRow(buttons);
+    QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    QObject::connect(reset,&QPushButton::clicked,&dialog,[&]{ dialog.done(defaultBounds); });
+    const auto result=dialog.exec();
+    if (result==defaultBounds) return Json(nullptr);
+    if (result!=QDialog::Accepted) return std::nullopt;
+    auto updated=Json::array();
+    for (auto* field:fields) updated.push_back(field->value());
+    return updated;
 }
 
 using Choices=std::vector<std::pair<QString,Json>>;
@@ -268,6 +305,7 @@ struct Form {
                 dialog.setDirectory(pathString(script && fs::is_directory(scripts)?scripts:root/"Assets"));
                 if (script) dialog.setNameFilter(QObject::tr("Скрипты Lua (*.lua)"));
                 if (key=="mapFile") dialog.setNameFilter(QObject::tr("Карты C-Novel (*.map)"));
+                if (key=="cast") dialog.setNameFilter(QObject::tr("Файлы персонажей (*.novel-cast.json)"));
                 dialog.setFileMode(QFileDialog::ExistingFile);
                 dialog.setAcceptMode(QFileDialog::AcceptOpen);
                 styleInspector(dialog);
@@ -735,7 +773,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             const auto scene=variableDefaults(document->data);
             form.row(tr("Начальное состояние"),new QLabel(string(readInitialObjectState(*detail,&game,&scene)),body));
         } catch (const std::exception& error) {
-            form.row(tr("Состояния"),new QLabel(QString::fromUtf8(error.what()),body));
+            form.row(tr("Состояния"),new QLabel(studioDiagnostic(error.what()),body));
         }
         int stateTileSize=16;
         if (owner && sceneObjectType(*owner)=="Map2D") try {
@@ -827,7 +865,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                     preview.setPixmap(thumbnail);
                     preview.setToolTip(tr("X %1, Y %2").arg(activeBounds.x()).arg(activeBounds.y()));
                 } catch (const std::exception& error) {
-                    preview.setText(QString::fromUtf8(error.what()));
+                    preview.setText(studioDiagnostic(error.what()));
                 }
             };
             const auto updateChoices=[&] {
@@ -870,7 +908,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 try {
                     const auto edit=updateAlignment();
                     if (edit!=Json::parse(json.toPlainText().toStdString())) json.setPlainText(string(edit.dump(2)));
-                } catch (const std::exception& error) { preview.setText(QString::fromUtf8(error.what())); }
+                } catch (const std::exception& error) { preview.setText(studioDiagnostic(error.what())); }
             });
             updateChoices();
             connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
@@ -890,7 +928,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                     submit(std::move(edit));
                     dialog.accept();
                 } catch (const std::exception& error) {
-                    QMessageBox::warning(&dialog,tr("Состояния объекта"),QString::fromUtf8(error.what()));
+                    QMessageBox::warning(&dialog,tr("Состояния объекта"),studioDiagnostic(error.what()));
                 }
             });
             dialog.exec();
@@ -1095,7 +1133,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             if (authored) form.button(tr("Восстановить унаследованный экран"),[send]{ send({"gameScreen","",nullptr}); })
                 ->setObjectName("gameScreenReset");
         } catch (const std::exception& error) {
-            auto* message=new QLabel(QString::fromUtf8(error.what()),body);
+            auto* message=new QLabel(studioDiagnostic(error.what()),body);
             message->setWordWrap(true);
             form.row({},message);
             form.button(tr("Восстановить унаследованный экран"),[send]{ send({"gameScreen","",nullptr}); })
@@ -1166,6 +1204,197 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.choose(tr("Направление"),"orientation",{{tr("Вперёд"),"front"},{tr("Влево"),"left"},{tr("Вправо"),"right"}},
             player.value("orientation",std::string{"front"}));
     }
+    const auto sharedContainers=project->data.value("containers",Json::object());
+    Choices sharedContainerChoices;
+    for (const auto& [id,definition]:sharedContainers.items())
+        sharedContainerChoices.emplace_back(string(id),id);
+    Choices handsChoices;
+    for (const auto& [id,definition]:sharedContainers.items())
+        if (definition.value("capacity",0)==1 && definition.value("stackLimit",100000)==1 &&
+            id!=node.value("container",Json::object()).value("target",std::string{}))
+            handsChoices.emplace_back(string(id),id);
+    const auto itemChoices=[project]{
+        Choices choices;
+        try {
+            for (const auto& [id,definition]:readContainerCatalog(*project).items)
+                choices.emplace_back(string(definition.name+" ("+id+")"),id);
+        } catch (const std::exception&) {}
+        return choices;
+    };
+    Choices buildZoneChoices;
+    const auto& sceneRoots=document->data.at("objects");
+    if (const auto* owner=sceneOwner(sceneRoots,ids.front())) {
+        for (const auto& choice:referenceChoices(sceneRoots,[&](const Json& candidate){
+            return candidate.contains("buildZone") &&
+                sceneOwner(sceneRoots,candidate.at("id").get_ref<const std::string&>())==owner;
+        })) buildZoneChoices.emplace_back(choice.name,choice.id.toStdString());
+    }
+    const auto blueprintPaths=[project] {
+        std::vector<std::string> paths;
+        const auto assets=project->asset("Assets");
+        if (fs::is_directory(assets)) for (const auto& entry:fs::recursive_directory_iterator(assets,fs::directory_options::skip_permission_denied))
+            if (entry.path().extension()==".blueprint" && !entry.is_symlink() && entry.is_regular_file())
+                paths.push_back(entry.path().lexically_relative(project->root()).generic_string());
+        std::ranges::sort(paths);
+        return paths;
+    };
+    if (node.contains("buildZone")) {
+        const auto& zone=node.at("buildZone");
+        component(QStringLiteral("Build Zone"),"buildZone");
+        auto materialChoices=sharedContainerChoices;
+        materialChoices.insert(materialChoices.begin(),{tr("Без материалов"),std::string{}});
+        form.choose(tr("Контейнер материалов"),"materials",materialChoices,zone.value("materials",std::string{}));
+        form.number(tr("Ширина, px"),"width",zone.value("width",128.),1,8192,1);
+        form.number(tr("Высота, px"),"height",zone.value("height",128.),1,8192,1);
+        form.number(tr("Шаг, px"),"grid",zone.value("grid",16.),1,256,1);
+        const auto reserved=zone.value("reserved",Json::array());
+        form.button(tr("Зарезервированные проходы… (%1)").arg(reserved.size()),[this,send,reserved]{
+            bool accepted=false;
+            const auto value=QInputDialog::getMultiLineText(this,tr("Зарезервированные проходы"),
+                tr("Прямоугольники [x, y, ширина, высота] в пикселях относительно начала зоны."),
+                string(reserved.dump(2)),&accepted);
+            if (!accepted) return;
+            try {
+                send({"buildZone","reserved",Json::parse(value.toStdString())});
+            } catch (const std::exception& error) {
+                QMessageBox::warning(this,tr("Зарезервированные проходы"),QString::fromUtf8(error.what()));
+            }
+        });
+        const auto blueprints=zone.value("blueprints",std::vector<std::string>{});
+        form.button(tr("Чертежи… (%1)").arg(blueprints.size()),[this,send,blueprints,blueprintPaths]{
+            QDialog dialog(this);
+            dialog.setWindowTitle(tr("Чертежи зоны"));
+            auto* layout=new QVBoxLayout(&dialog);
+            auto* list=new QListWidget(&dialog);
+            for (const auto& path:blueprintPaths()) {
+                auto* item=new QListWidgetItem(string(path),list);
+                item->setCheckState(std::ranges::find(blueprints,path)!=blueprints.end()?Qt::Checked:Qt::Unchecked);
+            }
+            layout->addWidget(list);
+            auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+            layout->addWidget(buttons);
+            connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+            connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+            if (dialog.exec()!=QDialog::Accepted) return;
+            auto selection=Json::array();
+            for (int i=0;i<list->count();++i)
+                if (list->item(i)->checkState()==Qt::Checked) selection.push_back(list->item(i)->text().toStdString());
+            send({"buildZone","blueprints",std::move(selection)});
+        });
+    }
+    if (node.contains("buildDesk")) {
+        const auto& desk=node.at("buildDesk");
+        component(QStringLiteral("Build Desk"),"buildDesk");
+        form.choose(tr("Строительная зона"),"zone",buildZoneChoices,desk.value("zone",std::string{}));
+        form.number(tr("Дальность, px"),"reach",desk.value("reach",24.),1,4096,1);
+    }
+    Choices recipeChoices;
+    const auto recipes=project->data.value("recipes",Json::object());
+    for (const auto& [id,recipe]:recipes.items())
+        recipeChoices.emplace_back(string(recipe.value("name",id)+" ("+id+")"),id);
+    if (node.contains("resourceNode")) {
+        const auto& resource=node.at("resourceNode");
+        component(QStringLiteral("Resource Node"),"resourceNode");
+        auto tools=itemChoices();
+        tools.insert(tools.begin(),{tr("Любой"),""});
+        form.choose(tr("Инструмент"),"tool",tools,resource.value("tool",std::string{}));
+        auto sources=sharedContainerChoices;
+        sources.insert(sources.begin(),{tr("Сумка игрока"),""});
+        form.choose(tr("Где искать инструмент"),"toolContainer",sources,resource.value("toolContainer",std::string{}));
+        form.number(tr("Шагов работы"),"hits",resource.value("hits",1),1,100000,0);
+        form.number(tr("Дальность, px"),"reach",resource.value("reach",24.),1,4096,1);
+        Choices energy{{tr("Без счётчика"),""}};
+        const auto variables=variableDefaults(project->data);
+        for (const auto& [key,value]:variables.items())
+            if (value.is_number_integer()) energy.emplace_back(string(key),key);
+        form.choose(tr("Переменная энергии"),"energyVariable",energy,resource.value("energyVariable",std::string{}));
+        form.number(tr("Энергия за шаг"),"energy",resource.value("energy",0),0,100000,0);
+        Choices states{{tr("Сохранить текущий вид"),""}};
+        for (const auto& state:node.value("states",Json::array()))
+            states.emplace_back(string(state.at("id")),state.at("id"));
+        form.choose(tr("Состояние после добычи"),"depletedState",states,resource.value("depletedState",std::string{}));
+        const auto drops=resource.value("drops",Json::array());
+        form.button(tr("Добыча… (%1)").arg(drops.size()),[this,drops,send]{
+            bool accepted=false;
+            const auto source=QInputDialog::getMultiLineText(this,tr("Добыча Resource Node"),
+                tr("Массив Item World. Укажите item, count, pickup (bag или carry) и смещение x, y."),
+                string(drops.dump(2)),&accepted);
+            if (!accepted) return;
+            try { send({"resourceNode","drops",Json::parse(source.toStdString())}); }
+            catch (const std::exception& error) { QMessageBox::warning(this,tr("Добыча"),QString::fromUtf8(error.what())); }
+        });
+    }
+    if (node.contains("craftStation")) {
+        const auto& point=node.at("craftStation");
+        component(QStringLiteral("Crafting Station"),"craftStation");
+        form.choose(tr("Рецепт"),"recipe",recipeChoices,point.value("recipe",std::string{}));
+        form.number(tr("Дальность, px"),"reach",point.value("reach",24.),1,4096,1);
+        form.number(tr("Тактов за нажатие"),"workTicks",point.value("workTicks",30),1,3600,0);
+        form.flag(tr("Принимать груз из рук"),"acceptCarry",point.value("acceptCarry",false));
+    }
+    if (node.contains("itemWorld")) {
+        const auto& item=node.at("itemWorld");
+        component(QStringLiteral("Item World"),"itemWorld");
+        form.choose(tr("Предмет"),"item",itemChoices(),item.value("item",std::string{}));
+        form.choose(tr("Поднять"),"pickup",{{tr("В сумку"),"bag"},{tr("В руки"),"carry"}},item.value("pickup","bag"));
+        form.number(tr("Количество"),"count",item.value("count",1),1,100000,0);
+        form.number(tr("Размер спрайта, px"),"size",item.value("size",16.),1,512,1);
+        form.number(tr("Радиус слияния, px"),"mergeRadius",item.value("mergeRadius",12.),0,256,1);
+        form.number(tr("Дальность, px"),"reach",item.value("reach",20.),1,4096,1);
+    }
+    if (node.contains("inventoryMagnet")) {
+        const auto& magnet=node.at("inventoryMagnet");
+        component(QStringLiteral("Inventory Magnet"),"inventoryMagnet");
+        auto choices=sharedContainerChoices;
+        if (node.contains("container")) choices.insert(choices.begin(),{tr("Container объекта"),""});
+        form.choose(tr("Приёмник"),"target",choices,magnet.value("target",std::string{}));
+        form.number(tr("Радиус, px"),"radius",magnet.value("radius",64.),1,4096,1);
+        const auto radius=magnet.value("radius",64.);
+        form.number(tr("Радиус контакта, px"),"contactRadius",magnet.value("contactRadius",std::min(6.,radius)),1,radius,1);
+        form.number(tr("Скорость, px/с"),"speed",magnet.value("speed",160.),1,4096,1);
+    }
+    if (node.contains("carry")) {
+        const auto& carry=node.at("carry");
+        component(QStringLiteral("Carry"),"carry");
+        form.choose(tr("Контейнер рук"),"target",handsChoices,carry.value("target",std::string{}));
+        form.number(tr("Множитель скорости"),"speedFactor",carry.value("speedFactor",.75),.05,1.,2);
+    }
+    if (node.contains("container") || node.contains("containerWorld")) {
+        if (!hasContainerWorldPackage(*project))
+            form.row(tr("Asset Store"),new QLabel(tr("Установите C-Novel · Container World"),body));
+    }
+    if (node.contains("container")) {
+        const auto& container=node.at("container");
+        const auto target=container.value("target",std::string{});
+        component(QStringLiteral("Container"),"container");
+        auto choices=sharedContainerChoices;
+        choices.insert(choices.begin(),{tr("Свой контейнер"),""});
+        form.choose(tr("Источник"),"target",choices,target);
+        if (target.empty()) {
+            form.number(tr("Слоты"),"capacity",container.value("capacity",8),1,4096,0);
+            if (node.contains("health")) form.flag(tr("Содержимое выпадает при разрушении"),"dropOnDefeat",container.value("dropOnDefeat",false));
+            form.number(tr("Лимит стака"),"stackLimit",container.value("stackLimit",100000),1,100000,0);
+            const auto initialSlots=container.value("initialSlots",Json::array());
+            form.button(tr("Начальные стаки… (%1)").arg(initialSlots.size()),[this,send,initialSlots]{
+                bool accepted=false;
+                const auto source=QInputDialog::getMultiLineText(this,tr("Начальные стаки"),
+                    tr("Массив слотов с item, count и необязательным quality. Пустой слот задаётся null."),
+                    string(initialSlots.dump(2)),&accepted);
+                if (!accepted) return;
+                try { send({"container","initialSlots",Json::parse(source.toStdString())}); }
+                catch (const std::exception& error) { QMessageBox::warning(this,tr("Начальные стаки"),QString::fromUtf8(error.what())); }
+            });
+        }
+    }
+    if (node.contains("containerWorld")) {
+        const auto& settings=node.at("containerWorld");
+        component(QStringLiteral("Container World"),"containerWorld");
+        auto choices=sharedContainerChoices;
+        if (node.contains("container")) choices.insert(choices.begin(),{tr("Container объекта"),""});
+        form.choose(tr("Хранилище"),"target",choices,settings.value("target",std::string{}));
+        form.number(tr("Дальность, px"),"reach",settings.value("reach",20.),0.01,4096,2);
+        form.flag(tr("Принимать груз из рук"),"acceptCarry",settings.value("acceptCarry",false));
+    }
     if (node.contains("mapItems")) {
         component(QStringLiteral("Map Items"),"mapItems");
         if (mechanic) inheritedGrid();
@@ -1177,7 +1406,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 if (!map || sceneObjectType(*map)!="Map2D") return;
                 action(loadSceneMap2D(*project,document->data.at("objects"),*map).atlases);
             } catch (const std::exception& failure) {
-                QMessageBox::warning(this,tr("Редактор тайлов"),QString::fromUtf8(failure.what()));
+                QMessageBox::warning(this,tr("Редактор тайлов"),studioDiagnostic(failure.what()));
             }
         };
         const auto& tile=node.at("tile");
@@ -1219,7 +1448,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 Choices choices;
                 for (const auto& [key,view] : definition.at("views").items()) choices.emplace_back(string(key),key);
                 form.choose(tr("Ракурс"),"orientation",choices,sprite.value("orientation",definition.value("defaultView",std::string{"front"})));
-            } catch (const std::exception& failure) { form.fields->addRow(new QLabel(QString::fromUtf8(failure.what()),body)); }
+            } catch (const std::exception& failure) { form.fields->addRow(new QLabel(studioDiagnostic(failure.what()),body)); }
         } else {
             form.number(tr("Ширина"),"width",sprite.value("width",16.),1,4096);
             form.number(tr("Высота"),"height",sprite.value("height",16.),1,4096);
@@ -1243,6 +1472,20 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             if (placement==FurnitureKind::Ceiling)
                 form.number(tr("Непрозрачность над игроком"),"coveredOpacity",sprite.value("coveredOpacity",.5),0,1);
             artwork(sprite);
+            if (!node.contains("health")) {
+                const bool anchored=sprite.value("anchorAtPosition",false);
+                form.flag(tr("Позиция объекта — якорь спрайта"),"anchorAtPosition",anchored);
+                if (anchored) {
+                    const auto coordinate=[&](const char* key)->std::optional<double> {
+                        if (sprite.contains(key)) return sprite.at(key).get<double>();
+                        return std::nullopt;
+                    };
+                    form.axisFields(tr("Якорь спрайта"),"anchorX","anchorY",coordinate("anchorX"),coordinate("anchorY"),
+                        -100000,100000,6,true,tr("От левого верхнего угла. По умолчанию — центр нижнего края."));
+                }
+                form.axisFields(tr("Смещение спрайта"),"offsetX","offsetY",sprite.value("offsetX",0.),sprite.value("offsetY",0.),
+                    -100000,100000,6);
+            }
         }
     }
     if (node.contains("movement")) {
@@ -1255,6 +1498,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         component("Collider 2D","collider");
         form.section.clear();
         form.flag(tr("Блокирует проход"),"collider",node.value("collider",false),true);
+        const auto sprite=node.value("sprite",Json::object());
+        const auto bounds=node.value("colliderBounds",Json::array({0,0,
+            sprite.value("width",node.value("width",16.)),sprite.value("height",node.value("height",16.))}));
+        form.button(tr("Границы коллайдера…"),[this,bounds,commit=form.submit("colliderBounds")]{
+            if (const auto updated=editColliderBounds(this,bounds)) commit(*updated);
+        })->setObjectName("editColliderBounds");
     }
     if (node.contains("audioSource")) {
         component("Audio Source","audioSource");
@@ -1356,6 +1605,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         artwork(node);
         form.button(tr("Преобразовать в Object"),[send]{ send({"convert","",nullptr}); });
     }
+    bool canAddNovelView=false;
     if ((type=="Camera" && !node.contains("camera")) || (type=="Player" && !node.contains("player")) ||
         type=="Door2D" || type=="Trigger" || type=="Interaction2D" ||
         type=="ShadowCaster2D" || type=="Interface" || type=="VisualNovel") {
@@ -1371,11 +1621,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 try {
                     const auto doc=uiDocument(project->asset(asset));
                     if (doc.version==2) {
+                        canAddNovelView=!multiple && !node.contains("novelView");
                         const auto canvas=node.value("canvas",Json::object());
                         form.group(tr("Экземпляр Canvas"),"canvas");
                         form.choose(tr("Ввод"),"input",{{tr("Из документа"),""},{tr("Модальный"),"modal"},
                                     {tr("Поверх игры"),"overlay"}},canvas.value("input",std::string{}));
-                        if (doc.role==UiRole::Rpg) form.flag(tr("Открывать при входе"),"openOnStart",canvas.value("openOnStart",true));
+                        if (doc.role==UiRole::Rpg && !node.contains("novelView"))
+                            form.flag(tr("Открывать при входе"),"openOnStart",canvas.value("openOnStart",true));
                         form.number(tr("Порядок отрисовки"),"order",canvas.value("order",doc.order),-100000,100000,0);
                         form.number(tr("Приоритет HUD"),"priority",canvas.value("priority",0),-10000,10000,0);
                         form.choose(tr("Якорь HUD"),"anchor",{
@@ -1388,8 +1640,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                             form.button(tr("Восстановить настройки документа"),[send]{ send({"canvas","reset",nullptr}); });
                     }
                 } catch (const std::exception& failure) {
-                    form.row(tr("Документ"),new QLabel(QString::fromUtf8(failure.what()),body));
+                    form.row(tr("Документ"),new QLabel(studioDiagnostic(failure.what()),body));
                 }
+            }
+            if (node.contains("novelView") && !multiple) {
+                form.group(QStringLiteral("Novel View"),"novelView",{},[send]{ send({"component","novelView",nullptr}); });
+                form.text(tr("Файл персонажей"),"cast",node.at("novelView").value("cast",std::string{}),Form::InputKind::Asset);
             }
         }
         if (type=="Player" || type=="Door2D" || type=="Interaction2D" || type=="VisualNovel")
@@ -1434,6 +1690,8 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         std::function<void()> remove;
         if (interaction && type=="Object") remove=[send,event]{ send({"component",event,nullptr}); };
         form.group(interaction?tr("Interaction"):tr("При входе"),QString::fromLatin1(event),{},std::move(remove));
+        if (interaction && type!="Door2D")
+            form.number(tr("Дальность, px"),"reach",node.value("reach",20.),0,4096,2);
         const auto actions=node.value(event,Json::array());
         form.row(tr("Действий"),new QLabel(QString::number(actions.size()),body));
         form.button(tr("Настроить действия…"),[this,project,document,actions,send,event]{
@@ -1449,11 +1707,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             form.button(tr("Обновить из Prefab"),[send]{ send({"prefab","refresh",nullptr}); });
         } else form.button(tr("Сохранить как Prefab…"),[this,id=ids.front()]{ if (onSavePrefab) onSavePrefab(id); });
     }
-    if (tileObject || node.value("type","")=="Object" || hasCameraComponent(node) || versionTwo) {
+    if (tileObject || node.value("type","")=="Object" || hasCameraComponent(node) || versionTwo || canAddNovelView) {
         auto* add=new QPushButton(tr("+ Добавить компонент"),body);
         add->setObjectName("inspectorAddComponent");
         layout->addWidget(add);
-        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,versionTwo,kind,hasInventory=project->data.contains("inventory")]{
+        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,canAddNovelView,versionTwo,kind,project,
+                                             sharedContainerChoices,handsChoices,itemChoices,recipeChoices,buildZoneChoices,blueprintPaths,hasInventory=project->data.contains("inventory")]{
             QMenu menu(add);
             if (tileObject) {
                 auto* smart=menu.addAction(QStringLiteral("Smart Tile 2D"),&menu,[send]{
@@ -1476,6 +1735,9 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 scanlines->setEnabled(!node.contains("crtScanlines"));
             }
             if (node.value("type","")!="Object") {
+                if (canAddNovelView)
+                    menu.addAction(QStringLiteral("Novel View"),&menu,[send]{ send({"component","novelView",Json::object()}); })
+                        ->setObjectName("addNovelView");
                 if (versionTwo) {
                     auto* script=menu.addAction(QStringLiteral("Script"),&menu,[send]{
                         send({"component","script",{{"mode","gameplay"}}});
@@ -1495,7 +1757,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 const auto& [key,value]=definitions[i];
                 if (versionTwo && !componentSupportsObject(key,kind)) continue;
                 auto* action=menu.addAction(labels.at(i),&menu,[send,key,value]{ send({"component",key,value}); });
-                action->setEnabled(!node.contains(key) && !(std::string_view(key)=="collider" && node.contains("itemPickup")));
+                action->setEnabled(!node.contains(key) && !(std::string_view(key)=="collider" && (node.contains("itemPickup") || node.contains("itemWorld"))));
             }
             const auto addRole=[&](const char* title,const char* key,Json settings,bool allowed=true){
                 if (versionTwo && !componentSupportsObject(key,kind)) return;
@@ -1508,6 +1770,42 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             addRole("Player","player",Json::object());
             addRole("Movement","movement",{{"speed",86}},node.contains("player"));
             addRole("Map Items","mapItems",Json::object());
+            const auto hasProduction=node.contains("resourceNode") || node.contains("craftStation");
+            if (const auto choices=itemChoices();!choices.empty()) {
+                const auto& item=choices.front().second;
+                addRole("Item World","itemWorld",{{"item",item}},
+                    !hasProduction && !node.contains("itemPickup") && !node.value("collider",false));
+                addRole("Resource Node","resourceNode",{{"drops",Json::array({{{"item",item}}})}},
+                    !hasProduction && !node.contains("itemWorld") && !node.contains("itemPickup") && !node.contains("containerWorld"));
+            }
+            if (!recipeChoices.empty())
+                addRole("Crafting Station","craftStation",{{"recipe",recipeChoices.front().second}},
+                    !hasProduction && !node.contains("itemWorld") && !node.contains("itemPickup") && !node.contains("containerWorld"));
+            if (hasConstructionPackage(*project)) {
+                if (const auto paths=blueprintPaths();!paths.empty()) {
+                    auto first=paths.front();
+                    const auto materials=sharedContainerChoices.empty()?std::string{}:sharedContainerChoices.front().second.get<std::string>();
+                    if (materials.empty()) {
+                        const auto example=fs::path(constructionPackage.folder())/"garden-bench.blueprint";
+                        if (std::ranges::find(paths,example.generic_string())!=paths.end()) first=example.generic_string();
+                    }
+                    addRole("Build Zone","buildZone",{{"materials",materials},{"blueprints",Json::array({first})}});
+                }
+                if (!buildZoneChoices.empty())
+                    addRole("Build Desk","buildDesk",{{"zone",buildZoneChoices.front().second}},!hasProduction && !node.contains("containerWorld"));
+            }
+            const auto ownContainer=node.contains("container");
+            const auto magnetTarget=ownContainer || sharedContainerChoices.empty()?Json(""):sharedContainerChoices.front().second;
+            addRole("Inventory Magnet","inventoryMagnet",{{"target",magnetTarget}},ownContainer || !sharedContainerChoices.empty());
+            if (node.contains("player") && !handsChoices.empty())
+                addRole("Carry","carry",{{"target",handsChoices.front().second}});
+            if (hasContainerWorldPackage(*project)) {
+                addRole("Container","container",{{"capacity",8}});
+                const auto hasOwned=node.contains("container");
+                const auto target=hasOwned || sharedContainerChoices.empty()?Json(""):sharedContainerChoices.front().second;
+                addRole("Container World","containerWorld",{{"target",target},{"reach",20}},
+                    !hasProduction && (hasOwned || !sharedContainerChoices.empty()));
+            }
             if (hasInventory && (!versionTwo || componentSupportsObject("itemPickup",kind))) {
                 auto* pickup=menu.addAction(tr("Предмет для подбора"),&menu,[send]{
                     send({"component","itemPickup",{{"item",""}}});

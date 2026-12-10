@@ -523,6 +523,11 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         if (!context) throw std::runtime_error("Could not create an RmlUi context");
         context->GetRootElement()->SetProperty("font-family","cnovel");
         auto data=context->CreateDataModel("ui");
+        data.RegisterTransformFunc("loc",[this](const Rml::VariantList& args) -> Rml::Variant {
+            if (args.empty()) return Rml::Variant(Rml::String{});
+            const auto key=args.front().Get<Rml::String>();
+            return Rml::Variant(translate?translate(key):key);
+        });
         data.BindCustomDataVariable("game_vars",{&variableScope,&gameVariables});
         data.BindCustomDataVariable("scene_vars",{&variableScope,&sceneVariables});
         auto choice=data.RegisterStruct<UiChoice>();
@@ -552,6 +557,13 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         history.RegisterMember("choice",&UiNovelHistoryEntry::choice);
         data.RegisterArray<std::vector<UiNovelHistoryEntry>>();
         data.Bind("novel_history",&state.novelHistory);
+        auto message=data.RegisterStruct<UiNovelMessage>();
+        message.RegisterMember("speaker",&UiNovelMessage::speaker);
+        message.RegisterMember("text",&UiNovelMessage::text);
+        message.RegisterMember("avatar",&UiNovelMessage::avatar);
+        message.RegisterMember("choice",&UiNovelMessage::choice);
+        message.RegisterMember("outgoing",&UiNovelMessage::outgoing);
+        data.RegisterArray<std::vector<UiNovelMessage>>();
         data.Bind("novel_messages",&state.novelMessages);
         data.Bind("novel_playback_available",&state.novelPlaybackAvailable);
         data.Bind("novel_auto",&state.novelAuto);
@@ -561,6 +573,9 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("menu_notice",&state.menuNotice);
         data.Bind("saving_slots",&state.savingSlots);
         data.Bind("can_save_novel",&state.canSaveNovel);
+        data.Bind("has_save_menu",&state.hasSaveMenu);
+        data.Bind("has_settings_menu",&state.hasSettingsMenu);
+        data.Bind("has_history_menu",&state.hasHistoryMenu);
         data.Bind("text_size",&state.textSize);
         data.Bind("master_volume",&state.masterVolume);
         auto slot=data.RegisterStruct<UiItemSlot>();
@@ -613,6 +628,13 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("novel_left",&state.novelLeft);
         data.Bind("novel_center",&state.novelCenter);
         data.Bind("novel_right",&state.novelRight);
+        data.Bind("novel_chat_title",&state.novelChatTitle);
+        data.Bind("novel_left_portrait",&state.novelLeftPortrait);
+        data.Bind("novel_center_portrait",&state.novelCenterPortrait);
+        data.Bind("novel_right_portrait",&state.novelRightPortrait);
+        data.Bind("novel_left_speaking",&state.novelLeftSpeaking);
+        data.Bind("novel_center_speaking",&state.novelCenterSpeaking);
+        data.Bind("novel_right_speaking",&state.novelRightSpeaking);
         data.Bind("novel_left_lift",&state.novelLeftLift);
         data.Bind("novel_center_lift",&state.novelCenterLift);
         data.Bind("novel_right_lift",&state.novelRightLift);
@@ -927,6 +949,13 @@ void ResponsiveUi::setState(const UiState& state) {
     set("novel_left",ui.state.novelLeft,state.novelLeft);
     set("novel_center",ui.state.novelCenter,state.novelCenter);
     set("novel_right",ui.state.novelRight,state.novelRight);
+    set("novel_chat_title",ui.state.novelChatTitle,state.novelChatTitle);
+    set("novel_left_portrait",ui.state.novelLeftPortrait,state.novelLeftPortrait);
+    set("novel_center_portrait",ui.state.novelCenterPortrait,state.novelCenterPortrait);
+    set("novel_right_portrait",ui.state.novelRightPortrait,state.novelRightPortrait);
+    set("novel_left_speaking",ui.state.novelLeftSpeaking,state.novelLeftSpeaking);
+    set("novel_center_speaking",ui.state.novelCenterSpeaking,state.novelCenterSpeaking);
+    set("novel_right_speaking",ui.state.novelRightSpeaking,state.novelRightSpeaking);
     set("novel_left_lift",ui.state.novelLeftLift,state.novelLeftLift);
     set("novel_center_lift",ui.state.novelCenterLift,state.novelCenterLift);
     set("novel_right_lift",ui.state.novelRightLift,state.novelRightLift);
@@ -954,6 +983,9 @@ void ResponsiveUi::setState(const UiState& state) {
     set("menu_notice",ui.state.menuNotice,state.menuNotice);
     set("saving_slots",ui.state.savingSlots,state.savingSlots);
     set("can_save_novel",ui.state.canSaveNovel,state.canSaveNovel);
+    set("has_save_menu",ui.state.hasSaveMenu,state.hasSaveMenu);
+    set("has_settings_menu",ui.state.hasSettingsMenu,state.hasSettingsMenu);
+    set("has_history_menu",ui.state.hasHistoryMenu,state.hasHistoryMenu);
     set("text_size",ui.state.textSize,state.textSize);
     set("master_volume",ui.state.masterVolume,state.masterVolume);
     set("can_continue",ui.state.canContinue,state.canContinue);
@@ -979,25 +1011,67 @@ void ResponsiveUi::setVariables(const Json& game,const Json& scene) {
     }
 }
 
+namespace {
+std::string novelImage(const Project& project,const std::string& path) {
+    return path.empty()?std::string{}:"/"+project.asset(path).lexically_normal().lexically_relative(project.root()).generic_string();
+}
+}
+
 void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& frame,NovelMode mode,
-                     const std::function<std::string(const std::string&)>& translate) {
-    const auto asset=[&project](const std::string& path) {
-        return path.empty()?std::string{}:"/"+project.asset(path).lexically_relative(project.root()).generic_string();
+                     const std::function<std::string(const std::string&)>& translate,const NovelCast& cast) {
+    const auto portrait=[&](std::size_t slot) {
+        const auto& sprite=frame.sprites[slot];
+        if (sprite.empty()) return std::string{};
+        if (const auto actor=cast.characters.find(frame.actors[slot]);actor!=cast.characters.end()) {
+            const auto pose=actor->second.poses.find(fs::path(sprite).lexically_normal().generic_string());
+            if (pose!=actor->second.poses.end()) return novelImage(project,pose->second);
+            if (!actor->second.portrait.empty()) return novelImage(project,actor->second.portrait);
+        }
+        return novelImage(project,sprite);
+    };
+    const auto speaking=[&](std::size_t slot) {
+        return !frame.speakerId.empty() && frame.speakerId==frame.actors[slot];
     };
     state.inNovel=true;
     state.speaker=translate(frame.speaker);
     state.text=translate(frame.text);
-    state.portrait=asset(frame.portrait);
-    state.novelBackground=asset(frame.background);
-    state.novelLeft=asset(frame.sprites[0]);
-    state.novelCenter=asset(frame.sprites[1]);
-    state.novelRight=asset(frame.sprites[2]);
+    state.portrait=novelImage(project,frame.portrait);
+    state.novelBackground=novelImage(project,frame.background);
+    state.novelLeft=novelImage(project,frame.sprites[0]);
+    state.novelCenter=novelImage(project,frame.sprites[1]);
+    state.novelRight=novelImage(project,frame.sprites[2]);
+    state.novelChatTitle=cast.chatTitle.empty()?std::string{}:translate(cast.chatTitle);
+    state.novelLeftPortrait=portrait(0);
+    state.novelCenterPortrait=portrait(1);
+    state.novelRightPortrait=portrait(2);
+    state.novelLeftSpeaking=speaking(0);
+    state.novelCenterSpeaking=speaking(1);
+    state.novelRightSpeaking=speaking(2);
     state.novelFullscreen=mode==NovelMode::Fullscreen;
     state.novelRadio=mode==NovelMode::Overlay;
     state.canContinue=!state.novelRadio && frame.wait==NovelFrame::Wait::Line;
     state.choices.clear();
     for (std::size_t i=0;i<frame.choices.size();++i)
         state.choices.push_back({int(i),translate(frame.choices[i])});
+}
+
+UiNovelMessage novelMessage(const Project& project,const NovelCast& cast,const NovelProgram& program,
+                            const UiNovelHistoryEntry& entry,const std::function<std::string(const std::string&)>& translate) {
+    UiNovelMessage message{translate(entry.speaker),translate(entry.text),{},entry.choice,entry.choice};
+    auto key=std::string_view(entry.speakerId);
+    if (key.empty() && !entry.speaker.empty()) {
+        // History written before speaker IDs can recover an unambiguous original name.
+        for (const auto& [id,name]:program.characters) {
+            if (name!=entry.speaker) continue;
+            if (!key.empty()) return message;
+            key=id;
+        }
+    }
+    if (const auto found=cast.characters.find(key);found!=cast.characters.end()) {
+        message.avatar=novelImage(project,found->second.avatar);
+        message.outgoing=message.choice || found->second.outgoing;
+    }
+    return message;
 }
 
 void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,

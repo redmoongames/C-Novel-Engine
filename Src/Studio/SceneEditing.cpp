@@ -1,6 +1,11 @@
+#include "Core/Construction.hpp"
+#include "Core/Production.hpp"
+#include "Core/ItemContainers.hpp"
 #include "Core/Combat.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/Interface.hpp"
 #include "Core/MapInstance.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/SmartTile.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Core/SceneAsset.hpp"
@@ -412,7 +417,8 @@ void setObjectComponent(const Project& project, Document& document, const std::s
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     if (key!="sprite" && key!="collider" && key!="audioSource" && key!="lightSource" && key!="wall" && key!="on_interaction" &&
         key!="itemPickup" && key!="tileLayer" && key!="smartTile" && key!="camera" && key!="player" && key!="movement" &&
-        key!="mapItems" && key!="followObject" && key!="crtScanlines" && !isCombatComponent(key))
+        key!="mapItems" && key!="followObject" && key!="crtScanlines" && key!="novelView" && key!="container" && key!="containerWorld" && key!="itemWorld" &&
+        key!="inventoryMagnet" && key!="carry" && key!="resourceNode" && key!="craftStation" && key!="buildDesk" && key!="buildZone" && !isCombatComponent(key))
         throw std::runtime_error("Неизвестный компонент Object: "+key);
     document.change([&](Json& data) {
         auto* node=cn::findNode(data.at("objects"),idName);
@@ -425,6 +431,16 @@ void setObjectComponent(const Project& project, Document& document, const std::s
             else {
                 readSmartTile(value);
                 (*node)[key]=value;
+            }
+            return;
+        }
+        if (key=="novelView") {
+            if (!node || sceneObjectType(*node)!="Interface") throw std::runtime_error("Novel View requires a Canvas");
+            if (value.is_null()) node->erase(key);
+            else {
+                (*node)[key]=value;
+                textNovelView(project.asset(node->at("asset")));
+                readNovelView(project,*node);
             }
             return;
         }
@@ -443,6 +459,46 @@ void setObjectComponent(const Project& project, Document& document, const std::s
             !((key=="followObject" || key=="crtScanlines") && hasCameraComponent(*node))))
             throw std::runtime_error("Выберите Object на карте");
         if (isTileObject(*node)) throw std::runtime_error("Выберите объект без компонента Tile 2D");
+        if (key=="buildZone" || key=="buildDesk") {
+            if (value.is_null()) node->erase(key);
+            else {
+                requireConstructionPackage(project);
+                (*node)[key]=value;
+                if (key=="buildZone") {
+                    const auto catalog=readContainerCatalog(project);
+                    const auto zone=readBuildZone(*node,catalog);
+                    const auto crafting=readCraftingCatalog(project.data,catalog);
+                    for (const auto& file:zone.blueprints)
+                        validateZoneBlueprint(zone,readBlueprint(project,file,catalog,crafting));
+                } else {
+                    const auto desk=readBuildDesk(*node);
+                    const auto& roots=data.at("objects");
+                    const auto* zone=findNode(roots,desk.zone);
+                    if (!zone || !zone->contains("buildZone") || sceneOwner(roots,idName)!=sceneOwner(roots,desk.zone))
+                        throw std::runtime_error("Выберите Build Zone на этой карте");
+                }
+            }
+            return;
+        }
+        if (key=="resourceNode" || key=="craftStation") {
+            if (value.is_null()) node->erase(key);
+            else (*node)[key]=value;
+            const auto containers=readContainerCatalog(project);
+            validateProductionComponents(*node,containers,readCraftingCatalog(project.data,containers),variableDefaults(project.data));
+            return;
+        }
+        if (key=="container" || key=="containerWorld" || key=="itemWorld" || key=="inventoryMagnet" || key=="carry") {
+            if (value.is_null()) node->erase(key);
+            else (*node)[key]=value;
+            if (node->contains("container") || node->contains("containerWorld") || node->contains("itemWorld") ||
+                node->contains("inventoryMagnet") || node->contains("carry")) {
+                auto catalog=readContainerCatalog(project);
+                auto componentNode=*node;
+                componentNode.erase("children");
+                addSceneContainers(project,{{"id",data.at("id")},{"objects",Json::array({std::move(componentNode)})}},catalog);
+            }
+            return;
+        }
         if (key=="crtScanlines") {
             if (value.is_null()) node->erase(key);
             else {

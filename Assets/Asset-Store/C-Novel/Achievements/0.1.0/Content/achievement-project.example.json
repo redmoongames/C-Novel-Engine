@@ -1,0 +1,11 @@
+{
+  "variables": {"ending_first_seen": false},
+  "modules": {
+    "achievements": {
+      "version": 1,
+      "entries": {
+        "ending.first": {"title": "Первая концовка", "variable": "ending_first_seen"}
+      }
+    }
+  }
+}

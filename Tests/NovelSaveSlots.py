@@ -32,11 +32,12 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
     slots = root / "auto.json.profile" / "Saves"
     state_file = root / "state.json"
 
-    def run(*inputs, succeeds=True, frames=1):
+    def run(*inputs, succeeds=True, frames=1, language=None):
         args = [value for command in inputs for value in ("--input", command)]
+        locale = ["--lang", language] if language is not None else []
         result = subprocess.run(
             [player, "--project", str(project), "--font", font, "--window-size", "480x270", "--frames", str(frames),
-             "--state", str(state_file), "--save", str(save), *args],
+             "--state", str(state_file), "--save", str(save), *locale, *args],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=12,
         )
         if not succeeds:
@@ -50,6 +51,10 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
 
     initial = run()
     assert initial["scene"] == "menu" and not initial["novel"], initial
+    opening = run(button("new-game"))
+    assert opening["novelText"].startswith("The last bus had gone"), opening
+    opening_ru = run(button("new-game"), language="ru")
+    assert opening_ru["novelText"].startswith("Последний автобус ушёл"), opening_ru
     run(button("load-game"), button("slot-3"), succeeds=False)
 
     settings = run(button("open-settings"), button("text-larger"), button("volume-lower"), "key:Escape")
@@ -77,6 +82,7 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
     for action, expected in (("play-portraits", "portraits"), ("play-phone", "phone")):
         variant = run(button(action), button("next"), button("next"))
         assert variant["scene"] == expected and len(variant["novelChoices"]) == 2, variant
+        assert variant["novelHistory"][-1]["speakerId"] == "nika", variant
         branch_view = run(button(action), button("next"), button("next"), "key:2", button("novel-rollback"))
         assert branch_view["novelChoices"] == variant["novelChoices"], branch_view
         assert branch_view["novelHistory"] == variant["novelHistory"], branch_view
@@ -98,12 +104,13 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
     assert branch["gameVariables"]["light_on"] is False and branch["novelSprites"][2].endswith("nika-surprised.png"), branch
     assert branch["sceneVariables"]["lamp_changed"] is True, branch
     assert [entry["choice"] for entry in branch["novelHistory"]] == [False, False, True, False], branch
-    assert branch["novelHistory"][2]["text"] == waiting["novelChoices"][1], branch
+    translations = json.loads((project / "Assets/Locales/en.json").read_text(encoding="utf-8"))
+    assert translations[branch["novelHistory"][2]["text"]] == waiting["novelChoices"][1], branch
     loaded_branch = run(button("load-game"), button("slot-2"))
     for key in ("novelLine", "novelText", "novelSprites", "gameVariables", "novelHistory"):
         assert loaded_branch[key] == branch[key], (key, loaded_branch, branch)
     continued = run(button("load-game"), button("slot-2"), button("next"))
-    assert continued["novelText"].startswith("На лестнице"), continued
+    assert continued["novelText"].startswith("On the stairs"), continued
 
     rollback = button("novel-rollback")
     dark_branch = (*start, "key:2", button("next"), button("novel-auto"))
@@ -116,11 +123,11 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
     for key in ("novelLine", "novelChoices", "novelBackground", "novelSprites", "gameVariables", "sceneVariables", "novelHistory"):
         assert rewound_choice[key] == waiting[key], (key, rewound_choice, waiting)
     alternate = run(*dark_branch, rollback, rollback, "key:1", *save_menu, button("slot-3"))
-    assert alternate["novelText"].startswith("Подожди."), alternate
+    assert alternate["novelText"].startswith("Wait."), alternate
     assert alternate["gameVariables"] == waiting["gameVariables"] and alternate["sceneVariables"] == waiting["sceneVariables"], alternate
     assert alternate["novelSprites"] == waiting["novelSprites"], alternate
     assert alternate["novelHistory"][:2] == waiting["novelHistory"], alternate
-    assert alternate["novelHistory"][2]["text"] == waiting["novelChoices"][0], alternate
+    assert translations[alternate["novelHistory"][2]["text"]] == waiting["novelChoices"][0], alternate
     assert [entry["choice"] for entry in alternate["novelHistory"]] == [False, False, True, False], alternate
     assert branch["novelText"] not in [entry["text"] for entry in alternate["novelHistory"]], alternate
     loaded_alternate = run(button("load-game"), button("slot-3"))
@@ -137,6 +144,7 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
 
     old_slot = json.loads((slots / "slot-2.json").read_text(encoding="utf-8"))
     del old_slot["novelHistory"]
+    del old_slot["novel"]["session"]["compatibility"]
     (slots / "slot-3.json").write_text(json.dumps(old_slot), encoding="utf-8")
     old = run(button("load-game"), button("slot-3"))
     assert old["novelText"] == branch["novelText"] and len(old["novelHistory"]) == 1, old
@@ -144,6 +152,15 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-slots-") as directory:
     (slots / "slot-3.json").write_text("{ broken", encoding="utf-8")
     broken = run(*start, "key:Escape", button("load-game"), button("slot-3"), "key:Escape", "key:Escape")
     assert broken["novelChoices"] == waiting["novelChoices"] and not broken["pauseMenuOpen"], broken
+    patched = 'Выйдем. Объяснишь мне по дороге.'
+    story.write_text("# Copy edit\n" + story.read_text(encoding="utf-8").replace(
+        'Пойдём. Расскажешь мне по дороге.', patched), encoding="utf-8")
+    resumed_with_edit = run(button("load-game"), button("slot-2"), language="ru")
+    assert resumed_with_edit["novelText"] == patched and resumed_with_edit["sceneVariables"]["lamp_changed"], resumed_with_edit
+    assert resumed_with_edit["novelHistory"] == branch["novelHistory"], resumed_with_edit
     story.write_text(original, encoding="utf-8")
+    slot = slots / "slot-2.json"
+    before_failed_restore = slot.read_bytes()
     stale = run(button("load-game"), button("slot-2"))
     assert stale["scene"] == "menu" and stale["menu"] == "load" and stale["menuNotice"], stale
+    assert slot.read_bytes() == before_failed_restore

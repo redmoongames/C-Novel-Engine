@@ -22,6 +22,7 @@ inline constexpr std::array studioLanguages{
 };
 
 const StudioLanguage& studioLanguage(const QString& code);
+QString studioDiagnostic(const char* detail);
 
 class StudioTranslator final : public QTranslator {
 public:

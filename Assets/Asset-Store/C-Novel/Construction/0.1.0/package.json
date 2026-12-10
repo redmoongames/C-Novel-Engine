@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "publisher": "C-Novel",
+  "id": "Construction",
+  "title": "Construction",
+  "version": "0.1.0",
+  "description": "Строительные зоны, чертежи, поворот и демонтаж. В комплекте пример садовой скамьи.",
+  "license": "Unlicense",
+  "itemCount": 1,
+  "preview": "garden-bench.png",
+  "components": {
+    "construction": 1
+  }
+}

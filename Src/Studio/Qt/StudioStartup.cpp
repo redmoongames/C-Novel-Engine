@@ -51,7 +51,7 @@ int runStudio(QApplication& application,QSettings& settings,const QString& proje
                 settings.sync();
                 welcome.reset();
             } catch (const std::exception& error) {
-                QMessageBox::critical(welcome.get(),application.applicationDisplayName(),QString::fromUtf8(error.what()));
+                QMessageBox::critical(welcome.get(),application.applicationDisplayName(),studioDiagnostic(error.what()));
                 application.exit(1);
             }
         });

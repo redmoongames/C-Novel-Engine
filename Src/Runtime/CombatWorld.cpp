@@ -489,6 +489,12 @@ bool CombatWorld::playerCanMove(SDL_FPoint from,SDL_FPoint to) const {
     });
 }
 
+std::optional<SDL_FPoint> CombatWorld::defeatedPosition(std::string_view id) const {
+    const auto found=world_->defeats().find(id);
+    if (found==world_->defeats().end() || !found->value("dead",false)) return {};
+    return SDL_FPoint{found->at("x").get<float>(),found->at("y").get<float>()};
+}
+
 bool CombatWorld::blocksProp(SDL_FRect body,SDL_FPoint delta) const {
     const SDL_FRect target{body.x+delta.x,body.y+delta.y,body.w,body.h};
     return std::ranges::any_of(world_->actors,[&](const auto& actor) {

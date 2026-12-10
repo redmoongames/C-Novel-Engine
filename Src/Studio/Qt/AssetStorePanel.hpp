@@ -22,7 +22,11 @@ public:
     void setProject(const Project* project);
     void showTilesets();
     std::function<void(const std::string&)> revealInProject;
+    std::function<bool(const AssetPackage&)> onInstall;
     std::function<void()> onImported;
+    std::function<void()> onCreateNovel;
+    std::function<void()> onConfigureSteam;
+    std::function<void()> onConfigureAchievements;
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -31,6 +35,9 @@ private:
     void refresh();
     void showSelection();
     void importSelected();
+    void createSelectedNovel();
+    void configureSelectedSteam();
+    void configureSelectedAchievements();
     void openPackageFolder();
     QWidget* nativePanel_;
 #ifdef Q_OS_MACOS
@@ -49,7 +56,7 @@ private:
     QListWidget* entries_;
     QCheckBox *tilesetsOnly_, *fontsOnly_;
     QLabel *preview_, *title_, *summary_, *details_, *status_;
-    QPushButton *import_, *reveal_;
+    QPushButton *import_, *reveal_, *createNovel_, *configureSteam_, *configureAchievements_;
 };
 
 }

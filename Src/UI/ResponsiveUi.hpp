@@ -3,6 +3,7 @@
 #include "Core/Interface.hpp"
 #include "Core/GameScreen.hpp"
 #include "Core/Novel.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/Inventory.hpp"
 
 #include <SDL3/SDL.h>
@@ -48,7 +49,14 @@ struct UiListRow {
 struct UiNovelHistoryEntry {
     std::string speaker, text;
     bool choice=false;
+    std::string speakerId;
     bool operator==(const UiNovelHistoryEntry&) const = default;
+};
+
+struct UiNovelMessage {
+    std::string speaker, text, avatar;
+    bool choice=false, outgoing=false;
+    bool operator==(const UiNovelMessage&) const = default;
 };
 
 struct UiState {
@@ -58,16 +66,20 @@ struct UiState {
     bool hasStars=false, inNovel=false;
     std::string title, speaker, text, portrait;
     std::string novelBackground, novelLeft, novelCenter, novelRight;
+    std::string novelChatTitle, novelLeftPortrait, novelCenterPortrait, novelRightPortrait;
+    bool novelLeftSpeaking=false, novelCenterSpeaking=false, novelRightSpeaking=false;
     float novelLeftLift=0.f, novelCenterLift=0.f, novelRightLift=0.f;
     bool novelFullscreen=false, novelRadio=false;
     bool canContinue=false, canResume=false, hasLives=false, hasOrbs=false;
     std::vector<UiChoice> choices;
     std::vector<UiListRow> rows;
     std::vector<UiListRow> saveSlots;
-    std::vector<UiNovelHistoryEntry> novelHistory, novelMessages;
+    std::vector<UiNovelHistoryEntry> novelHistory;
+    std::vector<UiNovelMessage> novelMessages;
     bool novelPlaybackAvailable=false, novelAuto=false, novelSkip=false, novelCanSkip=false, novelCanRollback=false;
     std::string menuNotice;
     bool savingSlots=false, canSaveNovel=false;
+    bool hasSaveMenu=false, hasSettingsMenu=false, hasHistoryMenu=false;
     int textSize=100, masterVolume=100;
     std::vector<UiItemSlot> carriedItems,equipment;
     std::vector<UiItemSlot> itemSlots;
@@ -83,7 +95,9 @@ struct UiState {
 
 void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const std::string& encounterName);
 void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& frame,NovelMode mode,
-                     const std::function<std::string(const std::string&)>& translate);
+                     const std::function<std::string(const std::string&)>& translate,const NovelCast& cast={});
+UiNovelMessage novelMessage(const Project& project,const NovelCast& cast,const NovelProgram& program,
+                            const UiNovelHistoryEntry& entry,const std::function<std::string(const std::string&)>& translate);
 void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
                       const std::function<std::string(const std::string&)>& translate);
 Json uiTranslations(const std::filesystem::path& root,const std::string& language,const std::string& fallback={});
