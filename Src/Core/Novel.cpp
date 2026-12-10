@@ -321,6 +321,21 @@ NovelProgram parseNovel(std::string_view source,const fs::path& file) {
     auto program=Compiler(source,file).compile();
     program.revision=novelHashSeed;
     hashNovelBytes(program.revision,source);
+
+    // Older slots hashed the file bytes. Match either newline convention after a checkout or copy.
+    auto& [lf,crlf]=program.lineEndingRevisions;
+    lf=crlf=novelHashSeed;
+    for (auto newline=source.find('\n');newline!=source.npos;newline=source.find('\n')) {
+        auto line=source.substr(0,newline);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        hashNovelBytes(lf,line);
+        hashNovelBytes(lf,"\n");
+        hashNovelBytes(crlf,line);
+        hashNovelBytes(crlf,"\r\n");
+        source.remove_prefix(newline+1);
+    }
+    hashNovelBytes(lf,source);
+    hashNovelBytes(crlf,source);
     return program;
 }
 
@@ -430,8 +445,10 @@ Json NovelSession::snapshot(const NovelProgram& program) const {
 
 NovelSession NovelSession::restore(const NovelProgram& program,const Json& snapshot) {
     const auto compatibility=snapshot.find("compatibility");
-    const bool revisionMatches=compatibility==snapshot.end()?snapshot.at("revision")==program.revision:
-        *compatibility==program.saveCompatibility;
+    const bool revisionMatches=compatibility==snapshot.end()?
+        snapshot.at("revision")==program.revision || std::ranges::any_of(program.lineEndingRevisions,[&](auto hash) {
+            return snapshot.at("revision")==hash;
+        }):*compatibility==program.saveCompatibility;
     if (snapshot.at("version")!=1 || !revisionMatches)
         throw std::runtime_error("The save uses a different revision of the novel");
     const auto address=[&](const Json& value) {
