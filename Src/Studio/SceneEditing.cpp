@@ -85,7 +85,7 @@ bool hasPaintedTiles(const Json& node) {
 
 Json takeObject(Json& nodes,std::string_view id) {
     for (auto object=nodes.begin();object!=nodes.end();++object) {
-        if (object->at("id")==id) {
+        if (jsonStringEquals(object->at("id"),id)) {
             auto result=std::move(*object);
             nodes.erase(object);
             return result;

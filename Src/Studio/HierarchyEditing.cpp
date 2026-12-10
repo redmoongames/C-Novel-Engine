@@ -186,7 +186,7 @@ std::string hierarchyOwnerId(const Json& scene,std::string_view id) {
     const auto& nodes=scene.at("objects");
     if (const auto* owner=sceneOwner(nodes,id);owner && owner->at("type")=="Map2D") {
         const auto& items=mapItemRoot(nodes,*owner);
-        if (items.at("id")==id || (items.contains("children") && findNode(items.at("children"),id))) return items.at("id");
+        if (jsonStringEquals(items.at("id"),id) || (items.contains("children") && findNode(items.at("children"),id))) return items.at("id");
         return owner->at("id");
     }
     return {};
@@ -204,7 +204,7 @@ void removeMembership(Json& scene,const ObjectIds& ids) {
 
 Json* siblingList(Json& nodes,std::string_view id) {
     for (auto& node : nodes) {
-        if (node.at("id")==id) return &nodes;
+        if (jsonStringEquals(node.at("id"),id)) return &nodes;
         if (node.contains("children"))
             if (auto* list=siblingList(node.at("children"),id)) return list;
     }

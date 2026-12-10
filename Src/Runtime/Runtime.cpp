@@ -2805,7 +2805,7 @@ private:
 
     bool meets(const Json& conditions) const {
         if (!meets(conditions,session_.gameVariables)) return false;
-        if (const auto phase=conditions.find("phase");phase!=conditions.end() && *phase!=session_.clock.phase()) return false;
+        if (const auto phase=conditions.find("phase");phase!=conditions.end() && !cn::jsonStringEquals(*phase,session_.clock.phase())) return false;
         if (const auto quest=conditions.find("quest");quest!=conditions.end()) {
             const auto status=session_.quests.status(quest->at("id").get_ref<const std::string&>());
             if (status.is_null() || !status.at("unlocked")) return false;
