@@ -71,6 +71,12 @@ def cloud_rules(manifest):
         files.append(("/Saves", "slot-*.json"))
     if manifest.get("historyMenu"):
         files.append(("", "read-novel-lines.json"))
+    if manifest.get("profileVariables"):
+        files.append(("", "novel-flags.json"))
+    if manifest.get("novelEndings"):
+        files.append(("", "novel-endings.json"))
+    if manifest.get("trackNovelRoutes"):
+        files.append(("", "novel-routes.json"))
     if not files:
         return []
     package = manifest.get("packageName", "")

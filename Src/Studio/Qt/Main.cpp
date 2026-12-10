@@ -37,6 +37,10 @@ int checkPlatformPlugin(int& argc,char** argv) {
 #endif
 
 int main(int argc, char** argv) {
+    if (argc>1 && std::string_view(argv[1])=="--asset-store") {
+        QCoreApplication application(argc,argv);
+        return cn::studio::qt::runAssetCommand(application);
+    }
 #ifdef Q_OS_MACOS
     if (argc==2 && std::string_view(argv[1])=="--check-platform-plugin") return checkPlatformPlugin(argc,argv);
 #endif

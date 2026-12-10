@@ -72,6 +72,8 @@ C-Novel-Studio позволяет создавать визуальные нов
 
 ## Текстовые новеллы
 
+Чтобы начать главу с вводом имени, музыкой и двумя локалями, установите или обновите **Visual Novel 0.4.0 Beta** в Asset Store и нажмите **Создать новеллу**. В редакторе `.novel` можно найти метку по имени, перейти по F12 из ссылки и открыть строку ошибки компиляции. [Синтаксис выпуска 0.2.6](Release-0.2.6.md#визуальные-новеллы)
+
 В стартовом окне откройте **Обучение → Учебные проекты** и выберите **Visual Novel** или **Top Down RPG**. Задайте название, выберите папку сохранения и нажмите **Создать копию**. Studio откроет вашу копию в редакторе. Её можно снова открыть из списка проектов, а из карточки можно создать ещё одну копию встроенного шаблона.
 
 - **Visual Novel** показывает одну историю в трёх оформлениях с выбором и двумя концовками. Откройте `Assets/Novels/story.novel` и `Assets/UI/story.ui`, чтобы изменить сценарий и оформление. В копии уже установлен пакет Visual Novel.
@@ -87,7 +89,7 @@ C-Novel-Studio позволяет создавать визуальные нов
 
 В редакторе `.novel` поставьте курсор на реплику или команду и нажмите **Кадр с курсора** для предпросмотра или **Играть с курсора**, чтобы продолжить ветку в Player. Обе команды учитывают несохранённый текст и восстанавливают фон, спрайты и значения флагов из пути к выбранной строке. В ветке «Погасим лампу» команды `pose nika nika_surprised` и `animate nika hop` меняют позу Ники и проигрывают короткий прыжок. Esc открывает Canvas из поля `pauseMenu` проекта. **Продолжить** возвращает к текущей реплике или открытому выбору.
 
-Учебная игра открывается в главном меню Canvas. **Настройки** задают размер текста и общую громкость. В меню Esc можно записать реплику или открытый выбор в один из трёх слотов. Для перезаписи занятого слота нажмите на него повторно. **Загрузить** доступно в главном меню и на паузе. Слот возвращает в ту же ветку, с теми же флагами, фоном и позами. Слоты привязаны к версии сценария. После изменения ревизии сценария старый слот выдаёт ошибку загрузки. Studio хранит свои пробные слоты и настройки в `.cnovels/PlaytestProfile` проекта. У собранной игры отдельный профиль.
+Учебная игра открывается в главном меню Canvas. **Настройки** задают размер текста и общую громкость. В меню Esc можно записать реплику или открытый выбор в один из трёх слотов. Для перезаписи занятого слота нажмите на него повторно. **Загрузить** доступно в главном меню и на паузе. Слот возвращает в ту же ветку, с теми же флагами, фоном и позами. Чтобы Player мог открыть слот после правки текста, дайте точке остановки и вызовам, из которых нужно вернуться, устойчивые ID. Безопасная правка меняет текст или перевод. При изменении структуры сценария Player проверяет совместимость и показывает причину отказа. Studio хранит пробные слоты и настройки в `.cnovels/PlaytestProfile` проекта. У собранной игры отдельный профиль.
 
 Во время новеллы откройте **Историю**, чтобы перечитать реплики и выбранные варианты. Свежие записи сверху, история восстанавливается из слота. **Авто** листает реплики по таймеру и ждёт окончания озвучки. **Пропуск прочитанного** ускоряет только реплики, которые игрок уже прошёл. Оба режима выключаются на выборе. Пропуск также выключается на первой непрочитанной реплике. Прочитанное хранится в профиле между запусками и новыми играми для той же версии сценария.
 
@@ -127,6 +129,88 @@ label stay_inside:
 Текстовый `.novel` поддерживает `character`, `image`, `label`, реплики и текст рассказчика, `scene`, `show … at left|center|right`, `hide`, `portrait`, `voice`, `if/else`, `menu`, `set`, `jump`, `call`, `return` и `load_scene`. Переменные `game.*` и `scene.*` объявляются в проекте и сцене. В радио можно задать время текста суффиксом `for 2.5`. Реплика с голосом ждёт окончания WAV, а выборы предназначены для режимов с ручным вводом. Существующие JSON-файлы `.novel` открываются в Studio и запускаются в Player.
 
 В поле **Canvas View** можно выбрать свой `.ui` версии 2. Макет получает `speaker`, `text`, `portrait`, `choices`, `can_continue`, `novel_background`, `novel_left`, `novel_center`, `novel_right`, `novel_fullscreen` и `novel_radio`. Если поле пустое, Player использует встроенный View. Его редактируемая копия доступна в **Файл → Создать документ UI… → Visual Novel View**.
+
+В реплике или варианте выбора можно использовать `[b]…[/b]` для жирного, `[i]…[/i]` для курсива и `[style=wine]…[/style]` для именованного цвета. Добавьте цвет в `project.cnproj`, например `"novelTextStyles": {"wine": "#F2A4C5"}`. Запись `[[` выводит буквальную открывающую скобку. Разметка может выделять разные слова в разных локалях. В пользовательском Canvas используйте `data-rml="novel_text_rml"` у реплики и `data-rml="choice.rml"` у варианта выбора. Старые привязки `text` и `choice.text` показывают обычный текст.
+
+Классический экран делит длинную реплику на страницы по доступной высоте. Поставьте `[page]` там, где нужна явная граница. В пользовательском макете эту возможность включает атрибут `novel-pages="true"` у элемента `line` внутри блока диалога.
+
+Команда `background corridor with crossfade 0.3` меняет фон, сохраняя актёров. `scene corridor with fade 0.4` также очищает сцену. Доступны `cut`, `fade` и `crossfade`. Чтобы задать общий переход, добавьте в манифест `"novelBackgroundTransition": {"mode": "crossfade", "seconds": 0.3}`. Команда с явным `with cut` применит склейку. Встроенный макет и экранные заготовки пакета содержат слои для переходов.
+
+Команда `show mira waiting at 25 95 layer 2 with fade 0.3` ставит Миру в точку 25% ширины и 95% высоты, отсчитанные от верхнего левого угла. Точка привязки находится внизу по центру спрайта. При одинаковом номере слоя позже показанный актёр рисуется поверх. `pose mira surprised` меняет спрайт на месте, `hide mira with fade 0.3` убирает его с переходом.
+
+### Подача текста и озвучка
+
+В редакторе `.novel` откройте **Подача текста…**. Настройте скорость раскрытия, эффект, короткий звук и ожидание полной записи. Поставьте курсор на реплику и нажмите **Проиграть реплику**. Значения наследуются по полям. Реплика с явным `id` переопределяет персонажа, персонаж переопределяет файл новеллы, а файл новеллы переопределяет настройки проекта. Нулевая скорость раскрывает текст мгновенно. Флажок тишины отменяет унаследованный короткий звук.
+
+Чтобы выделить слово, выберите его внутри кавычек, откройте контекстное меню **Цвет фрагмента…** и задайте имя цвета. Studio вставит `[style=имя]…[/style]`. Базовый цвет текста задаёт стиль Canvas. Переводы могут размещать теги акцента вокруг другого слова. Для надстрочной подсказки используйте `[ruby=とうきょう]東京[/ruby]`.
+
+Первое нажатие во время печати или анимации целиком открывает текущую страницу. Следующее перелистывает её. Короткий звук следует за показом букв и использует канал Voice. Полная запись `voice` звучит один раз на реплику и имеет приоритет. Auto дожидается завершения эффекта, а при выходе с последней страницы ждёт конца полной записи. В настройках игрок может выбрать мгновенный показ.
+
+Для локалей `ar`, `fa`, `ur`, `ps`, `he` и `yi` Player сразу показывает всю страницу. Это сохраняет соединения букв при отображении текста справа налево. Полная запись воспроизводится в обычном режиме.
+
+Восстановленная страница показывается целиком. Короткие звуки, полная запись реплики с пресетом и озвучка по ID при загрузке и откате идут в тишине. Главы с обычным `voice` без пресета сохраняют прежнее воспроизведение при загрузке.
+
+Для озвучки по ID добавьте в манифест `"novelVoices": {"route.arrival": {"ru": "Assets/Voice/ru/arrival.ogg", "en": "Assets/Voice/en/arrival.wav"}}`. Команда `Tools/cnovels novel-voices <проект>` выводит исходный текст, говорящего, файл, строку и назначенные записи. Проверка проекта и экспорт учитывают и полные записи, и звуки печати.
+
+### Условия, титулы и концовки
+
+Ниже — фрагмент для проекта с объявленным флагом `profile.visited`, изображением `east_sign` и концовкой `home` в объекте манифеста `novelEndings`.
+
+```text
+label start:
+    chapter "Восточный склон" id route.title for 1.5
+    call arrival from route.after_arrival
+    menu id route.crossing for 8:
+        "Идти на восток" id route.east image east_sign alt "Восточная тропа" if profile.visited disable "Сначала пройдите пролог.":
+            jump east
+        "Вернуться домой" id route.home:
+            jump home
+        timeout:
+            jump home
+        else:
+            jump home
+
+label arrival:
+    "Указатель едва виден в снегу." id route.arrival
+    return
+
+label east:
+    "За поворотом виден огонь."
+    return
+
+label home:
+    ending home
+    "Дома всё ещё горел свет." id route.final
+    return
+```
+
+Условие без `disable` скрывает вариант. `else:` задаёт путь для меню без доступных вариантов, а `timeout:` — результат истечения таймера. Если в меню нет таймера, опустите `for` и `timeout:`. Кнопка Canvas с `data-action="novel.endings"` показывает концовки. До открытия название скрыто. Для карты пройденных развилок включите `"trackNovelRoutes": true` и используйте действие `novel.routes`.
+
+В каталоге `novelCharacters` задайте ключи персонажей, `name`, список `aliases`, `avatar`, `portrait` и `expressions`. Каждая эмоция связывает `sprite` и, при наличии, альтернативный `portrait`. Сценарий может объявить `character keeper`, поставить `show keeper worried at center` и проверить введённое имя командой `if scene.answer matches keeper:`. Сравнение учитывает регистр Unicode, внешние пробелы и алиасы. Выражение `in` сохраняет точное сравнение со списком строк.
+
+### Повторяемый прогон и отладка
+
+Сохраните файл маршрута. Поле `novel` содержит ID объекта Visual Novel в сцене. `variables` позволяет объявить начальные значения в областях `game`, `scene` и `profile`. Ожидаемые `expectScene` и `expectLine` можно задать по отдельности.
+
+```json
+{
+  "schema": 1,
+  "scene": "visual_novel",
+  "novel": "story",
+  "entry": "start",
+  "variables": {"profile": {"visited": true}},
+  "steps": ["advance-line", "advance-line", "choose-id:route.home"],
+  "expectLine": "route.final"
+}
+```
+
+Запустите **Играть → Проиграть маршрут новеллы…** или `Tools/cnovels play <проект> --novel-route route.json`. `advance-line` проходит все страницы реплики за один шаг. Для формы используйте `answer:Мари` или `cancel-answer`. Прогон использует изолированный профиль. В окне **Играть → Состояние новеллы…** можно открыть текущую строку, место изменения флага и исходник пройденной развилки.
+
+### Диалог с NPC
+
+Чтобы пройти пример внутри игры, создайте копию **Top Down RPG** в Studio и временно назначьте стартовой сценой `narrative_menu`. Начните новую игру, поговорите со смотрителем тропы и возьмите поручение. Сценарий `Assets/Novels/keeper.novel` устанавливает `game.errand_started`. После разговора управление возвращается игроку, а на карте появляется лунолист. После перезапуска проверьте результат через **Продолжить**.
+
+В своём RPG-проекте импортируйте Visual Novel, добавьте Canvas и объект **Visual Novel** без запуска при входе. У NPC в **Interaction** выберите **Запустить новеллу**, укажите контроллер и начальную метку. Проверьте согласие и отказ в **Play**, затем экспортируйте проект и повторите одну ветку в отдельном Player.
 
 ## 2D-карты и свет
 
@@ -456,6 +540,24 @@ Player с `--debug-console` открывает консоль на F2. Дост�
 
 ## Запуск и сборка игры
 
+### Заставка C-Novel
+
+При обычном запуске игры Player показывает логотип C-Novel перед стартовой сценой. Чтобы отключить заставку во всех сборках проекта, откройте **Проект → Запуск игры…**, снимите флажок **Показывать логотип C-Novel при запуске** и пересоберите игру. Параметр хранится в `startup.showEngineLogo` файла `project.cnproj`. Предпросмотр Studio и автоматические проверки запускают сцену сразу.
+
+Заставка встроена в Player и используется нативными точками входа, которые вызывают `CNovels::Run`. Проекты Locked используют отдельный рантайм.
+
+### Оформление игры
+
+Откройте **Проект → Оформление игры…**. Здесь можно указать отображаемое имя, издателя, описание и отдельный номер сборки. Версия игры задаётся в **Build**. Если отображаемое имя пустое, Player использует имя проекта.
+
+Выберите квадратный PNG в папке `Assets`. Редактор показывает предпросмотр в двух размерах. macOS-экспортёр преобразует PNG в `AppIcon.icns` и добавляет его в `.app` перед подписанием. Windows-экспортёр встраивает иконку и метаданные в копию `.exe` внутри пакета. Для оформления через готовый Windows Player используйте комплект, собранный с поддержкой ресурсов игры. На Windows номер сборки занимает четвёртую часть версии файла. Player передаёт иконку игровому окну через SDL. Экспортёр сохраняет оформление в манифесте внутри пакета и возвращает его в JSON-результате сборки.
+
+### Добавить Linux-сборку в меню приложений
+
+Распакуйте Linux-архив в постоянную папку и в её корне выполните `./Resources/install-menu-entry`. В разделе игр появится запись с отображаемым именем, описанием и PNG из **Проект → Оформление игры**. Если PNG не задан, запись использует стандартную иконку игр из системной темы. Команда устанавливает запись только для текущего пользователя и выполняется без `sudo`.
+
+После переноса папки или распаковки новой версии выполните команду ещё раз. Она обновит пути к игре и иконке в той же записи. Чтобы удалить запись, выполните `./Resources/install-menu-entry --remove`.
+
 ### Собрать игру из Studio
 
 1. Проверьте проект через **Играть проект** и сохраните правки.
@@ -480,12 +582,16 @@ Unity разделяет параметры платформы, настройк
 
 | Платформа | Что настраивается в Unity 6.7 LTS |
 | --- | --- |
-| macOS | Apple Silicon, Intel или universal; экспорт проекта Xcode; Bundle ID в Player Settings. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/apple-mac/macos-delivery/macosbuildsettings) · [Player Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/apple-mac/player-settings-mac-os) |
-| Windows | x86, x64 или ARM64; PDB; экспорт решения Visual Studio; локальное или удалённое устройство для запуска. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/windows/standalone-binaries) |
+| macOS | Архитектура Apple Silicon, Intel или universal, экспорт проекта Xcode и Bundle ID в Player Settings. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/apple-mac/macos-delivery/macosbuildsettings) · [Player Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/apple-mac/player-settings-mac-os) |
+| Windows | Архитектура x86, x64 или ARM64, символы PDB, экспорт решения Visual Studio и выбор локального или удалённого устройства для запуска. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/windows/standalone-binaries) |
 | Linux | Development Build, отладка и профилирование скриптов, сжатие данных. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/linux/buildsettings) |
-| Android | APK, AAB или проект Gradle; формат текстур; символы и тестовое устройство. В Player Settings задаются ABI, минимальный и целевой API и ключ подписи. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/android/building-and-delivering/build-settings) · [Player Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/android/getting-started/class-player-settings) |
-| iOS | Экспорт Xcode, Debug или Release, устройство либо симулятор; подпись через Xcode с командой Apple и профилем при ручной подписи. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/iphone/ios-building-and-delivering/build-settings-ios) · [Параметры подписи](https://docs.unity.com/en-us/engine/6000.7/script-reference/unityeditor/playersettings/ios) |
+| Android | APK, AAB или проект Gradle, формат текстур, символы и тестовое устройство. В Player Settings задаются ABI, минимальный и целевой API и ключ подписи. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/android/building-and-delivering/build-settings) · [Player Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/android/getting-started/class-player-settings) |
+| iOS | Экспорт Xcode, Debug или Release, устройство либо симулятор. Для подписи через Xcode указывается команда Apple, при ручной подписи также задаётся профиль. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/iphone/ios-building-and-delivering/build-settings-ios) · [Параметры подписи](https://docs.unity.com/en-us/engine/6000.7/script-reference/unityeditor/playersettings/ios) |
 | Web | Браузер запуска, формат текстур, оптимизация WebAssembly. В Player Settings выбираются Gzip или Brotli, кэширование данных и отладочные символы. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/webgl/building-distribution/web-build-settings) · [Player Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/webgl/develop/class-player-settings-web-gl) |
+| UWP | Архитектура, тип проекта Visual Studio, целевой SDK и минимальная версия Windows, PDB и устройство запуска. [Build Settings](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/windows-store/uwp-building-and-delivering/windowsstore-buildsettings) |
+| tvOS и visionOS | tvOS использует параметры сборки iOS и экспортирует проект Xcode. Для финальной сборки visionOS в Xcode нужен Mac с Apple Silicon. [tvOS](https://docs.unity.com/ja-jp/engine/6000.7/manual/platform-specific/tv-os-introducing/tvos-building-your-application) · [visionOS](https://docs.unity.com/en-us/engine/6000.7/manual/get-started/install-and-upgrade/getting-started-installing-unity/system-requirements#apple-visionos) |
+| Embedded Linux и QNX | x64 или ARM64, удалённое устройство и путь установки. Для QNX 7.1 можно выбрать сетевой стек. [Embedded Linux](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/embedded-systems/embedded-linux/build-and-deliver/settings) · [QNX](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/embedded-systems/qnx/build-and-deliver/build-settings) |
+| Dedicated Server | Отдельный модуль для целевой ОС, настройки Player и оптимизация серверного контента. [Модуль](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/dedicated-server/get-started/requirements) · [Оптимизация](https://docs.unity.com/en-us/engine/6000.7/manual/platform-specific/dedicated-server/get-started/optimizations) |
 
 ### Проверка и сборка через CLI
 
@@ -599,7 +705,7 @@ Tools/cnovels steam /path/to/project --artifact 'windows=/path/to/project/Output
 
 Команда `steam` принимает один `--artifact` на каждый включаемый depot. Используйте путь `artifact` из результата сборки. Результат `appBuild` указывает на VDF для `run_app_build` в SteamCMD. Ключ `--preview` создаёт VDF для проверки списка файлов и показывает локальные препятствия в `preflight.blockers`. Если есть сопоставленные Steam-достижения, проверка требует сборку с SDK для каждой загружаемой платформы. Для загрузки подготовьте VDF без `--preview` и запустите `run_app_build` под аккаунтом сборки. В Steamworks назначьте полученный Build ID закрытой ветке и используйте `launchOptions` из вывода команды. Публичный выпуск выполняется в кабинете Steamworks. [SteamPipe](https://partner.steamgames.com/doc/sdk/uploading)
 
-Для облака достаточно вызвать `Tools/cnovels steam /path/to/project` и перенести из `steam-auto-cloud.json` поля `rootPaths` и `rootOverrides` в настройки Steam Auto-Cloud. Они охватывают включённые в проекте автосохранения, ручные слоты и отметки прочитанных реплик. Клиент Steam синхронизирует эти файлы при запуске и выходе. Проверьте два устройства и загрузку слота, созданного предыдущей сборкой. Сейчас текстовые новеллы отклоняют слоты с другой ревизией сценария, поэтому для выпуска с правками текста понадобится миграция таких слотов. [Steam Auto-Cloud](https://partner.steamgames.com/doc/features/cloud)
+Вызовите `Tools/cnovels steam /path/to/project` и перенесите поля `rootPaths` и `rootOverrides` из `steam-auto-cloud.json` в настройки Steam Auto-Cloud. Правила добавляются для включённых в проекте автосохранений, ручных слотов, отметок прочитанного, профильных флагов, концовок и пройденных маршрутов. При приёмке проверьте профиль на двух устройствах и загрузку слота из предыдущей сборки с той же структурой сценария. [Steam Auto-Cloud](https://partner.steamgames.com/doc/features/cloud)
 
 ### Границы модулей
 
@@ -668,6 +774,8 @@ open "Output/Dist/C-Novel-Studio.app"
 ```
 
 Упаковка использует `macdeployqt` из `PATH`. Путь к утилите из Qt SDK можно указать через `--macdeployqt`. Если CMake требуется путь к Qt SDK, задайте `CMAKE_PREFIX_PATH`. Локальная сборка подписывается ad hoc. При первой сборке CMake скачивает Lua 5.4.9 и RmlUi 6.3. Для сборки с уже распакованными исходниками передайте `FETCHCONTENT_SOURCE_DIR_LUA` и `FETCHCONTENT_SOURCE_DIR_RMLUI` при конфигурации CMake.
+
+Для сборки с Qt 6.12 на macOS используйте Qt 6.12.1 или новее. В Qt 6.12.0 системный запрос Accessibility к дереву Studio может завершить редактор аварийно. [QTBUG-149612](https://qt-project.atlassian.net/browse/QTBUG-149612)
 
 ```sh
 cmake --preset release

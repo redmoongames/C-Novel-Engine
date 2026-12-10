@@ -22,6 +22,8 @@
 #include "Core/SpriteAnimation.hpp"
 #include "Core/TileChunks.hpp"
 
+#include <stb_image.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -204,6 +206,7 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
                     try {
                         const auto program=compileProjectNovel(source,file,project.data);
                         validateNovel(program,project,mode,game,scene,node.value("entry",std::string{}));
+                        validateNovelTranslations(program,project,id);
                         for (const auto& instruction:program.instructions) {
                             if (instruction.kind!=NovelInstruction::Kind::CanvasAction) continue;
                             try { validateCanvasTarget(project,*roots,instruction.text,screen); }
@@ -429,8 +432,13 @@ void writeAtomicText(const fs::path& path,std::string_view text,bool durable) {
         output.close();
         if (durable) syncFile(temp);
 #ifdef _WIN32
-        if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), path.string());
+        for (int attempt=0;!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);++attempt) {
+            const auto code=GetLastError();
+            if (attempt==20 || (code!=ERROR_SHARING_VIOLATION && code!=ERROR_ACCESS_DENIED && code!=ERROR_LOCK_VIOLATION))
+                throw std::system_error(static_cast<int>(code),std::system_category(),path.string());
+            // A reader may still hold the previous file open during atomic publication.
+            Sleep(10);
+        }
 #else
         fs::rename(temp, path);
         if (durable) {
@@ -884,6 +892,58 @@ Project Project::open(const fs::path& path) {
     return project;
 }
 
+bool Project::showEngineLogo() const {
+    const auto& startup=data.at("startup");
+    const auto setting=startup.find("showEngineLogo");
+    if (setting==startup.end()) return true;
+    if (!setting->is_boolean()) throw std::runtime_error("startup.showEngineLogo must be a boolean");
+    return setting->get<bool>();
+}
+
+ApplicationSettings Project::applicationSettings() const {
+    const auto settings=data.find("application");
+    if (settings==data.end()) return {};
+    if (!settings->is_object()) throw std::runtime_error("Application settings must be an object");
+    const auto label=[&](const char* key) {
+        const auto value=settings->find(key);
+        if (value==settings->end()) return std::string{};
+        if (!value->is_string() || value->get_ref<const std::string&>().find('\0')!=std::string::npos)
+            throw std::runtime_error(std::string("Invalid application setting: ")+key);
+        return value->get<std::string>();
+    };
+    const auto number=settings->value("buildNumber",Json(0));
+    if (!number.is_number_integer() || number<0 || number>65535)
+        throw std::runtime_error("Application build number must be an integer from 0 to 65535");
+    return {label("displayName"),label("publisher"),label("description"),label("icon"),number.get<int>()};
+}
+
+fs::path Project::applicationIconPath(std::string_view icon) const {
+    const fs::path relative(std::u8string(icon.begin(),icon.end()));
+    const auto path=root()/relative;
+    if (relative.empty() || relative.has_root_path() || !containsPath(root(),path) ||
+        !containsPath(root()/"Assets",path) || !fs::is_regular_file(path))
+        throw std::runtime_error("Choose an existing application icon inside the project's Assets folder");
+    return path;
+}
+
+ApplicationIcon readApplicationIcon(const fs::path& path) {
+    const auto fail=[] { return std::runtime_error("Application icon must be a readable square PNG up to 4096 pixels"); };
+    constexpr std::size_t maxFileSize=64*1024*1024;
+    if (fs::file_size(path)>maxFileSize) throw fail();
+    const auto bytes=readText(path);
+    if (bytes.size()>maxFileSize) throw fail();
+    const auto* data=reinterpret_cast<const stbi_uc*>(bytes.data());
+    const auto length=static_cast<int>(bytes.size());
+    int width=0,height=0,channels=0;
+    if (!stbi_info_from_memory(data,length,&width,&height,&channels) ||
+        width<1 || width!=height || width>4096) throw fail();
+    const std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> pixels(
+        stbi_load_from_memory(data,length,&width,&height,&channels,STBI_rgb_alpha),stbi_image_free);
+    if (!pixels) throw fail();
+    const auto pixelBytes=static_cast<std::size_t>(width)*height*4;
+    return {width,std::vector<std::uint8_t>(pixels.get(),pixels.get()+pixelBytes)};
+}
+
 Project Project::create(const fs::path& directory, const std::string& name, const fs::path& starter) {
     return create(directory,name,fs::path(std::u8string(name.begin(),name.end())),starter);
 }
@@ -1111,6 +1171,13 @@ Json Project::readScene(std::string_view id) const {
 
 Json Project::validate() const {
     Json issues = Json::array();
+    try {
+        const auto application=applicationSettings();
+        if (!application.icon.empty()) (void)readApplicationIcon(applicationIconPath(application.icon));
+    } catch (const std::exception& error) {
+        issues.push_back({{"code","application.invalid"},{"severity","error"},{"path",manifest.filename().generic_string()},
+                          {"field","application"},{"message",error.what()}});
+    }
     const auto catalog=mapAssetCatalog?mapAssetCatalog:buildMapAssetCatalog(*this);
     for (const auto& [id,paths]:catalog->paths)
         if (paths.size()>1)
@@ -1132,6 +1199,7 @@ Json Project::validate() const {
         if (steamAppId(data)) (void)steamAchievementBindings(data);
         readAudioBusGains(data);
         readMusicDucking(data);
+        (void)showEngineLogo();
         const auto& startup = data.at("startup");
         if (startup.contains("source")) {
             const auto source = startup.at("source").get<std::string>();
@@ -1142,7 +1210,15 @@ Json Project::validate() const {
         issues.push_back({{"path", manifest.filename().string()}, {"message", error.what()}});
     }
     try {
-        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu"}) {
+        novelEndings(data);
+        readProjectNovelCast(*this);
+        for (const auto& sound:novelDeliveryAssets(data))
+            if (!fs::is_regular_file(asset(sound)))
+                throw std::runtime_error("novelDelivery references a missing sound: "+sound);
+        for (const auto& voice:novelAutoVoiceAssets(data))
+            if (!fs::is_regular_file(asset(voice)))
+                throw std::runtime_error("novelVoices references a missing recording: "+voice);
+        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu","endingsMenu"}) {
             const auto path=data.value(key,std::string{});
             if (path.empty()) continue;
             const auto file=asset(path);

@@ -24,6 +24,7 @@ class QLineEdit;
 class QFileSystemModel;
 class QLockFile;
 class QPlainTextEdit;
+class QTextBrowser;
 class QMenu;
 class QListView;
 class QPushButton;
@@ -77,6 +78,8 @@ private:
     enum class ObjectTool { Off, Brush, Row, Rectangle, Grid, Zone };
     MapTool visualTool() const;
     void chooseProject();
+    void editProjectStartup();
+    void editProjectAppearance();
     void editProjectAudio();
     void editProjectSteam();
     void editProjectAchievements();
@@ -239,9 +242,11 @@ private:
     void closeFocusedTab();
     void launchPreview(const std::string& scene,const std::string& novel={},bool editing=false,
                        const std::string& novelEntry={},const std::string& detachedNovel={},
-                       int novelLine=0,AssetEditor* frameEditor=nullptr);
+                       int novelLine=0,AssetEditor* frameEditor=nullptr,const fs::path& novelRoute={});
     void playScene(const std::string& novel={});
     void playNovel(bool chooseEntry=false,AssetEditor* editor=nullptr,int novelLine=0,bool still=false);
+    void editNovelDelivery(AssetEditor& editor,int line);
+    void saveNovelSettings(Json manifest);
     void setupPreviewControls();
     void refreshPreviewControls();
     void setPreviewPaused(bool paused);
@@ -308,6 +313,8 @@ private:
     AssetStorePanel* assetStore_;
     BuildPanel* buildPanel_;
     QPlainTextEdit* console_;
+    QTextBrowser* novelInspector_=nullptr;
+    QString novelInspectorHtml_;
     InspectorPanel* inspector_;
     QStackedWidget* inspectorDock_;
     QComboBox *tileLayer_, *tileset_;
@@ -364,6 +371,8 @@ private:
     QAction* combatGuides_=nullptr;
     QAction* mapGeometry_=nullptr;
     QAction* projectAudio_=nullptr;
+    QAction* projectStartup_=nullptr;
+    QAction* projectAppearance_=nullptr;
     fs::path previewStatePath_;
     fs::file_time_type previewStateStamp_{};
     std::string previewCombatScene_;

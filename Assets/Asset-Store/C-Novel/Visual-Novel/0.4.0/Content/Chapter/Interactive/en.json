@@ -1,0 +1,11 @@
+{
+  "Как к тебе обращаться?": "What should I call you?",
+  "novel.vn_window_arrival": "The last bus had gone, and the street outside had fallen quiet.",
+  "novel.vn_window_greeting": "Hello, {scene.player_name}.",
+  "novel.vn_window_return": "You already know what happens when we turn off the light.",
+  "novel.vn_window_stay": "Let's leave the light on, {scene.player_name}.",
+  "novel.vn_window_leave": "Turn off the light. It's time to go.",
+  "novel.vn_window_snow": "Wait. It's snowing.",
+  "novel.vn_window_knock": "{scene.player_name}, someone's knocking at the door.",
+  "novel.vn_window_voice": "Ah!"
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "kind": "novel-menu",
+  "role": "history",
+  "layout": "../UI/history.ui",
+  "style": "../UI/menus.rcss"
+}

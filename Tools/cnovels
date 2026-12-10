@@ -11,8 +11,10 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -31,7 +33,14 @@ MAP_INSTANCE_FIELDS = {"name", "enabled", "tag", "layer", "editorName", "editorI
 
 
 def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    for remaining in range(20, -1, -1):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if NATIVE!="windows" or not remaining:
+                raise
+            # MoveFileEx can briefly deny reads while Studio publishes a new snapshot.
+            time.sleep(0.01)
 
 
 def write(path, data, *, exclusive=False):
@@ -873,23 +882,128 @@ def inspect_project(args):
     return {**result,"node":target}
 
 
+def asset_store(args):
+    name=STUDIO_NAME+(".exe" if NATIVE=="windows" else "")
+    installed=ENGINE.parent/("MacOS" if NATIVE=="macos" else "")/name
+    if NATIVE=="linux" and installed.is_file():
+        launcher=ENGINE.parent.parent/name
+        if launcher.is_file():
+            installed=launcher
+    built=ENGINE/"Output/Build/Release/Bin"
+    if NATIVE=="macos":
+        built=built/APP/"Contents/MacOS"
+    studio=Path(args.studio).expanduser().resolve() if args.studio else next(
+        (candidate for candidate in (installed,built/name,built/"Release"/name) if candidate.is_file()),built/name)
+    if not studio.is_file():
+        return {"ok":False,"code":"studio.not_found","error":"Build C-Novel-Studio or pass its path via --studio"}
+    process=subprocess.run([studio,"--asset-store",project_file_path(args.project),args.action,
+                            args.package,args.version,args.search],
+                           capture_output=True,encoding="utf-8",errors="replace",timeout=60)
+    try:
+        result=json.loads(process.stdout)
+        if isinstance(result,dict) and isinstance(result.get("ok"),bool) and process.returncode==(0 if result["ok"] else 1):
+            return result
+    except ValueError:
+        pass
+    return {"ok":False,"code":"studio.failed","error":process.stderr.strip() or "Invalid Asset Store response",
+            "exitCode":process.returncode}
+
+
+def exported_player(value):
+    path=Path(value).expanduser().resolve()
+    if path.suffix==".app" and path.is_dir():
+        with (path/"Contents/Info.plist").open("rb") as stream:
+            name=plistlib.load(stream)["CFBundleExecutable"]
+        if not isinstance(name,str) or not name or Path(name).name!=name or name in {".",".."}:
+            raise ValueError("Invalid executable name in the macOS export")
+        return path/"Contents"/"MacOS"/name
+    return path
+
+
+def state_expectation(text):
+    pointer,separator,encoded=text.partition("=")
+    if not separator or not pointer.startswith("/") or re.search(r"~(?![01])",pointer):
+        raise ValueError("Use --expect-state /json/pointer=JSON")
+    return pointer,json.loads(encoded)
+
+
+def check_state(payload, expectations):
+    failures=[]
+    for pointer,expected in expectations:
+        actual=payload
+        try:
+            for segment in pointer[1:].split("/"):
+                key=segment.replace("~1","/").replace("~0","~")
+                if isinstance(actual,list):
+                    if not re.fullmatch(r"0|[1-9][0-9]*",key):
+                        raise KeyError(key)
+                    actual=actual[int(key)]
+                elif isinstance(actual,dict):
+                    actual=actual[key]
+                else:
+                    raise KeyError(key)
+        except (KeyError,IndexError,ValueError):
+            failures.append({"path":pointer,"expected":expected,"missing":True})
+            continue
+        if json.dumps(actual,sort_keys=True)!=json.dumps(expected,sort_keys=True):
+            failures.append({"path":pointer,"expected":expected,"actual":actual})
+    return failures
+
+
+def frame_profile_summary(profile):
+    frames=profile["frames"]
+    summary={key:profile[key] for key in ("scene","renderer","width","height")}
+    summary["frames"]=len(frames)
+    if frames:
+        total=sorted(frame["totalMs"] for frame in frames)
+        delay=sorted(frame["delayMs"] for frame in frames)
+        active=sorted((max(0,frame["totalMs"]-frame["delayMs"]),frame["frame"]) for frame in frames)
+        p95=(95*len(frames)-1)//100
+        summary.update(p95TotalMs=total[p95],p95DelayMs=delay[p95],p95ActiveMs=active[p95][0],
+                       peakActiveMs=active[-1][0],peakActiveFrame=active[-1][1])
+    return summary
+
+
 def play_project(args):
-    executable=Path(args.player).expanduser().resolve() if args.player else bundled_player()
+    if args.exported and args.player:
+        raise ValueError("Use either --exported or --player")
+    suffix=".exe" if NATIVE=="windows" else ""
+    studio_player=ENGINE.parent/("MacOS" if NATIVE=="macos" else "")/("cnovels_player"+suffix)
+    executable=Path(args.player).expanduser().resolve() if args.player else None
+    if args.exported:
+        executable=exported_player(args.project)
     if not executable:
-        suffix=".exe" if NATIVE=="windows" else ""
+        executable=studio_player if studio_player.is_file() else bundled_player()
+    if not executable:
         executable=ENGINE/"Output"/"Build"/"Release"/"Bin"/("cnovels_player"+suffix)
     if not executable.is_file():
-        raise ValueError("Build cnovels_player or pass the path via --player")
+        return {"ok":False,"code":"player.not_found","error":"Build cnovels_player or pass the path via --player",
+                "player":str(executable)}
     if not 0 < args.timeout <= 3600 or args.frames<1:
         raise ValueError("Use a positive timeout and frame count")
+    expectations=[state_expectation(value) for value in args.expect_state]
+    outputs={name:Path(value).expanduser().resolve() for name,value in
+             (("state",args.state),("shot",args.shot),("profile",args.profile_output),("log",args.log)) if value}
+    if len(set(outputs.values()))!=len(outputs):
+        raise ValueError("Use a different path for each Play output")
     environment=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
+    if NATIVE=="linux" and executable==studio_player:
+        libraries=studio_player.parent.parent/"lib"
+        if libraries.is_dir():
+            inherited=environment.get("LD_LIBRARY_PATH")
+            environment["LD_LIBRARY_PATH"]=os.pathsep.join([str(libraries),inherited] if inherited else [str(libraries)])
     with tempfile.TemporaryDirectory(prefix="cnovels-play-") as folder:
         temporary=Path(folder)
-        state=Path(args.state).expanduser().resolve() if args.state else temporary/"state.json"
         captured=temporary/"state.json"
-        command=[executable,"--project",project_file_path(args.project),"--state",captured,
-                 "--save",temporary/"autosave.json","--frames",str(args.frames),"--seed",str(args.seed)]
-        for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),
+        diagnostics=temporary/"diagnostics.json"
+        environment["CNOVELS_DIAGNOSTICS_OUTPUT"]=str(diagnostics)
+        profile=temporary/"profile.json"
+        shot=temporary/"game.bmp"
+        command=[executable,"--state",captured,"--save",temporary/"autosave.json",
+                 "--frames",str(args.frames),"--seed",str(args.seed)]
+        if not args.exported:
+            command.extend(("--project",project_file_path(args.project)))
+        for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),("--novel-route",args.novel_route),
                            ("--novel-entry",args.novel_entry),("--expect-scene",args.expect_scene),
                            ("--ticks",args.ticks),("--font",args.font),("--lang",args.lang)):
             if value is not None:
@@ -898,21 +1012,58 @@ def play_project(args):
             command.append("--debug-console")
         for instruction in args.input:
             command.extend(("--input",instruction))
-        if args.shot:
-            command.extend(("--shot",str(Path(args.shot).expanduser().resolve())))
+        if "shot" in outputs:
+            command.extend(("--shot",shot))
+        if "profile" in outputs:
+            command.extend(("--profile-output",profile))
+        result={"ok":True,"source":"export" if args.exported else "disk","seed":args.seed}
+        stdout=stderr=""
         try:
-            run_result=subprocess.run(command,env=environment,capture_output=True,text=True,timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            return {"ok":False,"code":"player.timeout","error":"Player exceeded the timeout"}
-        if run_result.returncode:
-            return {"ok":False,"code":"player.failed","error":run_result.stderr.strip()[-4000:],
-                    "exitCode":run_result.returncode}
-        payload=read(captured)
-        if args.state:
-            write(state,payload)
-        result={"ok":True,"source":"disk","seed":args.seed,"state":payload}
-        if args.shot:
-            result["shot"]=str(Path(args.shot).expanduser().resolve())
+            run_result=subprocess.run(command,env=environment,capture_output=True,encoding="utf-8",
+                                      errors="replace",timeout=args.timeout)
+        except subprocess.TimeoutExpired as error:
+            stdout=(error.stdout or b"").decode("utf-8",errors="replace")
+            stderr=(error.stderr or b"").decode("utf-8",errors="replace")
+            result.update(ok=False,code="player.timeout",error="Player exceeded the timeout")
+        except OSError as error:
+            return {"ok":False,"code":"player.launch","error":str(error),"player":str(executable)}
+        else:
+            stdout,stderr=run_result.stdout,run_result.stderr
+            if run_result.returncode:
+                detail=stderr.strip()[-4000:] or f"Player exited with code {run_result.returncode}"
+                result.update(ok=False,code="player.failed",error=detail,exitCode=run_result.returncode)
+        if "log" in outputs:
+            outputs["log"].parent.mkdir(parents=True,exist_ok=True)
+            outputs["log"].write_text(stdout+stderr,encoding="utf-8")
+            result["log"]=str(outputs["log"])
+        if diagnostics.is_file():
+            result["issues"]=read(diagnostics)
+        if captured.is_file():
+            result["state"]=read(captured)
+            if "state" in outputs:
+                write(outputs["state"],result["state"])
+        if shot.is_file():
+            outputs["shot"].parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(shot,outputs["shot"])
+            result["shot"]=str(outputs["shot"])
+        if profile.is_file():
+            capture=read(profile)
+            summary=frame_profile_summary(capture)
+            write(outputs["profile"],capture)
+            result["profile"]={**summary,"path":str(outputs["profile"])}
+        if result["ok"] and "state" not in result:
+            result.update(ok=False,code="player.no_state",error="Player exited without a state snapshot")
+        if result["ok"] and args.strict and any(
+                issue["severity"]=="error" for issue in result.get("issues",[])):
+            result.update(ok=False,code="player.diagnostics",error="Player reported runtime errors")
+        if result["ok"] and args.strict and "issues" not in result:
+            result.update(ok=False,code="player.diagnostics_unavailable",error="Player did not provide runtime diagnostics")
+        if result["ok"] and "profile" in outputs and "profile" not in result:
+            result.update(ok=False,code="player.profile_unavailable",error="Player exited without a frame profile")
+        if "state" in result and (failures:=check_state(result["state"],expectations)):
+            result["assertions"]=failures
+            if result["ok"]:
+                result.update(ok=False,code="player.assertion_failed",error="Player state did not match expectations")
         return result
 
 
@@ -1111,6 +1262,33 @@ def macos_bundle_identifier(package_name):
     return f"com.cnovels.export.{token}"
 
 
+def macos_application_icon(source, output, staging, log):
+    # Modern ICNS resources hold PNG variants with a four-byte tag and a big-endian size.
+    variants = {16: (b"icp4",), 32: (b"icp5", b"ic11"), 64: (b"ic12",),
+                128: (b"ic07",), 256: (b"ic08", b"ic13"), 512: (b"ic09", b"ic14"),
+                1024: (b"ic10",)}
+    chunks = []
+    image = staging/"resized-icon.png"
+    for pixels, tags in variants.items():
+        size = str(pixels)
+        run(["/usr/bin/sips", "-z", size, size, source, "--out", image], log)
+        png = image.read_bytes()
+        for tag in tags:
+            chunks.append(struct.pack(">4sI", tag, len(png)+8)+png)
+    content = b"".join(chunks)
+    output.write_bytes(struct.pack(">4sI", b"icns", len(content)+8)+content)
+
+
+def application_icon_source(resources, application):
+    icon_asset = application.get("icon")
+    if not icon_asset:
+        return None
+    source = within(resources, icon_asset)
+    if not source.is_file() or not source.is_relative_to((resources/"Assets").resolve()):
+        raise ValueError("Choose an existing application icon inside the project's Assets folder")
+    return source
+
+
 def native_arch():
     machine = platform.machine().lower()
     return {"amd64": "x86_64", "aarch64": "arm64", "i386": "x86", "i686": "x86", "armv7l": "arm"}.get(machine, machine)
@@ -1179,7 +1357,11 @@ def make_player_kit(args):
         staging.mkdir()
         player = staging/("cnovels_player.exe" if NATIVE == "windows" else "cnovels_player")
         shutil.copy2(binary, player)
+        shutil.copy2(ENGINE/"UNLICENSE", staging/"C-Novel-LICENSE.txt")
         shutil.copy2(args.license, staging/"RmlUi-LICENSE.txt")
+        unicode_license = binary.parent/"Resources/Unicode-LICENSE.txt"
+        if unicode_license.is_file():
+            shutil.copy2(unicode_license, staging/"Unicode-LICENSE.txt")
         if NATIVE == "windows":
             libraries = args.libraries or binary.parent
             if not libraries.is_dir():
@@ -1219,11 +1401,98 @@ def linux_launcher(directory, player):
         return player
     launcher = directory/("launch-game" if player.name == "run" else "run")
     with launcher.open("w", encoding="utf-8", newline="\n") as script:
-        script.write('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\n'
+        script.write('#!/bin/sh\ncase $0 in */*) directory=${0%/*};; *) directory=.;; esac\n'
+                     'CDPATH= cd -P -- "$directory" || exit 1\n'
                      'export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
                      'exec "./'+player.name+'" "$@"\n')
     launcher.chmod(0o755)
     return launcher
+
+
+def linux_menu_installer(directory, launcher, package_name, display_name, description, icon):
+    def desktop_text(value):
+        return (value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+                .replace("\t", "\\t").replace(" ", "\\s"))
+
+    digest = hashlib.sha256(package_name.encode("utf-8")).hexdigest()[:32]
+    desktop_id = f"com.cnovels.game.g{digest}"
+    # Keep the absolute game path in Path. Exec has separate quoting and field code rules.
+    fields = ["[Desktop Entry]", "Type=Application", "Name="+desktop_text(display_name),
+              f"Exec=/usr/bin/env SDL_APP_ID={desktop_id} ./{launcher.name}",
+              "Terminal=false", "Categories=Game;"]
+    if description:
+        fields.append("Comment="+desktop_text(description))
+    icon_path = icon.relative_to(directory).as_posix() if icon else ""
+    installer = directory/"Resources"/"install-menu-entry"
+    installer.parent.mkdir(exist_ok=True)
+    header = "\n".join(fields)
+    script = (
+        "#!/bin/sh\nset -eu\n"
+        f"desktop_id={desktop_id}\nlauncher={shlex.quote(launcher.name)}\n"
+        f"icon={shlex.quote(icon_path)}\nheader={shlex.quote(header)}\n" + r'''
+case ${XDG_DATA_HOME:-} in
+    /*) data_home=$XDG_DATA_HOME ;;
+    *) data_home=${HOME:?Set HOME or an absolute XDG_DATA_HOME}/.local/share ;;
+esac
+applications=$data_home/applications
+entry=$applications/$desktop_id.desktop
+
+case $#:${1:-} in
+    0:) ;;
+    1:--remove) rm -f -- "$entry"; printf 'Removed menu entry: %s\n' "$entry"; exit ;;
+    *) printf 'Usage: %s [--remove]\n' "$0" >&2; exit 2 ;;
+esac
+
+case $0 in */*) directory=${0%/*};; *) directory=.;; esac
+CDPATH= cd -P -- "$directory/.."
+game_dir=$PWD
+if [ ! -x "$game_dir/$launcher" ]; then
+    printf 'Game launcher is missing or is not executable: %s\n' "$game_dir/$launcher" >&2
+    exit 1
+fi
+
+desktop_string() {
+    # Append a marker so an input ending in a newline keeps its final empty line.
+    printf '%s.\n' "$1" | LC_ALL=C awk '
+        NR > 1 { emit(previous); printf "\\n" }
+        { previous = $0 }
+        END { emit(substr(previous, 1, length(previous)-1)); printf "\n" }
+        function emit(value, i, c) {
+            for (i = 1; i <= length(value); i++) {
+                c = substr(value, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == "\r") printf "\\r"
+                else if (c == "\t") printf "\\t"
+                else if (c == " ") printf "\\s"
+                else printf "%s", c
+            }
+        }'
+}
+
+mkdir -p -- "$applications"
+if [ -d "$entry" ]; then
+    printf 'Menu entry path is a directory: %s\n' "$entry" >&2
+    exit 1
+fi
+temporary=$(mktemp "$applications/.$desktop_id.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+{
+    printf '%s\n' "$header"
+    printf 'Path='; desktop_string "$game_dir"
+    printf 'TryExec='; desktop_string "$game_dir/$launcher"
+    if [ -n "$icon" ] && [ -f "$game_dir/$icon" ]; then
+        printf 'Icon='; desktop_string "$game_dir/$icon"
+    else
+        printf 'Icon=applications-games\n'
+    fi
+} > "$temporary"
+mv -f -- "$temporary" "$entry"
+printf 'Installed menu entry: %s\n' "$entry"
+''')
+    installer.write_bytes(script.encode("utf-8"))
+    installer.chmod(0o755)
+    return installer
 
 
 @contextmanager
@@ -1308,11 +1577,16 @@ def export_project(args, project_file, root, manifest):
     version = args.version or "0.1.0"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",version):
         raise ValueError("Version must have the form major.minor.patch")
+    destination = out/(name+".app" if target_platform=="macos" else name)
+    if root.is_relative_to(destination.resolve()) or ENGINE.is_relative_to(destination.resolve()):
+        raise ValueError(f"The build would replace a project or engine directory: {destination}")
     out.mkdir(parents=True,exist_ok=True)
     target = "locked" if locked else "cnovels_player"
     suffix = ".exe" if target_platform == "windows" else ""
     editor_artifact = None
     smoke = None
+    native_tool = None
+    windows_resource_status = None
     inputs = {}
     build_id=uuid.uuid4().hex
     def status(phase, **data):
@@ -1367,6 +1641,8 @@ def export_project(args, project_file, root, manifest):
                     executable = staged_game/"Contents"/"MacOS"/(name if name.isascii() else target)
                 else:
                     executable = staged_game/(name+suffix)
+                if destination.exists() and not (destination/executable.relative_to(staged_game)).is_file():
+                    raise ValueError(f"The output directory already contains a different item named {destination.name}")
                 resources.parent.mkdir(parents=True, exist_ok=True)
                 if snapshot is not None:
                     shutil.move(snapshot, resources)
@@ -1374,6 +1650,10 @@ def export_project(args, project_file, root, manifest):
                     resources.mkdir()
                     shutil.copy2(project_file,resources/"project.cnproj")
                     copy_tree(root/"Assets",resources/"Assets")
+                staged_manifest = read(resources/"project.cnproj")
+                application = staged_manifest.get("application", {})
+                if not isinstance(application, dict):
+                    raise ValueError("Application settings must be an object")
                 if steam_sdk:
                     steam = steam_tooling()
                     staged_app, _ = steam.release_settings(resources,read(resources/"project.cnproj"))
@@ -1382,25 +1662,40 @@ def export_project(args, project_file, root, manifest):
                     write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch))
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
+                engine_license = ENGINE/"UNLICENSE"
+                if kit and (kit/"C-Novel-LICENSE.txt").is_file():
+                    engine_license = kit/"C-Novel-LICENSE.txt"
+                shutil.copy2(engine_license, resources/"C-Novel-LICENSE.txt")
                 if not locked:
                     if not (resources/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
                         package_legacy_font(resources/"Assets/Fonts")
                     package_ui_fonts(resources if macos else resources/"Resources")
                     licenses = kit if kit else ENGINE if installed is not None else build_dir
                     shutil.copy2(licenses/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+                    unicode_license = licenses/"Unicode-LICENSE.txt"
+                    if unicode_license.is_file():
+                        shutil.copy2(unicode_license,resources/"Unicode-LICENSE.txt")
                     lua_license = ENGINE/("Lua-LICENSE.txt" if installed is not None else "Third-Party/Lua/LICENSE.txt")
                     shutil.copy2(lua_license,resources/"Lua-LICENSE.txt")
                 launcher = executable
                 if macos:
                     for license in root.glob("LICENSE*"):
                         shutil.copy2(license,resources/license.name)
-                    info = {"CFBundleExecutable":executable.name,"CFBundleName":manifest["name"],"CFBundleDisplayName":manifest["name"],
+                    display_name = application.get("displayName") or manifest["name"]
+                    build_number = application.get("buildNumber") or version
+                    info = {"CFBundleExecutable":executable.name,"CFBundleName":display_name,"CFBundleDisplayName":display_name,
                         "CFBundleIdentifier":args.bundle_id or macos_bundle_identifier(package_name),
-                        "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":version,"NSHighResolutionCapable":True}
-                    icon = root/"Packaging"/"MacOS"/"locked.icns"
-                    if icon.exists():
-                        shutil.copy2(icon,resources/icon.name)
-                        info["CFBundleIconFile"]=icon.name
+                        "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":str(build_number),"NSHighResolutionCapable":True}
+                    source = application_icon_source(resources, application)
+                    if source is not None:
+                        icon = resources/"AppIcon.icns"
+                        macos_application_icon(source, icon, staging, log)
+                        info["CFBundleIconFile"] = icon.name
+                    else:
+                        legacy_icon = root/"Packaging"/"MacOS"/"locked.icns"
+                        if legacy_icon.is_file():
+                            shutil.copy2(legacy_icon, resources/legacy_icon.name)
+                            info["CFBundleIconFile"] = legacy_icon.name
                     (staged_game/"Contents"/"Info.plist").write_bytes(plistlib.dumps(info))
                     if installed is None:
                         mac_libraries(staged_game,[(binary,executable)],log)
@@ -1410,6 +1705,13 @@ def export_project(args, project_file, root, manifest):
                         copy_tree(installed.parent.parent/"Frameworks", staged_game/"Contents"/"Frameworks")
                         sign_mac_bundle(staged_game, log)
                 elif target_platform == "windows":
+                    if not locked:
+                        sys.dont_write_bytecode = True
+                        from windows_resources import write_appearance
+                        source = application_icon_source(resources, application)
+                        prepare = (native_tool or preparation_tool()) if source is not None else None
+                        windows_resource_status = write_appearance(executable, staged_manifest, version, source, prepare,
+                                                                    staging, log, debug=args.config=="Debug")
                     libraries = kit.glob("*.dll") if kit else build_dir.glob("**/*.dll")
                     for library in libraries:
                         if not managed or library.name.lower() not in {"steam_api.dll", "steam_api64.dll"}:
@@ -1428,6 +1730,9 @@ def export_project(args, project_file, root, manifest):
                     if steam_sdk:
                         shutil.copy2(binary.with_name("libsteam_api.so"),staged_game/"libsteam_api.so")
                     launcher = linux_launcher(staged_game, executable)
+                    menu_installer = linux_menu_installer(
+                        staged_game, launcher, package_name, application.get("displayName") or staged_manifest["name"],
+                        application.get("description"), application_icon_source(resources, application))
                 if managed and can_run:
                     status("smoke")
                     smoke = smoke_staged_player(launcher, staging, manifest, log)
@@ -1451,7 +1756,8 @@ def export_project(args, project_file, root, manifest):
                 else:
                     compression = args.linux_archive
                     package = staging/f"{name}-{version}-linux-{arch}.tar.{compression}"
-                    executables = {f"{name}/{path.name}" for path in (executable, launcher)}
+                    executables = {f"{name}/{path.relative_to(staged_game).as_posix()}"
+                                   for path in (executable, launcher, menu_installer)}
                     def preserve_executables(info):
                         if info.name in executables:
                             info.mode |= 0o111
@@ -1462,6 +1768,10 @@ def export_project(args, project_file, root, manifest):
         launch_path = artifact if macos else artifact/launcher.relative_to(staged_game)
         packages = {"artifact":str(artifact),"archive":str(archive),"launcher":str(launch_path),
                     "canRun":can_run,**inputs}
+        if application:
+            packages["application"] = application
+        if windows_resource_status is not None:
+            packages["windowsResources"] = windows_resource_status
         if managed:
             packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
                             playerProfile="player-kit" if args.player_kit else "bundled-release" if installed is not None else "source")
@@ -1554,6 +1864,7 @@ def studio(args):
         contents = bundle/"Contents"
         resources = contents/"Resources"
         shutil.copy2(build_dir/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
+        shutil.copy2(build_dir/"Unicode-LICENSE.txt",resources/"Unicode-LICENSE.txt")
         shutil.copy2(ENGINE/"Third-Party/Lua/LICENSE.txt",resources/"Lua-LICENSE.txt")
         player = contents/"MacOS"/"cnovels_player"
         prepare = contents/"MacOS"/"cnovels_prepare"
@@ -1568,14 +1879,21 @@ def studio(args):
             shutil.copy2(Path(__file__).resolve().with_name("grid_migration.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("unity_scene.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("steam_release.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("windows_resources.py"), tools)
             shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
             kit_player = kit/"Contents"/"MacOS"/"cnovels_player"
             kit_player.parent.mkdir(parents=True)
+            kit_resources = kit/"Contents"/"Resources"
+            kit_resources.mkdir()
+            shutil.copy2(resources/"UNLICENSE", kit_resources/"C-Novel-LICENSE.txt")
             source_player = build_dir/"Bin"/"cnovels_player"
             shutil.copy2(source_player, kit_player)
             mac_libraries(kit, [(source_player, kit_player)], log, sign=False)
+            kit_binaries=[*sorted((kit/"Contents"/"Frameworks").glob("*.dylib")),kit_player]
+            run(["codesign","--force","--sign","-",*kit_binaries],log)
+            run(["codesign","--verify","--strict",*kit_binaries],log)
         qt_conf=resources/"qt.conf"
         if not qt_conf.is_file():
             qt_conf.write_text("[Paths]\nPlugins = PlugIns\n",encoding="ascii")
@@ -1592,6 +1910,11 @@ def studio(args):
         env=dict(os.environ,SDL_VIDEODRIVER="dummy",SDL_RENDER_DRIVER="software",SDL_AUDIODRIVER="dummy")
         run([player,"--project",starter,"--activate","start-playing","--expect-scene","startup","--frames","1"],
             log,env=env)
+        if args.config=="Release":
+            run([sys.executable,tools/"cnovels","play",starter,"--strict","--input","activate:start-playing",
+                 "--expect-scene","startup"],log,env=env,timeout=30)
+            run([sys.executable,tools/"cnovels","assets",starter,"show","Redmoon-Games/Locked-Sprites"],
+                log,env=env,timeout=30)
         tutorial=resources/"Tutorials"/"VisualNovelTest"
         run([player,"--project",tutorial,"--activate","new-game","--input","activate:next","--expect-scene","startup","--frames","1"],
             log,env=env)
@@ -1677,12 +2000,19 @@ def agent(args):
     state=studio_state(directory,manifest)
     running=state is not None and state["running"]
     if args.action=="status":
-        player=project_state/"QtPlaytest"/"player.json"
+        playtest=project_state/"QtPlaytest"
+        player=playtest/"player.json"
+        issues=None
+        if running and state.get("preview"):
+            try:
+                issues=read(playtest/"diagnostics.json")
+            except FileNotFoundError:
+                pass
         build=project_state/"build.json"
         latest_build=read(build) if build.is_file() else None
         if latest_build and latest_build.get("project")!=str(manifest):
             latest_build=None
-        return {"ok":True,"studio":state,
+        return {"ok":True,"studio":state,"issues":issues,
                 "build":latest_build,
                 "player":read(player) if running and state.get("gameRunning") and player.exists() else None}
     if args.action=="result":
@@ -2008,7 +2338,7 @@ def main():
     parser=CommandParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
     commands=parser.add_subparsers(dest="command",required=True)
-    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","migrate-scene-model","init","play"):
+    for name in ("inspect","validate","build","agent","migrate-hierarchy","migrate-maps","migrate-scene-model","init","play","novel-voices"):
         sub=commands.add_parser(name)
         sub.add_argument("project")
     inspect=commands.choices["inspect"]
@@ -2026,6 +2356,18 @@ def main():
     unity_scene=commands.add_parser("import-unity-scene",help="create a scene from Unity prefab placements")
     unity_scene.add_argument("project")
     unity_scene.add_argument("source",type=Path)
+    assets=commands.add_parser("assets",help="search, inspect and install Asset Store packages")
+    assets.add_argument("project")
+    assets.add_argument("--studio",help="path to a locally built Studio executable")
+    asset_actions=assets.add_subparsers(dest="action",required=True)
+    listing=asset_actions.add_parser("list")
+    listing.add_argument("--search",default="")
+    listing.set_defaults(package="",version="")
+    for action in ("show","install"):
+        package=asset_actions.add_parser(action)
+        package.add_argument("package",metavar="PUBLISHER/PACKAGE")
+        package.add_argument("--version",default="")
+        package.set_defaults(search="")
     grid=commands.add_parser("migrate-grid",help="scale world coordinates in a project copy")
     grid.add_argument("project")
     grid.add_argument("--from",dest="source",type=int,required=True)
@@ -2034,9 +2376,14 @@ def main():
     grid.add_argument("--dry-run",action="store_true",help="print the plan without writing files")
     grid.add_argument("--report",type=Path,help="write the report when a copy is created")
     play=commands.choices["play"]
-    for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot","lang"):
+    for option in ("player","scene","map","novel","novel-entry","novel-route","expect-scene","font","state","shot","lang"):
         play.add_argument("--"+option)
     play.add_argument("--input",action="append",default=[])
+    play.add_argument("--expect-state",action="append",default=[],metavar="/POINTER=JSON")
+    play.add_argument("--exported",action="store_true",help="run the exported .app or launcher given as project")
+    play.add_argument("--strict",action="store_true",help="fail on runtime diagnostics")
+    play.add_argument("--log",help="save Player output, including failed runs")
+    play.add_argument("--profile-output",help="save Player frame timings as JSON")
     play.add_argument("--frames",type=int,default=1)
     play.add_argument("--seed",type=int,default=0)
     play.add_argument("--ticks",type=int)
@@ -2099,6 +2446,8 @@ def main():
     if args.command=="player-kit": return make_player_kit(args)
     if args.command=="agent": return agent(args)
     if args.command=="inspect": return inspect_project(args)
+    if args.command=="novel-voices": return project_tool("--novel-voices",project_file_path(args.project))
+    if args.command=="assets": return asset_store(args)
     if args.command=="play": return play_project(args)
     if args.command=="init":
         default=ENGINE/"Starter" if (ENGINE/"Starter").is_dir() else ENGINE/"Templates"/"Starter"

@@ -79,7 +79,7 @@ set(ui_templates
   "${studio_ui_templates}/dialogue.ui"
   "${studio_ui_templates}/radio.ui"
   "${studio_ui_templates}/game-ui.rcss")
-set(studio_notices "${PROJECT_SOURCE_DIR}/UNLICENSE" "${PROJECT_SOURCE_DIR}/NOTICE.md")
+set(studio_notices "${cne_license}" "${PROJECT_SOURCE_DIR}/NOTICE.md")
 set_property(TARGET cnovels_studio APPEND PROPERTY LINK_DEPENDS
   ${asset_packages} ${cne_ui_font_files} ${cne_starter_files} ${tutorial_files} ${ui_templates} ${studio_notices})
 add_custom_command(TARGET cnovels_studio POST_BUILD

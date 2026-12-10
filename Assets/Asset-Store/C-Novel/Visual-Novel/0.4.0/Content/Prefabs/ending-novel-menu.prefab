@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "kind": "novel-menu",
+  "role": "ending",
+  "layout": "../UI/ending-menu.ui",
+  "style": "../UI/menus.rcss"
+}

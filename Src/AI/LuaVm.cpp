@@ -7,9 +7,23 @@ extern "C" {
 #include <lualib.h>
 }
 
+#include <charconv>
 #include <cstdlib>
 
 namespace cn {
+
+int LuaVm::sourceLine(std::string_view message) {
+    const auto delimiter=message.find(": ");
+    if (delimiter==message.npos || delimiter==0) return 0;
+    const auto prefix=message.substr(0,delimiter);
+    const auto colon=prefix.rfind(':');
+    if (colon==prefix.npos) return 0;
+    const auto end=prefix.data()+prefix.size();
+    int line=0;
+    const auto number=std::from_chars(prefix.data()+colon+1,end,line);
+    return number.ptr==end && number.ec==std::errc{}?line:0;
+}
+
 namespace {
 
 constexpr std::size_t memoryLimit=1024*1024;
