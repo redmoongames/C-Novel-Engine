@@ -2483,13 +2483,11 @@ void assetsAndDrafts(const fs::path& starter,const fs::path& font) {
         auto* interactive=ui->findChild<QCheckBox*>("uiInteractivePreview");
         require(interactive,"The UI editor must expose an interaction preview mode");
         interactive->setChecked(true);
-        QTest::qWait(235);
         require(preview->sceneRect().width()==390,"Interactive mode must retain the current responsive size");
         QTest::mouseClick(preview->viewport(),Qt::LeftButton,Qt::NoModifier,preview->mapFromScene({355,26}));
         require(status->text().contains("main_menu"),
                 "Interactive preview must run the UI click handler with authored visibility restored");
         interactive->setChecked(false);
-        QTest::qWait(235);
         auto* add=ui->findChild<QPushButton*>("uiAddElement");
         require(add && add->menu() && add->menu()->actions().size()>=6,"The UI editor must offer the element palette");
         add->menu()->actions().at(1)->trigger();

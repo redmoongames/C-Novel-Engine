@@ -525,11 +525,13 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
         auto* view=static_cast<PreviewView*>(view_);
         view->interactive=on;
         state_->setEnabled(!on && !selected().attribute("id").isEmpty());
+        animation_.stop();
+        update_.stop();
+        reload();
         if (on) {
             view->setFocus();
             if (!legacy_) animation_.start();
-        } else animation_.stop();
-        refresh();
+        }
     });
     static_cast<PreviewView*>(view_)->input=[this](const SDL_Event& event,QPointF position,SDL_Keymod modifiers){
         previewInput(event,position,modifiers);
