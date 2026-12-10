@@ -44,6 +44,7 @@ struct NovelProgram {
     std::uint64_t revision=0;
     std::vector<std::string> labels;
     std::map<std::string,std::size_t,std::less<>> entries;
+    std::map<std::string,std::string,std::less<>> characters;
     std::vector<NovelInstruction> instructions;
 
     std::size_t entry(std::string_view label) const;
@@ -59,7 +60,7 @@ struct NovelFrame {
     Wait wait=Wait::End;
     int line=0;
     float seconds=0.f;
-    std::string speaker, text, voice, background, portrait, scene;
+    std::string speaker, speakerId, text, voice, background, portrait, scene;
     std::array<std::string,3> sprites, actors;
     std::array<bool,3> hops{};
     std::vector<std::string> choices;

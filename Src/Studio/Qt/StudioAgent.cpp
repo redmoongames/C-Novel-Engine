@@ -6,6 +6,7 @@
 #include "Studio/ProjectSaveJournal.hpp"
 #include "Studio/Qt/AssetEditor.hpp"
 #include "Studio/Qt/AssetFileHistory.hpp"
+#include "Studio/Qt/BuildPanel.hpp"
 #include "Studio/Qt/Workspace.hpp"
 
 #include <QApplication>
@@ -74,7 +75,7 @@ Json StudioWindow::agentState(bool running) const {
             {"selectedObjects",document_?Json(document_->selection()):Json::array()},
             {"gameRunning",player_.state()!=QProcess::NotRunning},{"gamePaused",previewPaused_},{"gamePID",player_.processId()},
             {"preview",agentPreview_},
-            {"buildRunning",builder_.state()!=QProcess::NotRunning},
+            {"buildRunning",buildPanel_->busy()},
             {"tabsCount",openCount},{"docks",workspace_->layout().save()}};
 }
 

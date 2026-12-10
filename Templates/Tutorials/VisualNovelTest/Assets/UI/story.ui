@@ -37,12 +37,12 @@
     <div id="dialogue" class="dialogue" data-style-font-size="text_size + '%'">
       <div class="tools" data-if="novel_playback_available">
         <button id="novel-rollback" data-action="novel.rollback"
-                data-class-unavailable="!novel_can_rollback" data-attrif-disabled="!novel_can_rollback">Назад</button>
-        <button id="novel-history" data-action="novel.history">История</button>
+                data-class-unavailable="!novel_can_rollback" data-attrif-disabled="!novel_can_rollback" data-loc="Back">Back</button>
+        <button id="novel-history" data-action="novel.history" data-loc="History">History</button>
         <button id="novel-auto" data-action="novel.auto" data-class-active="novel_auto"
-                data-class-unavailable="!can_continue" data-attrif-disabled="!can_continue">Авто</button>
+                data-class-unavailable="!can_continue" data-attrif-disabled="!can_continue" data-loc="Auto">Auto</button>
         <button id="novel-skip" data-action="novel.skip" data-class-active="novel_skip"
-                data-class-unavailable="!novel_can_skip" data-attrif-disabled="!novel_can_skip">Пропуск прочитанного</button>
+                data-class-unavailable="!novel_can_skip" data-attrif-disabled="!novel_can_skip" data-loc="Skip Read Text">Skip Read Text</button>
       </div>
       <img id="portrait" class="portrait" data-if="portrait != ''" data-attr-src="portrait" />
       <p id="speaker" class="speaker" data-if="speaker != ''">{{ speaker }}</p>

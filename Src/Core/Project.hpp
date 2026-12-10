@@ -75,6 +75,11 @@ std::string sceneObjectType(const Json& node);
 std::vector<std::uint8_t> wallCells(const Json& map, const Json& edits);
 
 struct Project {
+    struct CreationOptions {
+        bool currentSceneFormat=false;
+        bool inheritPackageName=true;
+    };
+
     fs::path manifest;
     Json data;
     std::shared_ptr<const MapAssetCatalog> mapAssetCatalog{};
@@ -83,6 +88,8 @@ struct Project {
     static Project create(const fs::path& directory, const std::string& name, const fs::path& starter);
     static Project create(const fs::path& directory, const std::string& name, const fs::path& folder,
                           const fs::path& starter,bool currentSceneFormat=false);
+    static Project create(const fs::path& directory, const std::string& name, const fs::path& folder,
+                          const fs::path& starter,CreationOptions options);
     static bool validFolderName(const fs::path& folder);
     fs::path root() const { return manifest.parent_path(); }
     fs::path asset(const std::string& relative) const;
@@ -90,6 +97,10 @@ struct Project {
     Json readScene(std::string_view id) const;
     void indexMapAssets();
     std::string name() const { return data.at("name"); }
+    std::string language() const {
+        const auto configured=data.value("language",std::string{});
+        return configured.empty()?"en":configured;
+    }
     std::string startupScene() const { return data.at("startup").at("scene"); }
     bool locked() const { return data.value("runtime", std::string{}) == "locked"; }
     Json validate() const;

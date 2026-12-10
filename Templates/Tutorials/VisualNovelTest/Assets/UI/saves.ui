@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="modal">
   <head>
-    <title>Слоты сохранения</title>
+    <title>Save Slots</title>
     <link type="text/rcss" href="menus.rcss" />
     <style>
       .summary { display: block; margin-top: 2dp; font-size: 13dp; color: #c6d0dc; }
@@ -8,8 +8,8 @@
   </head>
   <body data-model="ui">
     <div class="panel">
-      <h1 data-if="saving_slots">Сохранить игру</h1>
-      <h1 data-if="!saving_slots">Загрузить игру</h1>
+      <h1 data-if="saving_slots" data-loc="Save Game">Save Game</h1>
+      <h1 data-if="!saving_slots" data-loc="Load Game">Load Game</h1>
       <div data-for="slot : save_slots">
       <button data-attr-id="slot.id" data-attr-data-action="slot.action"
               data-class-selected="slot.selected" data-attrif-disabled="slot.disabled">
@@ -17,10 +17,10 @@
         <span class="summary">{{ slot.text }}</span>
       </button>
       <button data-if="slot.delete_action != ''" data-attr-id="'delete-' + slot.id"
-              data-attr-data-action="slot.delete_action">Удалить {{ slot.title }}</button>
+              data-attr-data-action="slot.delete_action">{{ 'Delete' | loc }} {{ slot.title }}</button>
       </div>
       <p class="notice" data-if="menu_notice != ''">{{ menu_notice }}</p>
-      <button id="menu-back" class="back" data-action="menu.back">Назад</button>
+      <button id="menu-back" class="back" data-action="menu.back" data-loc="Back">Back</button>
     </div>
   </body>
 </rml>

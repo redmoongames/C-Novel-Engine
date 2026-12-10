@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "name": "Visual Novel Test",
+  "name": "Visual Novel",
   "packageName": "visual-novel-test",
   "runtime": "cnovels",
-  "language": "ru",
+  "language": "en",
   "pauseMenu": "Assets/UI/pause.ui",
   "saveMenu": "Assets/UI/saves.ui",
   "settingsMenu": "Assets/UI/settings.ui",

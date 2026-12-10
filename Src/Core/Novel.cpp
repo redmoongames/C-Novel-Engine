@@ -122,6 +122,7 @@ public:
             if (target==result_.entries.end()) error(result_.file,command.line,"Unknown label: "+command.name);
             command.target=target->second;
         }
+        result_.characters=std::move(speakers_);
         return std::move(result_);
     }
 
@@ -219,11 +220,7 @@ private:
         const auto textIndex=t[0].quoted?0u:1u;
         if (t.size()<=textIndex || !t[textIndex].quoted) fail(line,"Unknown statement: "+t[0].text);
         auto& command=result_.instructions[emit(Kind::Say,line)];
-        if (textIndex) {
-            const auto it=speakers_.find(t[0].text);
-            if (it==speakers_.end()) fail(line,"Unknown character: "+t[0].text);
-            command.name=it->second;
-        }
+        if (textIndex) command.name=actor(line,t[0]);
         command.text=t[textIndex].text;
         if (t.size()==textIndex+1) return;
         if (t.size()!=textIndex+3 || !is(t[textIndex+1],"for") || t.back().quoted)
@@ -422,7 +419,8 @@ NovelSession NovelSession::restore(const NovelProgram& program,const Json& snaps
     frame.line=command.line;
     if (command.kind==Kind::Say) {
         frame.wait=NovelFrame::Wait::Line;
-        frame.speaker=command.name;
+        frame.speakerId=command.name;
+        if (!command.name.empty()) frame.speaker=program.characters.at(command.name);
         frame.text=command.text;
         frame.seconds=command.seconds;
     } else if (command.kind==Kind::Menu) {
@@ -489,6 +487,7 @@ void NovelSession::run(const NovelProgram& program,Json& game,Json& scene,std::s
     if (!choices_.empty()) return;
     frame_.wait=NovelFrame::Wait::End;
     frame_.speaker.clear();
+    frame_.speakerId.clear();
     frame_.text.clear();
     frame_.voice.clear();
     frame_.choices.clear();
@@ -514,7 +513,8 @@ void NovelSession::run(const NovelProgram& program,Json& game,Json& scene,std::s
         switch (command.kind) {
             case Kind::Say:
                 frame_.wait=NovelFrame::Wait::Line;
-                frame_.speaker=command.name;
+                frame_.speakerId=command.name;
+                if (!command.name.empty()) frame_.speaker=program.characters.at(command.name);
                 frame_.text=command.text;
                 frame_.seconds=command.seconds;
                 return;

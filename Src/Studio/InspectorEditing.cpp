@@ -1,6 +1,7 @@
 #include "Core/Combat.hpp"
 #include "Core/GameScreen.hpp"
 #include "Studio/InspectorEditing.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/SmartTile.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Core/Inventory.hpp"
@@ -303,6 +304,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 target["orderInLayers"]=static_cast<int>(order);
                 target.erase("foreground");
             } else setProperty(target,edit);
+            if (edit.section=="novelView") readNovelView(project,*node);
             if (edit.section=="crtScanlines") {
                 const auto scanlines=readCrtScanlines(*node);
                 if (edit.field=="pitch") {
@@ -331,6 +333,7 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 if (type=="Interface" && edit.field=="asset" && !edit.value.get_ref<const std::string&>().empty()) {
                     const auto file=project.asset(edit.value);
                     if (file.extension()!=".ui" || uiDocument(file).version==1) interfaceElements(file,UiRole::Rpg);
+                    if (node->contains("novelView")) textNovelView(file);
                     for (const auto& owner:data.at("objects"))
                         if (owner.value("viewCanvas",std::string{})==id) textNovelView(file);
                 }

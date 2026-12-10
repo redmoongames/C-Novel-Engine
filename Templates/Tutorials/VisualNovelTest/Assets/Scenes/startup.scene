@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "id": "startup",
-  "name": "Огонёк в окне",
+  "name": "A Light in the Window",
   "saveNovel": true,
   "objects": [
     {
@@ -12,13 +12,14 @@
       "entry": "start",
       "viewCanvas": "story-canvas",
       "mode": "fullscreen",
-      "autoplay": true
+      "autoplay": true,
+      "packageComponent": "visualNovel"
     },
     {
       "id": "story-canvas",
       "type": "Interface",
       "name": "Canvas",
-      "editorName": "Спрайты в полный рост",
+      "editorName": "Full-Body Sprites",
       "asset": "Assets/UI/story.ui"
     }
   ]

@@ -1,0 +1,13 @@
+{
+  "Толкните ящик, затем перегородите путь патруля.": "Push the crate, then block the patrol’s path.",
+  "На пути стена или другой предмет.": "A wall or another object is in the way.",
+  "Место занято игроком или патрулём.": "The player or patrol is blocking this tile.",
+  "Предмет упирается в край карты.": "The object would move outside the map.",
+  "Оставьте свободной точку появления.": "Keep the spawn point clear.",
+  "Баррикада уже установлена.": "The barricade is already in place.",
+  "Подойдите к ящику.": "Move closer to the crate.",
+  "Ящик сдвинут на клетку.": "The crate moved one tile.",
+  "Ящик не удалось сдвинуть.": "The crate could not be moved.",
+  "Баррикада на месте. Посмотрите, как патруль её обходит.": "The barricade is in place. Watch the patrol go around it.",
+  "Баррикаду не удалось поставить.": "The barricade could not be placed."
+}

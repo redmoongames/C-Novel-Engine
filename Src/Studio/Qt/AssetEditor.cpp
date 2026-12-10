@@ -1,10 +1,13 @@
 #include "Studio/Qt/AssetEditor.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 
 #include "AI/LuaBehavior.hpp"
 #include "AI/LuaGameplayModule.hpp"
 #include "AI/LuaVm.hpp"
 #include "Core/Interface.hpp"
 #include "Core/Novel.hpp"
+#include "Core/NovelView.hpp"
+#include "Core/Prefab.hpp"
 #include "Studio/Qt/NovelTextEditor.hpp"
 #include "Studio/Qt/UiEditor.hpp"
 
@@ -51,7 +54,8 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
     connect(source_,&QPlainTextEdit::textChanged,this,[this]{ if (changed) changed(); });
     connect(source_->document(),&QTextDocument::undoAvailable,this,[this]{ if (changed) changed(); });
     connect(source_->document(),&QTextDocument::redoAvailable,this,[this]{ if (changed) changed(); });
-    if (path.extension()==".rcss" || path.extension()==".lua" || path.extension()==".prefab") {
+    if (path.extension()==".rcss" || path.extension()==".lua" || path.extension()==".prefab" ||
+        path.filename().string().ends_with(novelCastSuffix)) {
         layout->addWidget(source_);
         if (path.extension()==".lua") {
             auto* status=new QLabel(this);
@@ -81,7 +85,7 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
                         status->setText(tr("Player может загрузить этот модуль поведения."));
                     }
                 } catch (const std::exception& failure) {
-                    status->setText(QString::fromUtf8(failure.what()));
+                    status->setText(studioDiagnostic(failure.what()));
                 }
             };
             connect(gameplay,&QPushButton::clicked,this,[validate]{ validate(true); });
@@ -158,9 +162,13 @@ std::optional<AssetEditor::SaveDraft> AssetEditor::prepareSave() const {
     if (path.extension()==".novel") {
         if (isTextNovel(text)) compileNovel(text,path);
         else readLegacyNovel(text);
+    } else if (path.filename().string().ends_with(novelCastSuffix)) {
+        readNovelCast(root_,Json::parse(text));
     } else if (path.extension()==".prefab") {
         const auto prefab=Json::parse(text);
-        if (prefab.value("schema",0)!=1 || prefab.at("object").value("type",std::string{})!="Object")
+        if (isNovelScreenPrefab(prefab)) readNovelScreenPrefab(root_,path,prefab);
+        else if (isNovelMenuPrefab(prefab)) readNovelMenuPrefab(root_,path,prefab);
+        else if (prefab.value("schema",0)!=1 || prefab.at("object").value("type",std::string{})!="Object")
             throw std::runtime_error("Invalid object prefab");
     } else if (path.extension()!=".rcss" && path.extension()!=".lua") {
         interfaceElements(text,path);

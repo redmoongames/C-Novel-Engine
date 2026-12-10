@@ -1,6 +1,8 @@
 #include "Core/Combat.hpp"
 #include "Core/Inventory.hpp"
+#include "Core/Interface.hpp"
 #include "Core/MapInstance.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/SmartTile.hpp"
 #include "Studio/SceneEditing.hpp"
 #include "Core/SceneAsset.hpp"
@@ -412,7 +414,7 @@ void setObjectComponent(const Project& project, Document& document, const std::s
     if (project.locked()) throw std::runtime_error("Откройте редактируемую 2D-карту");
     if (key!="sprite" && key!="collider" && key!="audioSource" && key!="lightSource" && key!="wall" && key!="on_interaction" &&
         key!="itemPickup" && key!="tileLayer" && key!="smartTile" && key!="camera" && key!="player" && key!="movement" &&
-        key!="mapItems" && key!="followObject" && key!="crtScanlines" && !isCombatComponent(key))
+        key!="mapItems" && key!="followObject" && key!="crtScanlines" && key!="novelView" && !isCombatComponent(key))
         throw std::runtime_error("Неизвестный компонент Object: "+key);
     document.change([&](Json& data) {
         auto* node=cn::findNode(data.at("objects"),idName);
@@ -425,6 +427,16 @@ void setObjectComponent(const Project& project, Document& document, const std::s
             else {
                 readSmartTile(value);
                 (*node)[key]=value;
+            }
+            return;
+        }
+        if (key=="novelView") {
+            if (!node || sceneObjectType(*node)!="Interface") throw std::runtime_error("Novel View requires a Canvas");
+            if (value.is_null()) node->erase(key);
+            else {
+                (*node)[key]=value;
+                textNovelView(project.asset(node->at("asset")));
+                readNovelView(project,*node);
             }
             return;
         }

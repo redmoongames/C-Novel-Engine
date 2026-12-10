@@ -320,6 +320,10 @@ QPushButton* HierarchyPanel::addButton(const QString& label) {
     return button;
 }
 
+void HierarchyPanel::focusObjects() {
+    tree_->setFocus(Qt::OtherFocusReason);
+}
+
 void HierarchyPanel::focusSearch() {
     search_->setFocus();
     search_->selectAll();

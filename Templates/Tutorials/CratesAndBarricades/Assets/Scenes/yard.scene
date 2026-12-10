@@ -1,26 +1,26 @@
 {
   "schema": 1,
   "id": "yard",
-  "name": "Учебный двор",
+  "name": "Training Yard",
   "variables": {
     "notice": "Толкните ящик, затем перегородите путь патруля."
   },
   "objects": [
-    { "id": "yard-controller", "name": "Правила двора", "type": "Object",
+    { "id": "yard-controller", "name": "Yard Rules", "type": "Object",
       "script": { "mode": "gameplay", "asset": "Assets/Scripts/yard.lua" } },
-    { "id": "yard-controls", "name": "Панель управления", "type": "Interface", "asset": "Assets/UI/yard.ui" },
+    { "id": "yard-controls", "name": "Controls", "type": "Interface", "asset": "Assets/UI/yard.ui" },
     {
       "id": "top-down", "name": "Top Down Mechanic", "type": "TopDownMechanic",
       "tileSize": 16, "mainCamera": "camera",
       "children": [
-        { "id": "camera", "name": "Камера", "type": "Object", "x": 240, "y": 135,
+        { "id": "camera", "name": "Camera", "type": "Object", "x": 240, "y": 135,
           "camera": { "width": 480, "height": 270, "follow": false } },
-        { "id": "player", "name": "Игрок", "type": "Object", "x": 96, "y": 184,
+        { "id": "player", "name": "Player", "type": "Object", "x": 96, "y": 184,
           "player": { "orientation": "right" }, "movement": { "speed": 84 },
           "sprite": { "asset": "Assets/Art/player.png", "width": 16, "height": 22, "anchorX": 8, "anchorY": 18 } },
-        { "id": "yard-map", "name": "Карта", "type": "Map2D", "mapFile": "Assets/Maps/yard.map",
+        { "id": "yard-map", "name": "Map", "type": "Map2D", "mapFile": "Assets/Maps/yard.map",
           "mapAssetId": "8f0b77fd48cc44e98f49838515eb6104" },
-        { "id": "map-items", "name": "Объекты двора", "type": "Object", "mapItems": {}, "children": [] }
+        { "id": "map-items", "name": "Yard Objects", "type": "Object", "mapItems": {}, "children": [] }
       ]
     }
   ]

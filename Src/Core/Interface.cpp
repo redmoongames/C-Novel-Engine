@@ -728,7 +728,7 @@ void setInterfaceElement(const fs::path& file,std::size_t index,const InterfaceE
     for (std::size_t offset=0;offset<keys.size();++offset) {
         const auto coordinate=element.bounds[offset];
         if (!std::isfinite(coordinate) || std::abs(coordinate)>100000 || (offset>=2 && coordinate<=0))
-            throw std::runtime_error("Некорректные координаты или размер элемента");
+            throw std::runtime_error("Invalid element coordinates or size");
         const auto authored=offset<2?coordinate-parentOffset[offset]:coordinate;
         xmlSetProp(match,BAD_CAST keys[offset],BAD_CAST std::to_string(authored).c_str());
     }

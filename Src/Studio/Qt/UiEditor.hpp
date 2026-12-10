@@ -35,6 +35,7 @@ public:
     void refresh();
     void setScenePreview(QSize resolution,std::function<void(SDL_Renderer*,QSize)> background,Json variables,
                          std::optional<UiState> novel={});
+    void setNovelPreview(std::optional<UiState> novel);
     void setOwnerGizmo(std::string_view icon);
     void attachInspector(QStackedWidget& inspector);
     void showInspector(QStackedWidget& inspector);

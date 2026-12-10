@@ -3,7 +3,7 @@
   "name": "Crates and Barricades",
   "packageName": "crates-and-barricades",
   "runtime": "cnovels",
-  "language": "ru",
+  "language": "en",
   "saveGame": true,
   "pauseMenu": "Assets/UI/pause.ui",
   "saveMenu": "Assets/UI/saves.ui",

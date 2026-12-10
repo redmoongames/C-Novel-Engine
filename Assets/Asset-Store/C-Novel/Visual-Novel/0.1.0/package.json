@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "publisher": "C-Novel",
+  "id": "Visual-Novel",
+  "version": "0.1.0",
+  "title": "Visual Novel · Preview",
+  "description": "Официальный пакет C-Novel. Включает редактируемую главу с выбором, классический экранный префаб, персонажей, фон и меню.",
+  "license": "Unlicense / CC0-1.0",
+  "itemCount": 16,
+  "preview": "Art/room.png",
+  "components": {
+    "visualNovel": 1
+  }
+}

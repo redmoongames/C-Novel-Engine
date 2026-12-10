@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "id": "intro",
-  "name": "Переправа",
+  "name": "The Crossing",
   "objects": [
-    { "id": "intro-story", "type": "VisualNovel", "name": "Вызов стража",
+    { "id": "intro-story", "type": "VisualNovel", "name": "The Guard’s Challenge",
       "asset": "Assets/Novels/crossing.novel", "entry": "start", "mode": "fullscreen", "autoplay": true }
   ]
 }

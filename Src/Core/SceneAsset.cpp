@@ -11,7 +11,7 @@ struct ComponentRule {
 };
 
 constexpr ComponentRule components[]={
-    {"script",false},{"audioSource",false},{"on_interaction",false},
+    {"script",false},{"audioSource",false},{"on_interaction",false},{"novelView",false},
     {"sprite",true},{"animation",true},{"collider",true},{"lightSource",true},
     {"camera",true},{"followObject",true},{"crtScanlines",true},{"player",true},
     {"movement",true},{"wall",true},{"tileLayer",true},{"tile",true},{"smartTile",true},
@@ -119,6 +119,7 @@ SceneObjectKind sceneObjectKind(const Json& object,bool worldContext) {
 }
 
 bool componentSupportsObject(std::string_view component,SceneObjectKind kind) {
+    if (component=="novelView") return kind==SceneObjectKind::CanvasObject;
     const auto rule=std::ranges::find(components,component,&ComponentRule::name);
     return rule==std::end(components) || !rule->world || kind==SceneObjectKind::WorldObject || kind==SceneObjectKind::Map2D;
 }

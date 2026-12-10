@@ -165,6 +165,7 @@ fs::path projectWritePath(const Project& project,const fs::path& file) {
     if (path==project.manifest) return path;
     const auto extension=path.extension();
     if (extension==".json" && path.parent_path()==project.asset(".cnovels/MapReferences")) return path;
+    if (inAssetDirectory(project,path) && containsPath(project.root()/"Assets/Asset-Store",path)) return path;
     const auto name=path.filename().generic_u8string();
     const bool asset=extension==".scene" || extension==".map" || extension==".ui" || extension==".rml" ||
         extension==".rcss" || extension==".novel" || extension==".lua" || extension==".prefab" ||
@@ -367,19 +368,24 @@ void stageProjectSave(const Project& project,const ProjectSavePlan& save) {
 
         Json writes=Json::array(),files=Json::array(),drafts=Json::array();
         std::set<fs::path> paths;
-        for (const auto& [file,after]:save.writes) {
+        const auto stageWrite=[&](const fs::path& file,const std::string& after) {
             const auto path=projectWritePath(project,file);
             reservePath(paths,path);
             const auto before=existingText(path);
             const auto revision=expected.find(path);
             if (revision!=expected.end() && before!=revision->second)
                 throw std::runtime_error("A file changed outside Studio before saving: "+path.string());
-            if (before && *before==after) continue;
+            if (before && save.newFiles.contains(file))
+                throw std::runtime_error("The project already contains a file at: "+path.string());
+            if (before && *before==after) return;
             const auto index=writes.size();
             if (before) writeDurableText(blob(data,"write-before",index),*before);
             writeDurableText(blob(data,"write-after",index),after);
             writes.push_back({{"path",encodedPath(project,path)},{"before",before.has_value()}});
-        }
+        };
+        for (const auto& [file,after]:save.writes)
+            if (file!=save.publishLast) stageWrite(file,after);
+        if (!save.publishLast.empty()) stageWrite(save.publishLast,save.writes.at(save.publishLast));
 
         const auto stageFile=[&](const fs::path& file,const fs::path& target) {
             const auto source=projectMovePath(project,file);

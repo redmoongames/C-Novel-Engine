@@ -46,7 +46,7 @@ jobs:
           $version = (Get-Content VERSION -Raw).Trim()
           $package = "C-Novel-Studio"
           New-Item -ItemType Directory $package | Out-Null
-          Copy-Item build/Bin/Release/C-Novel-Studio.exe, build/Bin/Release/cnovels_player.exe $package
+          Copy-Item build/Bin/Release/C-Novel-Studio.exe, build/Bin/Release/cnovels_player.exe, build/Bin/Release/cnovels_prepare.exe $package
           Copy-Item vcpkg_installed/x64-windows/bin/*.dll $package
           Copy-Item -Recurse build/Bin/Release/Resources, Documentation $package
           Copy-Item Documentation.html, build/RmlUi-LICENSE.txt $package
@@ -54,11 +54,25 @@ jobs:
           windeployqt --release --dir $package "$package/C-Novel-Studio.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path "$package/platforms/qwindows.dll")) { throw "Qt Windows platform plugin is missing" }
+          New-Item -ItemType Directory "$package/Resources/Tools" | Out-Null
+          Copy-Item VERSION, build/RmlUi-LICENSE.txt "$package/Resources"
+          Copy-Item Third-Party/Lua/LICENSE.txt "$package/Resources/Lua-LICENSE.txt"
+          Copy-Item Tools/cnovels, Tools/AgentCommands.json "$package/Resources/Tools"
+          python Tools/cnovels player-kit --player build/Bin/Release/cnovels_player.exe --license build/RmlUi-LICENSE.txt --libraries vcpkg_installed/x64-windows/bin --output "$package/Resources/PlayerKit"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python "$package/Resources/Tools/cnovels" build Templates/Starter --platform windows --output game-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive "$package/Resources/PlayerKit" "C-Novel-Player-$version-Windows-x64.zip"
           Compress-Archive $package "C-Novel-Studio-$version-Windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: studio-windows-x64
           path: 'C-Novel-Studio-*-Windows-x64.zip'
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: player-windows-x64
+          path: 'C-Novel-Player-*-Windows-x64.zip'
           if-no-files-found: error
 
   linux:
@@ -87,10 +101,18 @@ jobs:
           version=$(cat VERSION)
           package=C-Novel-Studio
           mkdir -p "$package/bin/qt-plugins" "$package/lib"
-          cp build/Bin/C-Novel-Studio build/Bin/cnovels_player "$package/bin/"
+          cp build/Bin/C-Novel-Studio build/Bin/cnovels_player build/Bin/cnovels_prepare "$package/bin/"
           cp -a build/Bin/Resources "$package/bin/"
           cp -a Documentation Documentation.html build/RmlUi-LICENSE.txt "$package/"
           cp Third-Party/Lua/LICENSE.txt "$package/Lua-LICENSE.txt"
+          resources="$package/bin/Resources"
+          mkdir -p "$resources/Tools"
+          cp VERSION build/RmlUi-LICENSE.txt "$resources/"
+          cp Third-Party/Lua/LICENSE.txt "$resources/Lua-LICENSE.txt"
+          cp Tools/cnovels Tools/AgentCommands.json "$resources/Tools/"
+          python3 Tools/cnovels player-kit --player build/Bin/cnovels_player --license build/RmlUi-LICENSE.txt --output "$resources/PlayerKit"
+          python3 "$resources/Tools/cnovels" build Templates/Starter --platform linux --output game-build
+          tar -C "$resources" -czf "C-Novel-Player-$version-Linux-x64.tar.gz" PlayerKit
           qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
           for group in platforms imageformats platforminputcontexts wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do
             if [ -d "$qt_plugins/$group" ]; then
@@ -121,4 +143,9 @@ jobs:
         with:
           name: studio-linux-x64
           path: 'C-Novel-Studio-*-Linux-x64.tar.gz'
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: player-linux-x64
+          path: 'C-Novel-Player-*-Linux-x64.tar.gz'
           if-no-files-found: error

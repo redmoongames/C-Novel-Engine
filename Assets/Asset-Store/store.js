@@ -3,6 +3,7 @@
 const byId = id => document.getElementById(id);
 const bridge = window.webkit?.messageHandlers?.assetStore;
 const english = {
+  "Взаперти": "Locked",
   "Asset Store, главная": "Asset Store home",
   "Разделы магазина": "Store sections",
   "Главная": "Home",
@@ -103,11 +104,19 @@ const english = {
   "Лицензия": "License",
   "Ресурсов": "Assets",
   "Показать в ассетах": "Show in Assets",
+  "Создать новеллу": "Create Novel",
+  "Настроить Steam": "Configure Steam",
+  "Настроить достижения": "Configure Achievements",
+  "Достижения": "Achievements",
+  "Игровые достижения для интеракций, новелл, Canvas и Lua.": "Game achievements for interactions, novels, Canvas, and Lua.",
+  "Публикация в Steam": "Steam Publishing",
+  "Экспорт SteamPipe, правила Steam Cloud и настройка достижений проекта.": "SteamPipe export, Steam Cloud rules, and project achievement settings.",
   "Импортировать в проект": "Import into Project",
+  "Обновить пакет": "Update Package",
   "Импорт доступен в C-Novel Studio.": "Import is available in C-Novel Studio.",
   "Все категории": "All Categories",
 };
-let language = document.documentElement.lang;
+let language;
 const t = source => {
   if (language === "ru") return source;
   const catalog = storeLocales[language];
@@ -190,6 +199,17 @@ let packages = Object.entries(featured).map(([id, [label, path, count, descripti
   count, version: "1.0.0", license: "CC0-1.0", bundled: true,
   tiles: id === "Locked-Tiles", state: "noProject",
 }));
+packages.push({
+  id: "Steam-Publishing", publisher: "C-Novel", title: "Публикация в Steam",
+  description: "Экспорт SteamPipe, правила Steam Cloud и настройка достижений проекта.",
+  preview: "C-Novel/Steam-Publishing/0.1.0/Content/preview.png",
+  count: 2, version: "0.1.0", license: "Unlicense", bundled: true, steam: true, state: "noProject",
+}, {
+  id: "Achievements", publisher: "C-Novel", title: "Достижения",
+  description: "Игровые достижения для интеракций, новелл, Canvas и Lua.",
+  preview: "C-Novel/Achievements/0.1.0/Content/preview.png",
+  count: 2, version: "0.1.0", license: "Unlicense", bundled: true, achievements: true, state: "noProject",
+});
 let view = location.hash ? "catalog" : "home";
 let collection = false;
 let selected = assetRoute();
@@ -235,11 +255,17 @@ function selectedPackage() {
   return packages.find(pack => packageAddress(pack) === selected);
 }
 
+function inProject(pack) {
+  return pack.state === "imported" || pack.state === "update";
+}
+
 function collectionEntry(pack) {
   return pack.publisher === "Redmoon-Games" && Object.hasOwn(featured, pack.id);
 }
 
 function entryCategory(pack) {
+  if (pack.novel) return "templates";
+  if (pack.steam || pack.achievements) return "tools";
   if (pack.tiles) return "tiles";
   if (pack.fonts) return "fonts";
   if (collectionEntry(pack)) return "2d";
@@ -303,9 +329,9 @@ function card(pack) {
   }
   const copy = makeElement("span", "card-copy");
   copy.append(makeElement("span", "meta", labelFor(pack)),
-    makeElement("strong", "", pack.title),
+    makeElement("strong", "", t(pack.title)),
     makeElement("span", "publisher", pack.publisher),
-    makeElement("span", "price", t(pack.state === "imported" ? "В проекте" : pack.bundled ? "Бесплатно" : "Локальный пакет")));
+    makeElement("span", "price", t(inProject(pack) ? "В проекте" : pack.bundled ? "Бесплатно" : "Локальный пакет")));
   link.append(cover, copy);
   link.addEventListener("click", event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -338,8 +364,8 @@ function render() {
     const type = entryCategory(pack);
     const matchesCategory = !category.value || category.value === type || (category.value === "2d" && type === "tiles");
     return matchesCategory && (!collection || collectionEntry(pack)) && (!home || pack.bundled) &&
-      (view !== "library" || pack.state === "imported") &&
-      [pack.title, pack.publisher, pack.description, labelFor(pack)].join(" ").toLocaleLowerCase(language).includes(query);
+      (view !== "library" || inProject(pack)) &&
+      [pack.title, t(pack.title), pack.publisher, pack.description, labelFor(pack)].join(" ").toLocaleLowerCase(language).includes(query);
   });
   if (sort.value === "title") activePackages.sort((a, b) => a.title.localeCompare(b.title, language));
   if (sort.value === "size") activePackages.sort((a, b) => b.count - a.count);
@@ -351,7 +377,7 @@ function render() {
   byId("cards").replaceChildren(...activePackages.map(card));
   byId("results-note").textContent = home ? t("Пакеты из комплекта Studio") : t("Найдено:") + " " + activePackages.length;
   byId("empty").hidden = activePackages.length > 0;
-  byId("empty").textContent = t(view === "library" && !packages.some(pack => pack.state === "imported")
+  byId("empty").textContent = t(view === "library" && !packages.some(inProject)
     ? "Здесь появятся пакеты, импортированные в текущий проект."
     : "Подходящих пакетов пока нет.");
 }
@@ -374,8 +400,8 @@ function renderDetail() {
     : preview ? [[t("Превью пакета"), preview]] : [];
   renderGallery(slides);
 
-  byId("detail-title").textContent = pack.title;
-  document.title = pack.title + " · Asset Store";
+  byId("detail-title").textContent = t(pack.title);
+  document.title = t(pack.title) + " · Asset Store";
   byId("detail-category").textContent = labelFor(pack);
   byId("detail-publisher").textContent = pack.publisher;
   byId("detail-source").textContent = t(pack.bundled ? "В комплекте Studio" : "Локальная библиотека");
@@ -400,9 +426,28 @@ function renderDetail() {
     return row;
   }));
   const action = byId("detail-action");
-  action.hidden = !bridge || !["available", "imported"].includes(pack.state);
-  action.textContent = t(pack.state === "imported" ? "Показать в ассетах" : "Импортировать в проект");
-  action.dataset.action = pack.state === "imported" ? "reveal" : "import";
+  const canUpdate = pack.state === "update";
+  const canCreate = pack.novel && inProject(pack);
+  const canConfigure = (pack.steam || pack.achievements) && pack.state === "imported";
+  action.hidden = !bridge || (pack.state !== "available" && !inProject(pack));
+  if (canUpdate) {
+    action.textContent = t("Обновить пакет");
+    action.dataset.action = "import";
+  } else if (canCreate) {
+    action.textContent = t("Создать новеллу");
+    action.dataset.action = "create-novel";
+  } else if (canConfigure) {
+    action.textContent = t(pack.steam ? "Настроить Steam" : "Настроить достижения");
+    action.dataset.action = pack.steam ? "configure-steam" : "configure-achievements";
+  } else {
+    const imported = pack.state === "imported";
+    action.textContent = t(imported ? "Показать в ассетах" : "Импортировать в проект");
+    action.dataset.action = imported ? "reveal" : "import";
+  }
+  const secondary = byId("detail-reveal");
+  secondary.hidden = !bridge || !(canUpdate || canCreate || canConfigure);
+  secondary.textContent = t(canUpdate && canCreate ? "Создать новеллу" : "Показать в ассетах");
+  secondary.dataset.action = canUpdate && canCreate ? "create-novel" : "reveal";
   byId("detail-status").textContent = message || pack.status || (!bridge ? t("Импорт доступен в C-Novel Studio.") : "");
 
   const related = packages.filter(other => other.publisher === pack.publisher && other.id !== pack.id).slice(0, 4);
@@ -522,6 +567,10 @@ byId("detail-action").addEventListener("click", event => {
   const pack = selectedPackage();
   if (pack) request(event.currentTarget.dataset.action, packageKey(pack));
 });
+byId("detail-reveal").addEventListener("click", event => {
+  const pack = selectedPackage();
+  if (pack) request(event.currentTarget.dataset.action, packageKey(pack));
+});
 byId("detail-back").addEventListener("click", () => {
   if (history.state?.storeBack) history.back();
   else navigate("catalog");
@@ -567,6 +616,6 @@ window.cnovelsStore = {
   },
 };
 
-renderCategories();
+setLanguage(document.documentElement.lang || "en");
 render();
 request("ready");

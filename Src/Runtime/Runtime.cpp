@@ -4,8 +4,10 @@
 #include "Runtime/CombatWorld.hpp"
 #include "Runtime/LuaGameplay.hpp"
 #include "Runtime/MapPropEdit.hpp"
+#include "Runtime/SteamAchievements.hpp"
 #include "Runtime/World2D.hpp"
 #include "World/Navigation.hpp"
+#include "Core/AssetPackage.hpp"
 #include "Core/FrameProfile.hpp"
 #include "Core/GameScreen.hpp"
 #include "Core/Gameplay.hpp"
@@ -260,6 +262,7 @@ struct Novel {
     std::optional<cn::NovelProgram> program;
     SDL_FRect box{14,168,452,89};
     std::optional<cn::UiDocument> ui;
+    std::optional<cn::NovelCast> cast;
 };
 
 std::vector<Element> rml(std::vector<cn::InterfaceElement> elements) {
@@ -734,7 +737,8 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                 const auto file=project.asset(asset);
                 auto layout=file.extension()==".ui"?std::optional{layoutFor(file,std::nullopt)}:std::nullopt;
                 if (layout && layout->version==2) {
-                    if (layout->role==cn::UiRole::Rpg && !novelCanvases.contains(node.at("id").get<std::string>())) {
+                    if (layout->role==cn::UiRole::Rpg && !node.contains("novelView") &&
+                        !novelCanvases.contains(node.at("id").get<std::string>())) {
                         cn::applyCanvasSettings(*layout,node.value("canvas",Json::object()));
                         if (screenLayer) layout->order=static_cast<int>(screenLayer-level.gameScreen->layers.data());
                         level.ui.emplace_back(node.at("id"),std::move(*layout));
@@ -750,6 +754,8 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                     }
                 }
             } else if (type == "VisualNovel" && !asset.empty()) {
+                if (node.value("packageComponent",std::string{})==cn::visualNovelPackage.component)
+                    cn::requireAssetComponent(project,cn::visualNovelPackage);
                 const auto* canvas=cn::novelViewCanvas(sceneObjects,node);
                 if (canvas && !canvas->value("enabled",true)) continue;
                 const auto mode=node.value("mode",std::string{"modal"});
@@ -766,7 +772,10 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                         const auto draft=overrides.find(fs::weakly_canonical(file));
                         novel.ui=cn::textNovelView(file,draft==overrides.end()?nullptr:&draft->second);
                     }
-                    if (canvas) cn::applyCanvasSettings(*novel.ui,canvas->value("canvas",Json::object()));
+                    if (canvas) {
+                        cn::applyCanvasSettings(*novel.ui,canvas->value("canvas",Json::object()));
+                        if (canvas->contains("novelView")) novel.cast=cn::readNovelView(project,*canvas);
+                    }
                     novel.ui->modal=novel.mode!=cn::NovelMode::Overlay;
                 } else {
                     if (canvas) throw std::runtime_error("A scene Canvas requires a text novel");
@@ -921,6 +930,9 @@ public:
           font_(nullptr,TTF_CloseFont), heading_(nullptr,TTF_CloseFont) {
         simulationSeed_=options.seed;
         debugEnabled_=options.debugConsole;
+        const bool normalLaunch=!options.frames && options.screenshot.empty();
+        if (normalLaunch && options.preview.empty() && options.saveFile.empty() && !debugEnabled_)
+            steam_.start(project_.data);
         playerInput_.configure(project_.data);
         int controllers=0;
         const std::unique_ptr<SDL_JoystickID,decltype(&SDL_free)> detected(SDL_GetGamepads(&controllers),SDL_free);
@@ -946,14 +958,13 @@ public:
         font_.reset(TTF_OpenFont(fontPath.string().c_str(),13));
         heading_.reset(TTF_OpenFont(fontPath.string().c_str(),28));
         if (!font_ || !heading_) throw std::runtime_error(SDL_GetError());
-        defaultLanguage_=project_.data.value("language",std::string{});
+        defaultLanguage_=project_.language();
         language_ = options.language.empty() ? defaultLanguage_ : options.language;
         strings_=cn::uiTranslations(project_.root(),language_,defaultLanguage_);
         audio_.setBusGains(cn::readAudioBusGains(project_.data));
         audio_.setMusicDucking(cn::readMusicDucking(project_.data));
         saveFile_ = options.saveFile;
         gameId_=project_.data.value("packageName",std::string{});
-        const bool normalLaunch=!options.frames && options.screenshot.empty();
         const bool automaticSave=saveFile_.empty() && normalLaunch && project_.data.value("saveGame",false);
         session_.gameVariables = cn::variableDefaults(project_.data);
         items_=cn::readItemCatalog(project_);
@@ -1165,6 +1176,7 @@ public:
                 update(std::clamp(static_cast<float>(now-last) / 1000.f,0.f,.04f),ticks);
             }
             last = now;
+            steam_.update(session_.gameVariables);
             updateTimer.stop();
             draw(profile);
             cn::ProfileTimer uiTimer(profile?&sample.rmlUiMs:nullptr);
@@ -1257,6 +1269,7 @@ public:
         }
         if (!profilePath.empty()) saveProfile();
         if (quit_ || !opts.saveFile.empty()) checkpoint();
+        steam_.update(session_.gameVariables,true);
         if (!opts.expectedScene.empty() && level_.id != opts.expectedScene)
             throw std::runtime_error("Expected " + opts.expectedScene + ", reached " + level_.id);
         return 0;
@@ -1266,6 +1279,7 @@ private:
     Project project_;
     Commands commands_;
     UiSetup setupUi_;
+    cn::SteamAchievements steam_;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window_;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> previewSurface_{nullptr,SDL_DestroySurface};
     std::unique_ptr<SDL_Renderer, decltype(&SDL_DestroyRenderer)> renderer_;
@@ -2370,20 +2384,27 @@ private:
         state.menuNotice=menuNotice_;
         state.savingSlots=menu_==Menu::Save;
         state.canSaveNovel=canSaveGame();
+        state.hasSaveMenu=!saveLayout_.empty();
+        state.hasSettingsMenu=!settingsLayout_.empty();
+        state.hasHistoryMenu=!historyLayout_.empty();
         state.textSize=textSize_;
         state.masterVolume=masterVolume_;
         if (textNovel_) {
             const auto& frame=textNovel_->frame();
-            cn::applyNovelFrame(state,project_,frame,novel->mode,[this](const auto& text){ return translateNovel(text); });
+            const cn::NovelCast emptyCast;
+            const auto& cast=novel->cast?*novel->cast:emptyCast;
+            const auto translate=[this](const std::string& text){ return translateNovel(text); };
+            cn::applyNovelFrame(state,project_,frame,novel->mode,translate,cast);
             state.novelLeftLift=spriteLift(0);
             state.novelCenterLift=spriteLift(1);
             state.novelRightLift=spriteLift(2);
             constexpr std::size_t recentMessages=4;
             const auto count=std::min(history_.size(),recentMessages);
             for (auto line=history_.end()-count;line!=history_.end();++line)
-                state.novelMessages.push_back({translateNovel(line->speaker),translateNovel(line->text),line->choice});
+                state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,*line,translate));
             if (state.novelMessages.empty() && frame.wait==cn::NovelFrame::Wait::Line)
-                state.novelMessages.push_back({state.speaker,state.text});
+                state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,
+                    {frame.speaker,frame.text,false,frame.speakerId},translate));
         } else if (document) {
             const auto& lines=novelLines_;
             if (line_<int(lines.size())) {
@@ -2492,7 +2513,7 @@ private:
             save["novel"]={{"id",novel_},{"block",block_},{"line",line_}};
             if (textNovel_) save["novel"]["session"]=textNovel_->snapshot(*novel->program);
         }
-        if (!historyLayout_.empty()) save["novelHistory"]=historyData();
+        if (!historyLayout_.empty() || !history_.empty()) save["novelHistory"]=historyData();
         if (!session_.mapProps.empty()) save["mapObjects"]=session_.mapProps;
         if (!scripts.empty()) save["scriptState"]={{"version",1},{"scenes",scripts}};
         if (!session_.objectStates.empty()) save["objectStates"]=session_.objectStates;
@@ -2506,8 +2527,11 @@ private:
 
     Json historyData() const {
         auto result=Json::array();
-        for (const auto& entry:history_)
-            result.push_back({{"speaker",entry.speaker},{"text",entry.text},{"choice",entry.choice}});
+        for (const auto& entry:history_) {
+            Json item={{"speaker",entry.speaker},{"text",entry.text},{"choice",entry.choice}};
+            if (!entry.speakerId.empty()) item["speakerId"]=entry.speakerId;
+            result.push_back(std::move(item));
+        }
         return result;
     }
 
@@ -2557,11 +2581,12 @@ private:
             if (save.contains("gameId") && save.at("gameId")!=gameId_)
                 throw std::runtime_error("The save belongs to another game");
             std::vector<cn::UiNovelHistoryEntry> history;
-            if (!historyLayout_.empty() && save.contains("novelHistory")) {
+            if (save.contains("novelHistory")) {
                 const auto& entries=save.at("novelHistory");
                 if (!entries.is_array()) throw std::runtime_error("Invalid novel history");
                 for (const auto& entry:entries)
-                    history.push_back({entry.at("speaker"),entry.at("text"),entry.at("choice")});
+                    history.push_back({entry.at("speaker"),entry.at("text"),entry.at("choice"),
+                                       entry.value("speakerId",std::string{})});
             }
             const auto scene = save.at("scene").get<std::string>();
             SceneState state;
@@ -2959,11 +2984,12 @@ private:
         const auto& frame=textNovel_->frame();
         canSkipLine_=false;
         readLineKey_.clear();
+        if (recordHistory && frame.wait==cn::NovelFrame::Wait::Line && (novelPlaybackAvailable() || novel.cast))
+            history_.push_back({frame.speaker,frame.text,false,frame.speakerId});
         if (frame.wait!=cn::NovelFrame::Wait::Line || !novelPlaybackAvailable()) {
             stopNovelPlayback();
             return;
         }
-        if (recordHistory) history_.push_back({frame.speaker,frame.text});
         readLineKey_=novel.program->file.lexically_relative(project_.root()).generic_string()+":"+
             std::to_string(novel.program->revision)+":"+std::to_string(frame.line);
         canSkipLine_=readNovelLines_.contains(readLineKey_);
@@ -3044,7 +3070,7 @@ private:
             if (textNovel_->frame().wait!=cn::NovelFrame::Wait::Choice || index>=options.size()) return false;
             rememberNovelPosition();
             if (!textNovel_->choose(index)) return false;
-            if (novelPlaybackAvailable()) history_.push_back({{},options[index],true});
+            if (novelPlaybackAvailable() || novel->cast) history_.push_back({{},options[index],true});
             advanceTextNovel(*novel);
             return true;
         }

@@ -1,4 +1,5 @@
 #include "Studio/Qt/InspectorPanel.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/InspectorControls.hpp"
 #include "Studio/Qt/GizmoIcon.hpp"
 #include "Studio/Qt/StudioComponentFiles.hpp"
@@ -56,7 +57,7 @@ QString pathString(const fs::path& path) { return QString::fromStdU16String(path
 std::optional<Json> editSpawnPoints(QWidget* parent,const Json& points) {
     try { validateMapSpawnPoints(points); }
     catch (const std::exception& error) {
-        QMessageBox::warning(parent,QObject::tr("Точки появления экземпляра"),QString::fromUtf8(error.what()));
+        QMessageBox::warning(parent,QObject::tr("Точки появления экземпляра"),studioDiagnostic(error.what()));
         return std::nullopt;
     }
     QDialog dialog(parent);
@@ -268,6 +269,7 @@ struct Form {
                 dialog.setDirectory(pathString(script && fs::is_directory(scripts)?scripts:root/"Assets"));
                 if (script) dialog.setNameFilter(QObject::tr("Скрипты Lua (*.lua)"));
                 if (key=="mapFile") dialog.setNameFilter(QObject::tr("Карты C-Novel (*.map)"));
+                if (key=="cast") dialog.setNameFilter(QObject::tr("Файлы персонажей (*.novel-cast.json)"));
                 dialog.setFileMode(QFileDialog::ExistingFile);
                 dialog.setAcceptMode(QFileDialog::AcceptOpen);
                 styleInspector(dialog);
@@ -735,7 +737,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             const auto scene=variableDefaults(document->data);
             form.row(tr("Начальное состояние"),new QLabel(string(readInitialObjectState(*detail,&game,&scene)),body));
         } catch (const std::exception& error) {
-            form.row(tr("Состояния"),new QLabel(QString::fromUtf8(error.what()),body));
+            form.row(tr("Состояния"),new QLabel(studioDiagnostic(error.what()),body));
         }
         int stateTileSize=16;
         if (owner && sceneObjectType(*owner)=="Map2D") try {
@@ -827,7 +829,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                     preview.setPixmap(thumbnail);
                     preview.setToolTip(tr("X %1, Y %2").arg(activeBounds.x()).arg(activeBounds.y()));
                 } catch (const std::exception& error) {
-                    preview.setText(QString::fromUtf8(error.what()));
+                    preview.setText(studioDiagnostic(error.what()));
                 }
             };
             const auto updateChoices=[&] {
@@ -870,7 +872,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 try {
                     const auto edit=updateAlignment();
                     if (edit!=Json::parse(json.toPlainText().toStdString())) json.setPlainText(string(edit.dump(2)));
-                } catch (const std::exception& error) { preview.setText(QString::fromUtf8(error.what())); }
+                } catch (const std::exception& error) { preview.setText(studioDiagnostic(error.what())); }
             });
             updateChoices();
             connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
@@ -890,7 +892,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                     submit(std::move(edit));
                     dialog.accept();
                 } catch (const std::exception& error) {
-                    QMessageBox::warning(&dialog,tr("Состояния объекта"),QString::fromUtf8(error.what()));
+                    QMessageBox::warning(&dialog,tr("Состояния объекта"),studioDiagnostic(error.what()));
                 }
             });
             dialog.exec();
@@ -1095,7 +1097,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             if (authored) form.button(tr("Восстановить унаследованный экран"),[send]{ send({"gameScreen","",nullptr}); })
                 ->setObjectName("gameScreenReset");
         } catch (const std::exception& error) {
-            auto* message=new QLabel(QString::fromUtf8(error.what()),body);
+            auto* message=new QLabel(studioDiagnostic(error.what()),body);
             message->setWordWrap(true);
             form.row({},message);
             form.button(tr("Восстановить унаследованный экран"),[send]{ send({"gameScreen","",nullptr}); })
@@ -1177,7 +1179,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 if (!map || sceneObjectType(*map)!="Map2D") return;
                 action(loadSceneMap2D(*project,document->data.at("objects"),*map).atlases);
             } catch (const std::exception& failure) {
-                QMessageBox::warning(this,tr("Редактор тайлов"),QString::fromUtf8(failure.what()));
+                QMessageBox::warning(this,tr("Редактор тайлов"),studioDiagnostic(failure.what()));
             }
         };
         const auto& tile=node.at("tile");
@@ -1219,7 +1221,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 Choices choices;
                 for (const auto& [key,view] : definition.at("views").items()) choices.emplace_back(string(key),key);
                 form.choose(tr("Ракурс"),"orientation",choices,sprite.value("orientation",definition.value("defaultView",std::string{"front"})));
-            } catch (const std::exception& failure) { form.fields->addRow(new QLabel(QString::fromUtf8(failure.what()),body)); }
+            } catch (const std::exception& failure) { form.fields->addRow(new QLabel(studioDiagnostic(failure.what()),body)); }
         } else {
             form.number(tr("Ширина"),"width",sprite.value("width",16.),1,4096);
             form.number(tr("Высота"),"height",sprite.value("height",16.),1,4096);
@@ -1356,6 +1358,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         artwork(node);
         form.button(tr("Преобразовать в Object"),[send]{ send({"convert","",nullptr}); });
     }
+    bool canAddNovelView=false;
     if ((type=="Camera" && !node.contains("camera")) || (type=="Player" && !node.contains("player")) ||
         type=="Door2D" || type=="Trigger" || type=="Interaction2D" ||
         type=="ShadowCaster2D" || type=="Interface" || type=="VisualNovel") {
@@ -1371,11 +1374,13 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 try {
                     const auto doc=uiDocument(project->asset(asset));
                     if (doc.version==2) {
+                        canAddNovelView=!multiple && !node.contains("novelView");
                         const auto canvas=node.value("canvas",Json::object());
                         form.group(tr("Экземпляр Canvas"),"canvas");
                         form.choose(tr("Ввод"),"input",{{tr("Из документа"),""},{tr("Модальный"),"modal"},
                                     {tr("Поверх игры"),"overlay"}},canvas.value("input",std::string{}));
-                        if (doc.role==UiRole::Rpg) form.flag(tr("Открывать при входе"),"openOnStart",canvas.value("openOnStart",true));
+                        if (doc.role==UiRole::Rpg && !node.contains("novelView"))
+                            form.flag(tr("Открывать при входе"),"openOnStart",canvas.value("openOnStart",true));
                         form.number(tr("Порядок отрисовки"),"order",canvas.value("order",doc.order),-100000,100000,0);
                         form.number(tr("Приоритет HUD"),"priority",canvas.value("priority",0),-10000,10000,0);
                         form.choose(tr("Якорь HUD"),"anchor",{
@@ -1388,8 +1393,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                             form.button(tr("Восстановить настройки документа"),[send]{ send({"canvas","reset",nullptr}); });
                     }
                 } catch (const std::exception& failure) {
-                    form.row(tr("Документ"),new QLabel(QString::fromUtf8(failure.what()),body));
+                    form.row(tr("Документ"),new QLabel(studioDiagnostic(failure.what()),body));
                 }
+            }
+            if (node.contains("novelView") && !multiple) {
+                form.group(QStringLiteral("Novel View"),"novelView",{},[send]{ send({"component","novelView",nullptr}); });
+                form.text(tr("Файл персонажей"),"cast",node.at("novelView").value("cast",std::string{}),Form::InputKind::Asset);
             }
         }
         if (type=="Player" || type=="Door2D" || type=="Interaction2D" || type=="VisualNovel")
@@ -1449,11 +1458,11 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             form.button(tr("Обновить из Prefab"),[send]{ send({"prefab","refresh",nullptr}); });
         } else form.button(tr("Сохранить как Prefab…"),[this,id=ids.front()]{ if (onSavePrefab) onSavePrefab(id); });
     }
-    if (tileObject || node.value("type","")=="Object" || hasCameraComponent(node) || versionTwo) {
+    if (tileObject || node.value("type","")=="Object" || hasCameraComponent(node) || versionTwo || canAddNovelView) {
         auto* add=new QPushButton(tr("+ Добавить компонент"),body);
         add->setObjectName("inspectorAddComponent");
         layout->addWidget(add);
-        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,versionTwo,kind,hasInventory=project->data.contains("inventory")]{
+        connect(add,&QPushButton::clicked,add,[add,node,send,tileObject,canAddTileLayer,canAddNovelView,versionTwo,kind,hasInventory=project->data.contains("inventory")]{
             QMenu menu(add);
             if (tileObject) {
                 auto* smart=menu.addAction(QStringLiteral("Smart Tile 2D"),&menu,[send]{
@@ -1476,6 +1485,9 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                 scanlines->setEnabled(!node.contains("crtScanlines"));
             }
             if (node.value("type","")!="Object") {
+                if (canAddNovelView)
+                    menu.addAction(QStringLiteral("Novel View"),&menu,[send]{ send({"component","novelView",Json::object()}); })
+                        ->setObjectName("addNovelView");
                 if (versionTwo) {
                     auto* script=menu.addAction(QStringLiteral("Script"),&menu,[send]{
                         send({"component","script",{{"mode","gameplay"}}});

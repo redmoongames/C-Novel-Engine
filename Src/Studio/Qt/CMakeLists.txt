@@ -1,7 +1,7 @@
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent Xml)
 
 add_library(cne_qt_studio_ui STATIC
-  AssetEditor.cpp AssetFileHistory.cpp AssetStorePanel.cpp AssetTree.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp NovelTextEditor.cpp ProjectCreationPage.cpp ProjectLauncher.cpp
+  AssetEditor.cpp AssetFileHistory.cpp AssetStorePanel.cpp AssetTree.cpp BuildPanel.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp NovelTextEditor.cpp ProjectCreationPage.cpp ProjectLauncher.cpp
   FrameProfiler.cpp GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioStartup.cpp StudioTheme.cpp StudioTilePalette.cpp StudioTranslator.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp)
 target_link_libraries(cne_qt_studio_ui PUBLIC cne_studio_core cne_ui SDL3_ttf::SDL3_ttf Qt6::Widgets Qt6::Concurrent Qt6::Xml PRIVATE cne_project_preparation cne_scripting)
 if(APPLE)
@@ -21,11 +21,22 @@ qt_add_resources(cne_qt_studio_ui "studio_launcher"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/es.png"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/fr.png"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Flags/de.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Onboarding/Redmoon/en.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Onboarding/Redmoon/ru.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Onboarding/Redmoon/es.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Onboarding/Redmoon/fr.png"
+    "${PROJECT_SOURCE_DIR}/Assets/Studio/Onboarding/Redmoon/de.png"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/en.json"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/es.json"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/fr.json"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/de.json"
     ${default_room_kit})
+
+set(launcher_sprite_dir "${PROJECT_SOURCE_DIR}/Assets/Asset-Store/Redmoon-Games/Locked-Sprites/1.0.0/Content/Dialogues/redmoon/poses")
+qt_add_resources(cne_qt_studio_ui "studio_launcher_mascot"
+  PREFIX "/studio/launcher"
+  BASE "${launcher_sprite_dir}"
+  FILES "${launcher_sprite_dir}/thigh-up-a01-wave.png")
 
 qt_add_executable(cnovels_studio WIN32 MACOSX_BUNDLE Main.cpp)
 target_link_libraries(cnovels_studio PRIVATE cne_qt_studio_ui)
@@ -94,9 +105,11 @@ if(BUILD_TESTING)
   add_executable(cne_qt_studio_tests "${PROJECT_SOURCE_DIR}/Tests/QtStudioTests.cpp")
   target_link_libraries(cne_qt_studio_tests PRIVATE cne_qt_studio_ui Qt6::Test)
   add_dependencies(cne_qt_studio_tests cnovels_player)
-  set_property(TARGET cne_qt_studio_tests APPEND PROPERTY LINK_DEPENDS ${tutorial_files})
+  set_property(TARGET cne_qt_studio_tests APPEND PROPERTY LINK_DEPENDS ${tutorial_files} ${asset_packages})
   add_custom_command(TARGET cne_qt_studio_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Tutorials"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${tutorials}" "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Tutorials"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${asset_store}" "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Asset-Store"
     VERBATIM)
   add_test(NAME cne_qt_studio_workflow COMMAND cne_qt_studio_tests
     "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${asset_store}")
@@ -106,14 +119,16 @@ if(BUILD_TESTING)
   add_test(NAME cne_qt_canvas_creation COMMAND cne_qt_studio_tests --canvas-creation-only)
   add_test(NAME cne_qt_tutorial_project COMMAND cne_qt_studio_tests
     --tutorial-only "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+  add_test(NAME cne_qt_top_down_rpg_tutorial COMMAND cne_qt_studio_tests --top-down-rpg-only)
   add_test(NAME cne_qt_gameplay_tutorial COMMAND cne_qt_studio_tests
     --gameplay-only "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
   add_test(NAME cne_qt_map_props_tutorial COMMAND cne_qt_studio_tests
     --map-props-only "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
   add_test(NAME cne_qt_project_audio COMMAND cne_qt_studio_tests --project-audio-only "${cne_interaction_demo}")
+  add_test(NAME cne_qt_build_profiles COMMAND cne_qt_studio_tests --build-profiles-only "${PROJECT_SOURCE_DIR}/Templates/Tutorials/TurnBasedBattle")
   add_test(NAME cne_qt_frame_profiler COMMAND cne_qt_studio_tests --frame-profiler-only
     "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
-  set_tests_properties(cne_qt_studio_workflow cne_qt_novel_draft cne_qt_first_launch cne_qt_canvas_creation cne_qt_tutorial_project cne_qt_gameplay_tutorial cne_qt_map_props_tutorial cne_qt_project_audio PROPERTIES
+  set_tests_properties(cne_qt_studio_workflow cne_qt_novel_draft cne_qt_first_launch cne_qt_canvas_creation cne_qt_tutorial_project cne_qt_top_down_rpg_tutorial cne_qt_gameplay_tutorial cne_qt_map_props_tutorial cne_qt_project_audio cne_qt_build_profiles PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
     TIMEOUT 20)
   set_tests_properties(cne_qt_studio_workflow PROPERTIES TIMEOUT 60)

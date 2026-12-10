@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "publisher": "C-Novel",
+  "id": "Visual-Novel",
+  "version": "0.3.0",
+  "title": "Visual Novel · Beta",
+  "description": "Официальный пакет C-Novel. Три оформления истории, шесть отдельных префабов меню и финала, персонажи, фон и готовая глава с выбором.",
+  "license": "Unlicense / CC0-1.0",
+  "itemCount": 36,
+  "preview": "Art/room.png",
+  "components": {
+    "visualNovel": 1
+  },
+  "additions": {
+    "0.1.0": [
+      "Casts/window.novel-cast.json",
+      "Chapter/menu-screens.ui.in",
+      "Menus/ru.json",
+      "Portraits/LICENSE.txt",
+      "Portraits/alpina/neutral.png",
+      "Portraits/hoshi/neutral.png",
+      "Portraits/hoshi/startled.png",
+      "Prefabs/ending-novel-menu.prefab",
+      "Prefabs/history-novel-menu.prefab",
+      "Prefabs/main-novel-menu.prefab",
+      "Prefabs/pause-novel-menu.prefab",
+      "Prefabs/phone-novel-screen.prefab",
+      "Prefabs/portraits-novel-screen.prefab",
+      "Prefabs/saves-novel-menu.prefab",
+      "Prefabs/settings-novel-menu.prefab",
+      "UI/ending-menu.ui",
+      "UI/main-menu.ui",
+      "UI/pause-menu.ui",
+      "UI/phone.ui",
+      "UI/portraits.ui"
+    ],
+    "0.2.0": [
+      "Menus/ru.json",
+      "Prefabs/ending-novel-menu.prefab",
+      "Prefabs/history-novel-menu.prefab",
+      "Prefabs/main-novel-menu.prefab",
+      "Prefabs/pause-novel-menu.prefab",
+      "Prefabs/saves-novel-menu.prefab",
+      "Prefabs/settings-novel-menu.prefab",
+      "UI/ending-menu.ui",
+      "UI/main-menu.ui",
+      "UI/pause-menu.ui"
+    ]
+  }
+}

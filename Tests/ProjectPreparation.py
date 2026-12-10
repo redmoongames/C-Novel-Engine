@@ -39,10 +39,11 @@ def main(compiler, cli, tutorials):
     with tempfile.TemporaryDirectory(prefix="cne-preparation-") as directory:
         root = Path(directory)
         novel = shutil.copytree(Path(tutorials) / "VisualNovelTest", root / "Novel")
+        background = novel / "Assets/Asset-Store/C-Novel/Visual-Novel/Art/room.png"
         extra = novel / "Extra"
         extra.mkdir()
         (extra / "styles.rcss").write_text(".audit { decorator: image(texture.png); }\n", encoding="utf-8")
-        shutil.copyfile(novel / "Assets/Art/room.png", extra / "texture.png")
+        shutil.copyfile(background, extra / "texture.png")
         menu = novel / "Assets/UI/menu.ui"
         markup = menu.read_text(encoding="utf-8")
         menu.write_text(markup.replace("</head>", '<link type="text/rcss" href="../../Extra/styles.rcss" /></head>', 1),
@@ -57,7 +58,7 @@ def main(compiler, cli, tutorials):
         references = novel / ".cnovels/MapReferences"
         references.mkdir(parents=True)
         (references / "startup.json").write_text('{"map":{"referenceImage":".cnovels/MapReferences/reference.png"}}', encoding="utf-8")
-        shutil.copyfile(novel / "Assets/Art/room.png", references / "reference.png")
+        shutil.copyfile(background, references / "reference.png")
         assert prepare([compiler, novel], os.environ)["files"] == prepared["files"]
         assert {"Extra/styles.rcss", "Extra/texture.png", "Extra/dynamic.txt"}.issubset(prepared["files"]), prepared
         assert {"file": "Extra/styles.rcss"} in prepared["incoming"]["assets"]["Extra/texture.png"], prepared

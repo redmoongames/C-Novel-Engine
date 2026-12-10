@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="modal" focus="strike">
   <head>
-    <title>Дуэль на переправе</title>
+    <title>Duel at the Crossing</title>
     <style>
       body {
         width: 100%; height: 100%; margin: 0;
@@ -28,19 +28,23 @@
   </head>
   <body data-model="ui">
     <main class="duel">
-      <h1>Дуэль на переправе</h1>
+      <h1 data-loc="Duel at the Crossing">Duel at the Crossing</h1>
       <div class="fighters">
-        <div class="fighter">Путник <span class="hp">{{ scene_vars.hero_hp }} / {{ scene_vars.hero_max_hp }} HP</span></div>
-        <div class="fighter enemy">Страж <span class="hp">{{ scene_vars.guard_hp }} / {{ scene_vars.guard_max_hp }} HP</span></div>
+        <div class="fighter"><span data-loc="Traveler">Traveler</span> <span class="hp">{{ scene_vars.hero_hp }} / {{ scene_vars.hero_max_hp }} HP</span></div>
+        <div class="fighter enemy"><span data-loc="Guard">Guard</span> <span class="hp">{{ scene_vars.guard_hp }} / {{ scene_vars.guard_max_hp }} HP</span></div>
       </div>
-      <p class="intent" data-if="!scene_vars.finished">{{ scene_vars.intent }}</p>
-      <p class="report">{{ scene_vars.report }}</p>
+      <p class="intent" data-if="!scene_vars.finished">{{ scene_vars.intent | loc }}</p>
+      <p class="report">
+        <span data-if="scene_vars.report != ''">{{ scene_vars.report | loc }}</span>
+        <span data-if="scene_vars.damage_dealt > 0">{{ 'Damage dealt' | loc }}: {{ scene_vars.damage_dealt }}.</span>
+        <span data-if="scene_vars.damage_taken > 0">{{ 'Damage taken' | loc }}: {{ scene_vars.damage_taken }}.</span>
+      </p>
       <div class="actions" data-if="!scene_vars.finished">
-        <button id="strike" data-action="script_event duel strike" data-key="1">Ударить [1]</button>
-        <button id="guard" data-action="script_event duel guard" data-key="2">Защититься [2]</button>
+        <button id="strike" data-action="script_event duel strike" data-key="1" data-loc="Strike [1]">Strike [1]</button>
+        <button id="guard" data-action="script_event duel guard" data-key="2" data-loc="Guard [2]">Guard [2]</button>
       </div>
       <div class="actions" data-if="scene_vars.finished">
-        <button id="continue-story" data-action="script_event duel continue" data-key="Return">Продолжить историю</button>
+        <button id="continue-story" data-action="script_event duel continue" data-key="Return" data-loc="Continue Story">Continue Story</button>
       </div>
     </main>
   </body>

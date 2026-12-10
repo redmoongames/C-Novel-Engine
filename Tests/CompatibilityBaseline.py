@@ -157,24 +157,27 @@ def check_novel(player, scratch):
     project = scratch / "VisualNovelTest"
     shutil.copytree(ROOT / "Templates/Tutorials/VisualNovelTest", project,
                     ignore=shutil.ignore_patterns(".cnovels", "Output"))
-    fresh = play(player, project, scratch, inputs=VISUAL_NOVEL_BRANCH)
+    fresh = play(player, project, scratch, "--lang", "ru", inputs=VISUAL_NOVEL_BRANCH)
     branch = {"scene": "startup", "novel": "story", "gameVariables": {"light_on": False},
               "novelText": "Пойдём. Расскажешь мне по дороге.", "novelChoices": [],
-              "novelSprites": ["Assets/Art/mira.png", "", "Assets/Art/nika-surprised.png"]}
+              "novelSprites": ["Assets/Asset-Store/C-Novel/Visual-Novel/Art/mira.png", "",
+                               "Assets/Asset-Store/C-Novel/Visual-Novel/Art/nika-surprised.png"]}
     played = expect("VisualNovelTest branch", fresh, branch)
 
     # The authentic slot refers to an exact script revision. Keep that source with the slot.
     shutil.copyfile(FIXTURES / "visual-novel-story.novel", project / "Assets/Novels/story.novel")
+    shutil.copytree(project / "Assets/Asset-Store/C-Novel/Visual-Novel/Art", project / "Assets/Art")
+    branch["novelSprites"] = ["Assets/Art/mira.png", "", "Assets/Art/nika-surprised.png"]
     save = scratch / "novel-autosave.json"
     slot = scratch / "novel-autosave.json.profile/Saves/slot-1.json"
     slot.parent.mkdir(parents=True)
     shutil.copyfile(FIXTURES / "visual-novel-branch-slot.json", slot)
     reference = read_json(slot)
-    resumed = play(player, project, scratch, "--save", save, inputs=LOAD_SLOT)
+    resumed = play(player, project, scratch, "--lang", "ru", "--save", save, inputs=LOAD_SLOT)
     restored = expect("VisualNovelTest authentic slot", resumed,
                       {**branch, "novelLine": reference["novel"]["line"],
                        "novelHistory": reference["novelHistory"]})
-    continued = play(player, project, scratch, "--save", save, inputs=(*LOAD_SLOT, "activate:next"))
+    continued = play(player, project, scratch, "--lang", "ru", "--save", save, inputs=(*LOAD_SLOT, "activate:next"))
     continuation = expect("VisualNovelTest advance after loading", continued,
                           {**branch, "novelText": "На лестнице мы услышали, как за дверью впервые за вечер стих дождь."})
     relative_slot = Path(".cnovels/PlaytestProfile/Saves/slot-1.json")
@@ -185,7 +188,7 @@ def check_novel(player, scratch):
     assert result["ok"] and (output / relative_slot).read_bytes() == (project / relative_slot).read_bytes(), result
     preview = scratch / "v2-novel-preview"
     preview.mkdir()
-    copied_slot = play(player, output, scratch, "--preview", preview, inputs=LOAD_SLOT)
+    copied_slot = play(player, output, scratch, "--lang", "ru", "--preview", preview, inputs=LOAD_SLOT)
     expect("VisualNovelTest loads migrated Playtest slot", copied_slot, restored)
     return played, restored, continuation
 

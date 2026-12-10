@@ -1,4 +1,6 @@
 #include "Core/ProjectPreparation.hpp"
+#include "Core/AssetPackage.hpp"
+#include "Core/NovelView.hpp"
 
 #include "AI/LuaBehavior.hpp"
 #include "AI/LuaGameplayModule.hpp"
@@ -268,6 +270,17 @@ private:
         if (extension==".ui" || extension==".rml") readMarkupReferences(path.parent_path(),assetText(path));
         else if (extension==".rcss") styleReferences(path.parent_path(),assetText(path));
         else if (extension==".novel") novelFiles(path);
+        else if (path.filename().string().ends_with(novelCastSuffix)) {
+            const auto cast=readNovelCast(root_,Json::parse(assetText(path)));
+            for (const auto& [id,character]:cast.characters) {
+                file(root_,character.avatar);
+                file(root_,character.portrait);
+                for (const auto& [pose,portrait]:character.poses) {
+                    file(root_,pose);
+                    file(root_,portrait);
+                }
+            }
+        }
         else if (extension==".tsj") file(path.parent_path(),string(readJson(path),"image"));
         else if (extension==".furniture") {
             const auto furniture=readJson(path);
@@ -314,6 +327,9 @@ private:
         for (const auto& node:nodes) {
             if (!node.is_object()) continue;
             const bool active=enabled && node.value("enabled",true);
+            if (sceneObjectType(node)=="VisualNovel" && node.value("packageComponent",std::string{})==visualNovelPackage.component)
+                file(root_,visualNovelPackage.manifest());
+            file(root_,string(member(node,"novelView"),"cast"));
             animationAssets(node);
             for (const auto& layer:member(node,"chunkLayers"))
                 for (const auto& chunk:member(layer,"chunks")) file(root_,string(chunk,"asset"));

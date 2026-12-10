@@ -1,9 +1,12 @@
 #include "Studio/Qt/ProjectLauncher.hpp"
+#include "Studio/Qt/ProjectCreationPage.hpp"
 #include "Studio/Qt/StudioTranslator.hpp"
 
 #include <QApplication>
 #include <QButtonGroup>
+#include <QComboBox>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -17,6 +20,7 @@
 #include <QStackedWidget>
 #include <QStyledItemDelegate>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -27,9 +31,8 @@ QString pathString(const fs::path& path) { return QString::fromStdU16String(path
 
 constexpr int manifestRole=Qt::UserRole;
 constexpr int folderRole=Qt::UserRole+1;
-constexpr int editedRole=Qt::UserRole+2;
 
-enum class Symbol { Search, NewProject, OpenProject, Folder, Book };
+enum class Symbol { Search, NewProject, OpenProject, Folder, Book, Spark, Settings, Battle, Boxes };
 
 QPixmap glyph(Symbol symbol,const QColor& color,int size) {
     QPixmap pixmap(size*2,size*2);
@@ -57,6 +60,30 @@ QPixmap glyph(Symbol symbol,const QColor& color,int size) {
     case Symbol::Folder:
         painter.drawPolygon(QPolygonF{{3,6},{9,6},{11,8},{21,8},{21,19},{3,19}});
         painter.drawLine(QPointF(3,11),QPointF(21,11));
+        break;
+    case Symbol::Spark:
+        painter.drawPolygon(QPolygonF{{13,3},{5,13},{11,13},{10,21},{19,10},{13,10}});
+        break;
+    case Symbol::Settings:
+        painter.drawEllipse(QRectF(6,6,12,12));
+        painter.drawEllipse(QRectF(10,10,4,4));
+        for (int angle=0;angle<360;angle+=45) {
+            painter.save();
+            painter.translate(12,12);
+            painter.rotate(angle);
+            painter.drawLine(QPointF(0,-6),QPointF(0,-9));
+            painter.restore();
+        }
+        break;
+    case Symbol::Battle:
+        painter.drawPolyline(QPolygonF{{5,4},{9,5},{19,15},{16,18},{6,8},{5,4}});
+        painter.drawLine(QPointF(13,17),QPointF(18,12));
+        painter.drawLine(QPointF(17.5,16.5),QPointF(21,20));
+        break;
+    case Symbol::Boxes:
+        painter.drawRect(QRectF(8,3,8,7));
+        painter.drawRect(QRectF(3,13,8,7));
+        painter.drawRect(QRectF(13,13,8,7));
         break;
     case Symbol::Book:
         painter.drawPolyline(QPolygonF{{12,6},{8,4},{3,4},{3,18},{8,18},{12,20},{16,18},{21,18},{21,4},{16,4},{12,6}});
@@ -95,93 +122,156 @@ QLabel* label(const QString& text,const char* name,QWidget* parent) {
     return result;
 }
 
-QPushButton* commandCard(const QString& title,const QString& detail,Symbol symbol,QWidget* parent,bool primary=false) {
-    auto* button=new QPushButton(parent);
-    button->setProperty("launcherCommand",true);
+QPushButton* actionButton(const QString& text,Symbol symbol,const char* name,QWidget* parent,bool primary=false) {
+    auto* button=new QPushButton(QIcon(glyph(symbol,QColor(primary?"#FFFFFF":"#C5C9CB"),17)),text,parent);
+    button->setObjectName(name);
+    button->setAccessibleName(text);
     button->setProperty("launcherPrimary",primary);
-    button->setAccessibleName(title);
-    button->setAccessibleDescription(detail);
     button->setCursor(Qt::PointingHandCursor);
-    button->setMinimumHeight(74);
-    button->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Minimum);
+    return button;
+}
 
-    auto* row=new QHBoxLayout(button);
-    row->setContentsMargins(14,12,14,12);
-    row->setSpacing(13);
-    auto* icon=label({},"launcherCommandIcon",button);
-    icon->setPixmap(glyph(symbol,QColor(primary?"#D1E4FF":"#B9C9DF"),22));
+QVBoxLayout* pageBody(QScrollArea* scroll) {
+    auto* content=new QWidget;
+    content->setObjectName("launcherPage");
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setWidget(content);
+    auto* body=new QVBoxLayout(content);
+    body->setContentsMargins(26,22,26,22);
+    body->setSpacing(14);
+    return body;
+}
+
+QPushButton* tutorialCard(const ProjectTemplateInfo& tutorial,Symbol symbol,const QColor& color,QWidget* parent) {
+    auto* button=new QPushButton(parent);
+    button->setProperty("launcherCard",true);
+    button->setAccessibleName(QString::fromLatin1(tutorial.tutorialName));
+    button->setAccessibleDescription(tutorial.displayDescription());
+    button->setCursor(Qt::PointingHandCursor);
+    button->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
+    auto* body=new QVBoxLayout(button);
+    body->setContentsMargins(14,13,14,14);
+    body->setSpacing(6);
+    auto* icon=label({},"launcherCardIcon",button);
+    icon->setPixmap(glyph(symbol,color,23));
     icon->setAlignment(Qt::AlignCenter);
-    icon->setFixedSize(38,38);
-    row->addWidget(icon,0,Qt::AlignVCenter);
-
-    auto* captions=new QVBoxLayout;
-    captions->setSpacing(3);
-    auto* caption=label(title,"launcherCommandTitle",button);
-    auto* description=label(detail,"launcherCommandDetail",button);
-    description->setWordWrap(true);
-    captions->addWidget(caption);
-    captions->addWidget(description);
-    row->addLayout(captions,1);
-    auto* arrow=label(QStringLiteral("›"),"launcherCommandArrow",button);
-    row->addWidget(arrow,0,Qt::AlignVCenter);
+    icon->setFixedSize(38,36);
+    body->addWidget(icon);
+    auto* title=label(button->accessibleName(),"launcherCardTitle",button);
+    auto* description=label(button->accessibleDescription(),"launcherDetail",button);
+    for (auto* text : {title,description}) {
+        text->setWordWrap(true);
+        body->addWidget(text);
+    }
+    body->addStretch();
     for (auto* child : button->findChildren<QLabel*>())
         child->setAttribute(Qt::WA_TransparentForMouseEvents);
     return button;
 }
 
+class RedmoonBanner final : public QWidget {
+public:
+    explicit RedmoonBanner(QWidget* parent,bool languagePicker=false):QWidget(parent),languagePicker_(languagePicker) {
+        setObjectName("launcherRedmoonIllustration");
+        setAccessibleName(languagePicker_?tr("Рэдмун-тян"):tr("Рэдмун-тян машет рукой"));
+        setMinimumSize(languagePicker_?QSize(256,264):QSize(125,170));
+        setMaximumWidth(260);
+        setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+        if (languagePicker_) setLanguageSkin(QString::fromLatin1(studioLanguages.front().code));
+        else sprite_.load(":/studio/launcher/thigh-up-a01-wave.png");
+    }
+
+    void setLanguageSkin(const QString& language) {
+        const auto defaultLanguage=QString::fromLatin1(studioLanguages.front().code);
+        auto code=language;
+        const auto load=[](const QString& id){
+            return QPixmap(QStringLiteral(":/studio/Onboarding/Redmoon/%1.png").arg(id));
+        };
+        auto skin=load(code);
+        if (skin.isNull() && code!=defaultLanguage) {
+            code=defaultLanguage;
+            skin=load(code);
+        }
+        if (skin.isNull()) return;
+        sprite_=std::move(skin);
+        setProperty("skinLanguage",code);
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        const auto center=QPointF(width()*.53,height()*.60);
+        QRadialGradient glow(center,width()*.54);
+        glow.setColorAt(0,QColor("#603243"));
+        glow.setColorAt(1,QColor(71,38,53,0));
+        painter.fillRect(rect(),glow);
+
+        const QPoint stars[]={QPoint(width()/6,height()/4),QPoint(width()*5/6,height()/3),
+                              QPoint(width()*3/4,height()*3/4),QPoint(width()/5,height()*2/3)};
+        for (const auto& star : stars) {
+            painter.fillRect(QRect(star-QPoint(1,4),QSize(3,9)),QColor("#B27D8E"));
+            painter.fillRect(QRect(star-QPoint(4,1),QSize(9,3)),QColor("#B27D8E"));
+        }
+        if (sprite_.isNull()) return;
+        if (languagePicker_) {
+            painter.drawPixmap((width()-sprite_.width())/2,height()-sprite_.height()-8,sprite_);
+            return;
+        }
+        const auto size=sprite_.size().scaled(width()-20,height()+11,Qt::KeepAspectRatio);
+        const auto top=height()-size.height()+19;
+        painter.drawPixmap(QRect(QPoint((width()-size.width())/2,top),size),sprite_);
+    }
+
+private:
+    bool languagePicker_;
+    QPixmap sprite_;
+};
+
 class ProjectRows final : public QStyledItemDelegate {
 public:
-    explicit ProjectRows(QObject* parent):QStyledItemDelegate(parent),icon_(glyph(Symbol::Folder,QColor("#AFC3DE"),17)) {}
+    explicit ProjectRows(QObject* parent):QStyledItemDelegate(parent),icon_(glyph(Symbol::Folder,QColor("#B1B6BE"),17)) {}
 
     QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index) const override {
         const auto textHeight=option.fontMetrics.height();
-        return {0,index.data(manifestRole).isValid()?std::max(54,2*textHeight+15):textHeight+16};
+        return {0,index.parent().isValid()?std::max(49,2*textHeight+12):textHeight+16};
     }
 
     void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index) const override {
         painter->save();
         painter->setClipRect(option.rect);
-        painter->setRenderHint(QPainter::Antialiasing);
-        const auto title=index.data(Qt::DisplayRole).toString();
-        const auto row=option.rect.adjusted(6,2,-6,-2);
-        auto font=option.font;
-        font.setBold(true);
-        painter->setFont(font);
-        if (!index.data(manifestRole).isValid()) {
-            painter->setPen(QColor("#A9A9AA"));
-            painter->drawText(row.adjusted(9,0,-12,0),Qt::AlignLeft|Qt::AlignVCenter,title);
-            painter->restore();
-            return;
-        }
-
         const bool selected=option.state.testFlag(QStyle::State_Selected);
         const bool hovered=option.state.testFlag(QStyle::State_MouseOver);
-        if (selected || hovered) {
-            painter->setPen(selected?QColor("#5576A4"):Qt::NoPen);
-            painter->setBrush(QColor(selected?"#31475F":"#363738"));
-            painter->drawRoundedRect(QRectF(row).adjusted(.5,.5,-.5,-.5),6,6);
-        }
-        painter->drawPixmap(row.left()+12,row.center().y()-8,icon_);
-        auto content=row.adjusted(40,0,-12,0);
-        const auto date=index.data(editedRole).toString();
-        const auto dateWidth=QFontMetrics(option.font).horizontalAdvance(date);
-        if (!date.isEmpty() && content.width()>300) {
+        if (!index.parent().isValid()) painter->fillRect(option.rect,QColor("#222427"));
+        else if (selected) painter->fillRect(option.rect,QColor("#293B4E"));
+        else if (hovered) painter->fillRect(option.rect,QColor("#25282C"));
+        painter->setPen(QColor("#303236"));
+        painter->drawLine(option.rect.bottomLeft(),option.rect.bottomRight());
+
+        const auto text=index.data(Qt::DisplayRole).toString();
+        if (index.column()!=0 || !index.parent().isValid()) {
+            auto content=option.rect.adjusted(index.column()==0?16:12,0,-12,0);
+            painter->setPen(QColor("#B6B9BE"));
+            painter->drawText(content,Qt::AlignLeft|Qt::AlignVCenter,
+                              option.fontMetrics.elidedText(text,Qt::ElideRight,content.width()));
+        } else {
+            painter->drawPixmap(option.rect.left()+16,option.rect.center().y()-8,icon_);
+            const auto content=option.rect.adjusted(43,0,-12,0);
+            const int height=option.fontMetrics.height();
+            const int top=content.center().y()-height;
+            auto font=option.font;
+            font.setBold(true);
+            painter->setFont(font);
+            painter->setPen(QColor("#F0F0F1"));
+            painter->drawText(QRect(content.left(),top,content.width(),height),Qt::AlignLeft|Qt::AlignVCenter,
+                              QFontMetrics(font).elidedText(text,Qt::ElideRight,content.width()));
             painter->setFont(option.font);
-            painter->setPen(QColor(selected?"#C9D8EA":"#AAAAAC"));
-            painter->drawText(content,Qt::AlignRight|Qt::AlignVCenter,date);
-            content.adjust(0,0,-dateWidth-16,0);
+            painter->setPen(QColor("#AEB2B7"));
+            painter->drawText(QRect(content.left(),top+height+2,content.width(),height),Qt::AlignLeft|Qt::AlignVCenter,
+                              option.fontMetrics.elidedText(index.data(folderRole).toString(),Qt::ElideMiddle,content.width()));
         }
-        const int lineHeight=option.fontMetrics.height();
-        const int top=content.center().y()-lineHeight;
-        painter->setFont(font);
-        painter->setPen(QColor("#F0F0F1"));
-        painter->drawText(QRect(content.left(),top,content.width(),lineHeight),Qt::AlignLeft|Qt::AlignVCenter,
-                          QFontMetrics(font).elidedText(title,Qt::ElideRight,content.width()));
-        painter->setFont(option.font);
-        painter->setPen(QColor(selected?"#C9D8EA":"#AAAAAC"));
-        const auto path=index.data(folderRole).toString();
-        painter->drawText(QRect(content.left(),top+lineHeight+2,content.width(),lineHeight),Qt::AlignLeft|Qt::AlignVCenter,
-                          option.fontMetrics.elidedText(path,Qt::ElideMiddle,content.width()));
         painter->restore();
     }
 
@@ -205,42 +295,57 @@ QString editedDate(const ProjectSummary& project) {
 ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(parent) {
     setObjectName("projectLauncher");
     setStyleSheet(QStringLiteral(R"QSS(
-        QScrollArea#launcherScroll { border: none; }
-        QWidget#projectLauncher, QWidget#launcherPage { background: #282828; }
-        QLabel#launcherTitle { color: #F1F1F1; font-weight: 700; font-size: 30px; }
-        QLabel#launcherVersion { color: #ADADAE; }
-        QFrame#launcherRule { background: #444444; }
-        QLabel#launcherSection { color: #EFEFEF; font-size: 17px; font-weight: 650; }
+        QWidget#projectLauncher, QWidget#launcherPage, QWidget#launcherProjects,
+        QScrollArea, QStackedWidget#launcherPages, QFrame#launcherEmpty { background: #1D1E20; }
+        QScrollArea { border: none; }
+        QFrame#launcherSidebar { background: #232426; border-right: 1px solid #343539; }
+        QFrame#launcherProjectHeader { background: #1A1B1D; border-bottom: 1px solid #343539; }
+        QFrame#launcherProjectFooter { background: #202123; border-top: 1px solid #343539; }
+        QLabel#launcherBrand { color: #F0F1F2; font-weight: 700; font-size: 15px; }
+        QLabel#launcherTitle { color: #F1F2F3; font-weight: 700; font-size: 27px; }
+        QLabel#launcherVersion { color: #A7AAAE; padding: 8px 8px 0; }
+        QLabel#launcherSection { color: #EAEBED; font-size: 16px; font-weight: 650; }
+        QLabel#launcherEmptyTitle { color: #EAEBED; font-size: 17px; font-weight: 650; }
+        QLabel#launcherDetail { color: #AFB2B7; }
+        QPushButton {
+            background: #282A2D; color: #EAEBEE; border: 1px solid #43464B;
+            border-radius: 6px; padding: 6px 10px; min-height: 20px;
+        }
+        QPushButton:hover { background: #32353A; border-color: #5D6168; }
+        QPushButton:focus { border-color: #8CBDF3; }
+        QPushButton:disabled { background: #262729; border-color: #36383B; color: #8D9198; }
+        QPushButton[launcherNav="true"] { text-align: left; background: transparent; border-color: transparent; padding-left: 9px; }
+        QPushButton[launcherNav="true"]:hover { background: #2A2C30; }
+        QPushButton[launcherNav="true"]:checked { background: #34373D; border-left: 2px solid #7AAEE5; padding-left: 8px; }
+        QPushButton[launcherNav="true"]:focus { border-color: #8CBDF3; }
+        QPushButton[launcherPrimary="true"] { background: #245F9A; border-color: #4F88BD; color: white; font-weight: 650; }
+        QPushButton[launcherPrimary="true"]:hover { background: #2A70B2; }
+        QPushButton[launcherPrimary="true"]:focus { border-color: #BEDDFF; }
+        QPushButton[launcherQuiet="true"] { background: transparent; border-color: transparent; color: #ABCBEF; }
+        QPushButton[launcherQuiet="true"]:hover { background: #292D32; }
+        QPushButton[launcherQuiet="true"]:focus { border-color: #8CBDF3; }
+        QPushButton[launcherCard="true"] {
+            background: #242629; border-color: #3D4045; min-height: 113px; max-height: 113px;
+        }
+        QPushButton[launcherCard="true"]:hover { background: #2B2E32; border-color: #657587; }
+        QPushButton[launcherCard="true"]:focus { border-color: #8CBDF3; }
+        QLabel#launcherCardIcon { background: #303238; border-radius: 6px; }
+        QLabel#launcherCardTitle { color: #F0F1F2; font-weight: 650; }
+        QFrame#launcherRedmoonBanner { background: #2D232C; border: 1px solid #4E3A48; border-radius: 9px; }
+        QLabel#launcherIntroTitle { color: #FFF2F7; font-weight: 700; font-size: 25px; }
+        QLabel#launcherIntroDetail { color: #E1CDD5; font-size: 14px; }
         QLineEdit#projectSearch {
-            background: #222222; color: #F1F1F1; border: 1px solid #494949;
-            border-radius: 6px; min-height: 28px; padding: 3px 8px;
-            selection-background-color: #3E5F96;
+            background: #252628; color: #F1F1F1; border: 1px solid #404247;
+            border-radius: 6px; min-height: 26px; padding: 3px 8px; selection-background-color: #3E5F96;
         }
-        QLineEdit#projectSearch:focus { border-color: #7898C3; }
-        QStackedWidget#launcherListPanel { background: #2C2C2C; border-radius: 7px; }
-        QTreeWidget#projectList { background: #2C2C2C; border: 1px solid #474747; border-radius: 7px; outline: 0; }
-        QTreeWidget#projectList:focus { border-color: #7494BF; }
-        QWidget#launcherEmpty { background: #2C2C2C; border: 1px solid #474747; border-radius: 7px; }
-        QLabel#launcherEmptyTitle { color: #EEEEEE; font-weight: 650; }
-        QLabel#launcherEmptyDetail, QLabel#launcherCommandDetail { color: #B5B5B8; }
-        QPushButton#openSelectedProject {
-            background: #3A3A3A; color: #F0F0F0; border: 1px solid #545454;
-            border-radius: 6px; padding: 7px 12px;
+        QLineEdit#projectSearch:focus { border-color: #8CBDF3; }
+        QTreeWidget#projectList { background: #1D1E20; border: 1px solid transparent; outline: 0; }
+        QTreeWidget#projectList:focus { border-color: #6583A3; }
+        QHeaderView::section {
+            background: #282A2D; color: #D7D9DC; padding: 8px 12px;
+            border: none; border-bottom: 1px solid #37393D; font-weight: 650;
         }
-        QPushButton#openSelectedProject:hover { background: #464646; }
-        QPushButton#openSelectedProject:focus { border-color: #7898C3; }
-        QPushButton#openSelectedProject:disabled { background: #303030; color: #878789; border-color: #444444; }
-        QPushButton[launcherCommand="true"] { background: #333333; border: 1px solid #4B4B4B; border-radius: 7px; }
-        QPushButton[launcherCommand="true"]:hover { background: #3C3C3C; border-color: #626262; }
-        QPushButton[launcherCommand="true"]:pressed { background: #2E2E2E; }
-        QPushButton[launcherPrimary="true"] { background: #303B4C; border-color: #547398; }
-        QPushButton[launcherPrimary="true"]:hover { background: #354A66; border-color: #6D90BE; }
-        QPushButton[launcherPrimary="true"]:pressed { background: #2A374A; }
-        QPushButton[launcherCommand="true"]:focus { border-color: #87A9D7; }
-        QLabel#launcherCommandIcon { background: #25282D; border-radius: 6px; }
-        QLabel#launcherCommandTitle { color: #F1F1F2; font-weight: 650; }
-        QLabel#launcherCommandArrow { color: #B0B4BA; font-size: 19px; }
-        QFrame#launcherWelcome { background: #2D3036; border: 1px solid #494E58; border-radius: 12px; }
+        QFrame#launcherWelcome { background: #28252C; border: 1px solid #49404B; border-radius: 12px; }
         QLabel#launcherWelcomeTitle { color: #F3F4F7; font-weight: 700; font-size: 28px; }
         QLabel#launcherWelcomeDetail { color: #C4C9D1; font-size: 15px; }
         QLabel#launcherLanguageLabel { color: #EFF0F3; font-weight: 650; font-size: 14px; }
@@ -264,32 +369,20 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
     )QSS"));
 
+    if (!firstLaunch) {
+        buildNavigation();
+        return;
+    }
+
     auto* outer=new QVBoxLayout(this);
     outer->setContentsMargins(0,0,0,0);
     auto* scroll=new QScrollArea(this);
-    scroll->setObjectName("launcherScroll");
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setWidgetResizable(true);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     outer->addWidget(scroll);
-    auto* page=new QWidget;
-    page->setObjectName("launcherPage");
-    scroll->setWidget(page);
-    auto* centered=new QHBoxLayout(page);
-    centered->setContentsMargins(28,38,28,30);
-    auto* content=new QWidget(page);
-    content->setMaximumWidth(1050);
-    centered->addStretch(1);
-    centered->addWidget(content,100,Qt::AlignTop);
-    centered->addStretch(1);
-    auto* layout=new QVBoxLayout(content);
-    layout->setContentsMargins(0,0,0,0);
-    layout->setSpacing(19);
-
+    auto* layout=pageBody(scroll);
+    auto* content=scroll->widget();
     auto* masthead=new QHBoxLayout;
     masthead->setSpacing(13);
     auto* logo=label({},"launcherLogo",content);
-    logo->setFixedSize(42,42);
     logo->setPixmap(launcherLogo());
     masthead->addWidget(logo);
     masthead->addWidget(label(tr("C-Novel-Studio"),"launcherTitle",content));
@@ -298,52 +391,116 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
     auto* versionLabel=label(version.isEmpty()?QString{}:tr("Версия %1").arg(version),"launcherVersion",content);
     masthead->addWidget(versionLabel);
     layout->addLayout(masthead);
-    auto* rule=new QFrame(content);
-    rule->setObjectName("launcherRule");
-    rule->setFixedHeight(1);
-    layout->addWidget(rule);
+    addWelcome(layout,content,versionLabel);
+    layout->addStretch();
+}
 
-    if (firstLaunch) {
-        addWelcome(layout,content,versionLabel);
-        return;
-    }
+void ProjectLauncher::buildNavigation() {
+    auto* shell=new QHBoxLayout(this);
+    shell->setContentsMargins(0,0,0,0);
+    shell->setSpacing(0);
+    auto* rail=new QFrame(this);
+    rail->setObjectName("launcherSidebar");
+    rail->setFixedWidth(190);
+    auto* nav=new QVBoxLayout(rail);
+    nav->setContentsMargins(12,18,12,13);
+    nav->setSpacing(5);
 
-    columns_=new QBoxLayout(QBoxLayout::LeftToRight);
-    columns_->setSpacing(24);
-    layout->addLayout(columns_);
-    auto* library=new QWidget(content);
-    auto* commands=new QWidget(content);
-    columns_->addWidget(library,3);
-    columns_->addWidget(commands,2);
+    auto* brand=new QHBoxLayout;
+    brand->setSpacing(8);
+    auto* logo=label({},"launcherLogo",rail);
+    logo->setFixedSize(30,30);
+    logo->setPixmap(launcherLogo().scaled(60,60,Qt::KeepAspectRatio,Qt::SmoothTransformation));
+    brand->addWidget(logo);
+    brand->addWidget(label(tr("C-Novel Studio"),"launcherBrand",rail));
+    brand->addStretch();
+    nav->addLayout(brand);
+    nav->addSpacing(20);
 
-    auto* list=new QVBoxLayout(library);
-    list->setContentsMargins(0,0,0,0);
-    list->setSpacing(10);
-    list->addWidget(label(tr("Проекты"),"launcherSection",library));
+    pages_=new QStackedWidget(this);
+    pages_->setObjectName("launcherPages");
+    library_=buildProjects();
+    quickStart_=buildLearning(true);
+    learning_=buildLearning(false);
+    settings_=buildSettings();
+    creation_=new ProjectCreationPage(pages_);
+    for (auto* page : {library_,quickStart_,learning_,settings_,static_cast<QWidget*>(creation_)})
+        pages_->addWidget(page);
 
-    search_=new QLineEdit(library);
+    const auto navButton=[this,nav,rail](const QString& name,Symbol symbol,const char* id,QWidget* page) {
+        auto* button=actionButton(name,symbol,id,rail);
+        button->setCheckable(true);
+        button->setProperty("launcherNav",true);
+        nav->addWidget(button);
+        connect(button,&QPushButton::clicked,this,[this,page]{ selectPage(page); });
+        return button;
+    };
+    quickNav_=navButton(tr("Quick Start"),Symbol::Spark,"launcherQuickStartNav",quickStart_);
+    projectsNav_=navButton(tr("Проекты"),Symbol::Folder,"launcherProjectsNav",library_);
+    learningNav_=navButton(tr("Обучение"),Symbol::Book,"launcherLearningNav",learning_);
+    nav->addStretch();
+    settingsNav_=navButton(tr("Настройки"),Symbol::Settings,"launcherSettingsNav",settings_);
+    const auto version=QApplication::applicationVersion();
+    if (!version.isEmpty()) nav->addWidget(label(tr("Версия %1").arg(version),"launcherVersion",rail));
+
+    shell->addWidget(rail);
+    shell->addWidget(pages_,1);
+    showProjects();
+    populate();
+}
+
+QWidget* ProjectLauncher::buildProjects() {
+    auto* page=new QWidget(pages_);
+    page->setObjectName("launcherProjects");
+    auto* content=new QVBoxLayout(page);
+    content->setContentsMargins(0,0,0,0);
+    content->setSpacing(0);
+
+    auto* header=new QFrame(page);
+    header->setObjectName("launcherProjectHeader");
+    auto* masthead=new QHBoxLayout(header);
+    masthead->setContentsMargins(24,22,24,20);
+    masthead->setSpacing(10);
+    masthead->addWidget(label(tr("Проекты"),"launcherTitle",header));
+    masthead->addStretch();
+
+    search_=new QLineEdit(header);
     search_->setObjectName("projectSearch");
     search_->setAccessibleName(tr("Поиск проектов"));
     search_->setPlaceholderText(tr("Поиск по названию или папке"));
     search_->setClearButtonEnabled(true);
+    search_->setMaximumWidth(250);
     search_->addAction(QIcon(glyph(Symbol::Search,QColor("#A9AAAD"),16)),QLineEdit::LeadingPosition);
-    list->addWidget(search_);
+    masthead->addWidget(search_,1);
 
-    projectPanel_=new QStackedWidget(library);
+    projectActions_=new QWidget(header);
+    auto* toolbar=new QHBoxLayout(projectActions_);
+    toolbar->setContentsMargins(0,0,0,0);
+    toolbar->setSpacing(8);
+    auto* browse=actionButton(tr("Открыть проект"),Symbol::OpenProject,"launcherBrowseProject",projectActions_);
+    auto* create=actionButton(tr("Создать проект"),Symbol::NewProject,"launcherCreateProject",projectActions_,true);
+    toolbar->addWidget(browse);
+    toolbar->addWidget(create);
+    masthead->addWidget(projectActions_);
+    content->addWidget(header);
+
+    projectPanel_=new QStackedWidget(page);
     projectPanel_->setObjectName("launcherListPanel");
-    projectPanel_->setMinimumHeight(225);
-    list->addWidget(projectPanel_,1);
-
+    content->addWidget(projectPanel_,1);
     projects_=new QTreeWidget(projectPanel_);
     projects_->setObjectName("projectList");
     projects_->setAccessibleName(tr("Проекты"));
-    projects_->setHeaderHidden(true);
-    projects_->header()->setSectionResizeMode(QHeaderView::Stretch);
+    projects_->setColumnCount(2);
+    projects_->setHeaderLabels({tr("Проект"),tr("Изменён")});
+    auto* columns=projects_->header();
+    columns->setStretchLastSection(false);
+    columns->setSectionResizeMode(0,QHeaderView::Stretch);
+    columns->setSectionResizeMode(1,QHeaderView::Fixed);
+    columns->resizeSection(1,136);
     projects_->setRootIsDecorated(false);
     projects_->setIndentation(0);
     projects_->setItemsExpandable(false);
     projects_->setMouseTracking(true);
-    projects_->setUniformRowHeights(false);
     projects_->setItemDelegate(new ProjectRows(projects_));
     projects_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     projectPanel_->addWidget(projects_);
@@ -351,44 +508,40 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
     auto* empty=new QFrame(projectPanel_);
     empty->setObjectName("launcherEmpty");
     auto* emptyLayout=new QVBoxLayout(empty);
-    emptyLayout->setContentsMargins(16,16,16,16);
-    emptyLayout->setSpacing(6);
-    emptyLayout->addStretch();
+    emptyLayout->setContentsMargins(18,18,18,18);
+    emptyLayout->setSpacing(9);
+    emptyLayout->addStretch(2);
+    emptyIcon_=label({},"launcherEmptyIcon",empty);
+    emptyIcon_->setPixmap(glyph(Symbol::Folder,QColor("#A9B2BE"),38));
+    emptyLayout->addWidget(emptyIcon_,0,Qt::AlignHCenter);
     emptyTitle_=label(tr("Поиск проектов…"),"launcherEmptyTitle",empty);
-    emptyDetail_=label({},"launcherEmptyDetail",empty);
+    emptyDetail_=label({},"launcherDetail",empty);
     for (auto* message : {emptyTitle_,emptyDetail_}) {
         message->setAlignment(Qt::AlignCenter);
         message->setWordWrap(true);
         emptyLayout->addWidget(message);
     }
-    emptyLayout->addStretch();
+    emptyActions_=new QWidget(empty);
+    auto* emptyRow=new QHBoxLayout(emptyActions_);
+    emptyRow->setContentsMargins(0,6,0,0);
+    auto* emptyCreate=actionButton(tr("Создать проект"),Symbol::NewProject,"launcherEmptyCreateProject",emptyActions_,true);
+    auto* emptyBrowse=actionButton(tr("Открыть проект"),Symbol::OpenProject,"launcherEmptyBrowseProject",emptyActions_);
+    emptyRow->addWidget(emptyCreate);
+    emptyRow->addWidget(emptyBrowse);
+    emptyLayout->addWidget(emptyActions_,0,Qt::AlignHCenter);
+    emptyLayout->addStretch(3);
     projectPanel_->addWidget(empty);
-    projectPanel_->setCurrentWidget(empty);
 
-    open_=new QPushButton(tr("Открыть выбранный"),library);
-    open_->setObjectName("openSelectedProject");
-    open_->setEnabled(false);
-    list->addWidget(open_,0,Qt::AlignLeft);
-
-    auto* actions=new QVBoxLayout(commands);
-    actions->setContentsMargins(0,0,0,0);
-    actions->setSpacing(10);
-    actions->addWidget(label(tr("Начать работу"),"launcherSection",commands));
-    auto* create=commandCard(tr("Создать проект"),tr("Начать игру с шаблона Studio"),Symbol::NewProject,commands,true);
-    auto* browse=commandCard(tr("Открыть проект"),tr("Выбрать файл проекта .cnproj"),Symbol::OpenProject,commands);
-    auto* reveal=commandCard(tr("Папка проектов"),tr("Показать локальные проекты в файловом менеджере"),Symbol::Folder,commands);
-    create->setObjectName("launcherCreateProject");
-    browse->setObjectName("launcherBrowseProject");
-    reveal->setObjectName("launcherRevealProjects");
-    actions->addWidget(create);
-    actions->addWidget(browse);
-    actions->addWidget(reveal);
-    actions->addSpacing(8);
-    actions->addWidget(label(tr("Учебные проекты"),"launcherSection",commands));
-    auto* visualNovel=commandCard(QStringLiteral("Visual Novel Test"),tr("Короткая визуальная новелла с выбором"),Symbol::Book,commands);
-    visualNovel->setObjectName("launcherVisualNovelTutorial");
-    actions->addWidget(visualNovel);
-    actions->addStretch();
+    auto* footer=new QFrame(page);
+    footer->setObjectName("launcherProjectFooter");
+    auto* footerLayout=new QHBoxLayout(footer);
+    footerLayout->setContentsMargins(15,9,15,9);
+    auto* reveal=actionButton(tr("Папка проектов"),Symbol::Folder,"launcherRevealProjects",footer);
+    footerLayout->addWidget(reveal);
+    footerLayout->addStretch();
+    open_=actionButton(tr("Открыть выбранный"),Symbol::OpenProject,"openSelectedProject",footer);
+    footerLayout->addWidget(open_);
+    content->addWidget(footer);
 
     const auto openSelection=[this]{
         const auto path=selection();
@@ -399,24 +552,163 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
     connect(projects_,&QTreeWidget::currentItemChanged,this,[this]{ open_->setEnabled(!selection().empty()); });
     connect(search_,&QLineEdit::textChanged,this,[this]{ populate(selection()); });
     connect(search_,&QLineEdit::returnPressed,this,openSelection);
-    connect(create,&QPushButton::clicked,this,[this]{ if (onCreate) onCreate(); });
-    connect(browse,&QPushButton::clicked,this,[this]{ if (onBrowse) onBrowse(); });
+    for (auto* button : {create,emptyCreate})
+        connect(button,&QPushButton::clicked,this,[this]{ if (onCreate) onCreate(); });
+    for (auto* button : {browse,emptyBrowse})
+        connect(button,&QPushButton::clicked,this,[this]{ if (onBrowse) onBrowse(); });
     connect(reveal,&QPushButton::clicked,this,[this]{ if (onRevealDirectory) onRevealDirectory(); });
-    connect(visualNovel,&QPushButton::clicked,this,[this]{ if (onOpenVisualNovelTutorial) onOpenVisualNovelTutorial(); });
 
-    setTabOrder(search_,projects_);
+    setTabOrder(search_,browse);
+    setTabOrder(browse,create);
+    setTabOrder(create,projects_);
     setTabOrder(projects_,open_);
-    setTabOrder(open_,create);
-    setTabOrder(create,browse);
-    setTabOrder(browse,reveal);
-    setTabOrder(reveal,visualNovel);
-    setFocusProxy(search_);
+    return page;
+}
+
+QWidget* ProjectLauncher::buildLearning(bool quickStart) {
+    auto* scroll=new QScrollArea(pages_);
+    scroll->setObjectName(quickStart?"launcherQuickStart":"launcherLearning");
+    auto* body=pageBody(scroll);
+    auto* page=scroll->widget();
+    body->addWidget(label(quickStart?tr("Quick Start"):tr("Обучение"),"launcherTitle",page));
+    if (quickStart) {
+        auto* banner=new QFrame(page);
+        banner->setObjectName("launcherRedmoonBanner");
+        auto* welcome=new QHBoxLayout(banner);
+        welcome->setContentsMargins(23,0,4,0);
+        auto* greeting=new QVBoxLayout;
+        greeting->setSpacing(8);
+        greeting->addStretch();
+        auto* title=label(tr("Привет! Я Рэдмун-тян"),"launcherIntroTitle",banner);
+        title->setWordWrap(true);
+        greeting->addWidget(title);
+        auto* text=label(tr("Добро пожаловать в C-Novel Studio! Выбери учебный проект и посмотри, как устроены диалоги, бои и интерактивные объекты."),
+                         "launcherIntroDetail",banner);
+        text->setWordWrap(true);
+        greeting->addWidget(text);
+        greeting->addStretch();
+        welcome->addLayout(greeting,3);
+        welcome->addWidget(new RedmoonBanner(banner),2);
+        body->addWidget(banner);
+    }
+
+    body->addWidget(label(tr("Учебные проекты"),"launcherSection",page));
+    auto* cards=new QHBoxLayout;
+    cards->setSpacing(10);
+    const Symbol illustrations[]={Symbol::Book,Symbol::Folder,Symbol::Battle,Symbol::Boxes};
+    const QColor colors[]={QColor("#CFB3CA"),QColor("#AFCDAE"),QColor("#A9CDD1"),QColor("#D1BE9D")};
+    static_assert(std::size(illustrations)+1==projectTemplates.size() && std::size(colors)+1==projectTemplates.size());
+    for (std::size_t i=1;i<projectTemplates.size();++i) {
+        const auto& tutorial=projectTemplates[i];
+        auto* card=tutorialCard(tutorial,illustrations[i-1],colors[i-1],page);
+        card->setObjectName(quickStart?tutorial.tutorialButton:QString(tutorial.tutorialButton)+"Learn");
+        cards->addWidget(card,1);
+        connect(card,&QPushButton::clicked,this,[this,id=tutorial.id]{ if (onOpenTutorial) onOpenTutorial(id); });
+    }
+    body->addLayout(cards);
+    auto* links=new QHBoxLayout;
+    auto* documentation=actionButton(tr("Документация Studio"),Symbol::Book,"launcherDocumentation",page);
+    documentation->setProperty("launcherQuiet",true);
+    links->addWidget(documentation);
+    connect(documentation,&QPushButton::clicked,this,[]{
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/redmoongames/C-Novel-Engine/blob/main/Documentation/Studio-Guide.md")));
+    });
+    links->addStretch();
+    if (quickStart) {
+        auto* dismiss=new QPushButton(tr("Не показывать больше"),page);
+        dismiss->setObjectName("launcherDismissQuickStart");
+        dismiss->setProperty("launcherQuiet",true);
+        dismiss->setCursor(Qt::PointingHandCursor);
+        links->addWidget(dismiss);
+        connect(dismiss,&QPushButton::clicked,this,[this]{
+            if (onDismissQuickStart) onDismissQuickStart();
+            setQuickStart(false,true);
+            projectsNav_->setFocus();
+        });
+    } else {
+        auto* start=actionButton(tr("Quick Start"),Symbol::Spark,"launcherLearningQuickStart",page);
+        links->addWidget(start);
+        connect(start,&QPushButton::clicked,this,[this]{ selectPage(quickStart_); });
+    }
+    body->addLayout(links);
+    body->addStretch();
+    return scroll;
+}
+
+QWidget* ProjectLauncher::buildSettings() {
+    auto* scroll=new QScrollArea(pages_);
+    auto* body=pageBody(scroll);
+    auto* page=scroll->widget();
+    body->addWidget(label(tr("Настройки"),"launcherTitle",page));
+    auto* languageTitle=label(tr("Язык интерфейса"),"launcherSection",page);
+    language_=new QComboBox(page);
+    language_->setObjectName("launcherInterfaceLanguage");
+    language_->setAccessibleName(languageTitle->text());
+    for (const auto& language : studioLanguages)
+        language_->addItem(QString::fromUtf8(language.name),QString::fromLatin1(language.code));
+    languageTitle->setBuddy(language_);
+    body->addWidget(languageTitle);
+    body->addWidget(language_,0,Qt::AlignLeft);
+    connect(language_,&QComboBox::activated,this,[this](int index){
+        if (onLanguageSelected) onLanguageSelected(language_->itemData(index).toString());
+    });
+    body->addWidget(label(tr("Папка проектов"),"launcherSection",page));
+    projectsDirectory_=label({},"launcherDetail",page);
+    projectsDirectory_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    projectsDirectory_->setWordWrap(true);
+    body->addWidget(projectsDirectory_);
+    auto* folder=actionButton(tr("Папка проектов"),Symbol::Folder,"launcherSettingsFolder",page);
+    body->addWidget(folder,0,Qt::AlignLeft);
+    connect(folder,&QPushButton::clicked,this,[this]{ if (onRevealDirectory) onRevealDirectory(); });
+    auto* settings=actionButton(tr("Настройки редактора"),Symbol::Settings,"launcherEditSettings",page);
+    body->addWidget(settings,0,Qt::AlignLeft);
+    connect(settings,&QPushButton::clicked,this,[this]{ if (onSettings) onSettings(); });
+    body->addStretch();
+    return scroll;
+}
+
+void ProjectLauncher::selectPage(QWidget* page) {
+    pages_->setCurrentWidget(page);
+    quickNav_->setChecked(page==quickStart_ && !quickNav_->isHidden());
+    projectsNav_->setChecked(page==library_ || page==creation_);
+    learningNav_->setChecked(page==learning_ || (page==quickStart_ && quickNav_->isHidden()));
+    settingsNav_->setChecked(page==settings_);
+}
+
+void ProjectLauncher::setQuickStart(bool show,bool dismissed) {
+    quickNav_->setHidden(dismissed);
+    selectPage(show && !dismissed?quickStart_:library_);
+}
+
+void ProjectLauncher::setProjectsDirectory(const fs::path& directory) {
+    projectsDirectory_->setText(displayFolder(pathString(directory)));
+}
+
+void ProjectLauncher::setLanguage(const QString& language) {
+    language_->setCurrentIndex(language_->findData(language));
+}
+
+void ProjectLauncher::showProjects() {
+    selectPage(library_);
+}
+
+void ProjectLauncher::showCreation() {
+    if (!isCreating()) returnPage_=pages_->currentWidget();
+    selectPage(creation_);
+}
+
+void ProjectLauncher::leaveCreation() {
+    selectPage(returnPage_?returnPage_:library_);
+}
+
+bool ProjectLauncher::isCreating() const {
+    return pages_->currentWidget()==creation_;
 }
 
 void ProjectLauncher::addWelcome(QVBoxLayout* layout,QWidget* content,QLabel* version) {
     auto* card=new QFrame(content);
     card->setObjectName("launcherWelcome");
-    card->setMaximumWidth(640);
+    card->setMaximumWidth(810);
     card->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);
     layout->addSpacing(26);
     auto* row=new QHBoxLayout;
@@ -425,9 +717,14 @@ void ProjectLauncher::addWelcome(QVBoxLayout* layout,QWidget* content,QLabel* ve
     row->addStretch(1);
     layout->addLayout(row);
 
-    auto* body=new QVBoxLayout(card);
-    body->setContentsMargins(34,30,34,32);
+    auto* welcome=new QHBoxLayout(card);
+    welcome->setContentsMargins(26,22,18,22);
+    welcome->setSpacing(12);
+    auto* body=new QVBoxLayout;
     body->setSpacing(10);
+    welcome->addLayout(body,5);
+    auto* illustration=new RedmoonBanner(card,true);
+    welcome->addWidget(illustration,2);
     auto* heading=label({},"launcherWelcomeTitle",card);
     auto* detail=label({},"launcherWelcomeDetail",card);
     auto* caption=label({},"launcherLanguageLabel",card);
@@ -472,18 +769,21 @@ void ProjectLauncher::addWelcome(QVBoxLayout* layout,QWidget* content,QLabel* ve
     body->addSpacing(12);
     body->addWidget(next,0,Qt::AlignRight);
 
-    const auto retranslate=[this,heading,detail,caption,next,version] {
+    const auto retranslate=[this,heading,detail,caption,next,version,illustration] {
         heading->setText(tr("Добро пожаловать в C-Novel-Studio!"));
         detail->setText(tr("Спасибо, что скачали движок."));
         caption->setText(tr("Выберите язык интерфейса"));
         next->setText(tr("Продолжить"));
+        illustration->setAccessibleName(tr("Рэдмун-тян"));
         const auto number=QApplication::applicationVersion();
         if (!number.isEmpty()) version->setText(tr("Версия %1").arg(number));
     };
     retranslate();
-    connect(group,&QButtonGroup::idToggled,this,[this,retranslate](int selected,bool checked){
+    connect(group,&QButtonGroup::idToggled,this,[this,retranslate,illustration](int selected,bool checked){
         if (!checked) return;
-        if (onLanguageSelected) onLanguageSelected(studioLanguages[selected].code);
+        const auto code=QString::fromLatin1(studioLanguages[selected].code);
+        if (onLanguageSelected) onLanguageSelected(code);
+        illustration->setLanguageSkin(code);
         retranslate();
     });
     connect(next,&QPushButton::clicked,this,[this,next]{
@@ -496,19 +796,17 @@ void ProjectLauncher::addWelcome(QVBoxLayout* layout,QWidget* content,QLabel* ve
     first->setFocus();
 }
 
-void ProjectLauncher::resizeEvent(QResizeEvent* event) {
-    QWidget::resizeEvent(event);
-    if (columns_) columns_->setDirection(width()<770?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight);
-}
-
 fs::path ProjectLauncher::selection() const {
     const auto* row=projects_->currentItem();
     return row?fs::path(row->data(0,manifestRole).toString().toStdU16String()):fs::path{};
 }
 
 void ProjectLauncher::focusSearch() {
-    search_->setFocus();
-    search_->selectAll();
+    if (pages_->currentWidget()!=library_) return;
+    if (search_->isVisible()) {
+        search_->setFocus();
+        search_->selectAll();
+    } else projectsNav_->setFocus();
 }
 
 void ProjectLauncher::setCatalog(ProjectCatalog catalog) {
@@ -533,11 +831,11 @@ void ProjectLauncher::populate(const fs::path& selected) {
             if (!section) {
                 section=new QTreeWidgetItem(projects_,{name});
                 section->setFlags(Qt::ItemIsEnabled);
+                section->setFirstColumnSpanned(true);
             }
-            auto* row=new QTreeWidgetItem(section,{title});
+            auto* row=new QTreeWidgetItem(section,{title,editedDate(entry)});
             row->setData(0,manifestRole,pathString(entry.manifest));
             row->setData(0,folderRole,folder);
-            row->setData(0,editedRole,editedDate(entry));
             row->setToolTip(0,path);
             if (!first) first=row;
             if (entry.manifest==selected) chosen=row;
@@ -549,11 +847,19 @@ void ProjectLauncher::populate(const fs::path& selected) {
     projects_->setCurrentItem(chosen?chosen:first);
     open_->setEnabled(first!=nullptr);
     projectPanel_->setCurrentIndex(first?0:1);
+    const bool hasProjects=!catalog_.recent.empty() || !catalog_.local.empty();
+    const bool empty=catalogReady_ && !hasProjects;
+    search_->setVisible(hasProjects);
+    projectActions_->setVisible(!empty);
+    emptyActions_->setVisible(empty);
+    emptyIcon_->setVisible(catalogReady_);
+    open_->setVisible(hasProjects);
     if (!first) {
         emptyTitle_->setText(!catalogReady_?tr("Поиск проектов…"):
-                             query.isEmpty()?tr("Пока нет проектов"):tr("Ничего не найдено"));
-        emptyDetail_->setText(!catalogReady_?QString{}:query.isEmpty()?tr("Создайте новый проект или откройте существующий."):
-                                                                   tr("Уточните название или путь к проекту."));
+                             empty?tr("Пока нет проектов"):tr("Ничего не найдено"));
+        emptyDetail_->setText(!catalogReady_?QString{}:
+                             empty?tr("Создайте первый проект или выберите существующий файл .cnproj."):
+                                   tr("Уточните название или путь к проекту."));
     }
 }
 

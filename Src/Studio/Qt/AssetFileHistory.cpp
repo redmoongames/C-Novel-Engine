@@ -53,7 +53,7 @@ void moveExclusive(const fs::path& from,const fs::path& to) {
 #else
     const bool moved=QDir().rename(text(from),text(to));
 #endif
-    if (!moved) throw std::runtime_error("Не удалось переместить "+from.string()+" → "+to.string());
+    if (!moved) throw std::runtime_error("Не удалось переместить: "+from.string()+" → "+to.string());
 }
 
 void moveEntry(const fs::path& from,const fs::path& to) {

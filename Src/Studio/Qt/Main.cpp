@@ -1,4 +1,5 @@
 #include "Studio/Qt/StudioStartup.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/StudioTheme.hpp"
 
 #include <QApplication>
@@ -69,7 +70,7 @@ int main(int argc, char** argv) {
         result=cn::studio::qt::runStudio(application,settings,project,parser.value("scene"));
     } catch (const std::exception& error) {
         if (parser.isSet("project")) std::fprintf(stderr,"C-Novel-Studio: %s\n",error.what());
-        else QMessageBox::critical(nullptr,QObject::tr("C-Novel-Studio"),QString::fromUtf8(error.what()));
+        else QMessageBox::critical(nullptr,QObject::tr("C-Novel-Studio"),cn::studio::qt::studioDiagnostic(error.what()));
     }
     SDL_Quit();
     return result;

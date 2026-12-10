@@ -1,10 +1,10 @@
 # Объявления связывают имена персонажей и картинок с тем, что видит игрок.
 character mira "Мира"
 character nika "Ника"
-image room "Assets/Art/room.png"
-image mira_waiting "Assets/Art/mira.png"
-image nika_waiting "Assets/Art/nika.png"
-image nika_surprised "Assets/Art/nika-surprised.png"
+image room "Assets/Asset-Store/C-Novel/Visual-Novel/Art/room.png"
+image mira_waiting "Assets/Asset-Store/C-Novel/Visual-Novel/Art/mira.png"
+image nika_waiting "Assets/Asset-Store/C-Novel/Visual-Novel/Art/nika.png"
+image nika_surprised "Assets/Asset-Store/C-Novel/Visual-Novel/Art/nika-surprised.png"
 
 # Сцена startup запускает сценарий с этой метки.
 label start:

@@ -68,10 +68,22 @@ def verify(player, project, font, work):
             raise RuntimeError(f"Player exited with {result.returncode} for {inputs}: {result.stderr}")
         return json.loads(state_file.read_text(encoding="utf-8"))
 
-    branch_inputs = ("activate:new-game", "activate:next", "activate:next", "choose:2")
+    open_choice = ("activate:new-game", "activate:next", "activate:next")
+    waiting = run(*open_choice, "key:Escape", "activate:save-game", "activate:slot-2")
+    assert waiting["menu"] == "save" and len(waiting["novelChoices"]) == 2, waiting
+    load_choice = ("activate:load-game", "activate:slot-2")
+    reopened = run(*load_choice)
+    for key in ("scene", "novel", "novelLine", "novelChoices", "novelBackground", "novelSprites"):
+        assert reopened[key] == waiting[key], (key, reopened)
+
+    kept = run(*load_choice, "choose:1", "activate:next", "activate:next")
+    assert kept["scene"] == "ending" and not kept["novel"] and kept["gameVariables"]["light_on"] is True, kept
+    assert kept["novelHistory"][-1]["text"] == "Мы остались у окна, пока не начал падать снег.", kept
+
+    branch_inputs = (*load_choice, "choose:2")
     branch = run(*branch_inputs)
     assert branch["scene"] == "startup" and not branch["map"] and branch["novel"] == "story", branch
-    assert branch["novelText"] == BRANCH_LINE and branch["novelVoicePlaying"], branch
+    assert branch["novelText"] == "Let’s go. You can tell me on the way." and branch["novelVoicePlaying"], branch
     assert branch["gameVariables"]["light_on"] is False, branch
     choices = [entry["text"] for entry in branch["novelHistory"] if entry["choice"]]
     assert choices == [CHOICE], branch
@@ -86,13 +98,13 @@ def verify(player, project, font, work):
     assert resumed["novelVoicePlaying"] and not resumed["menu"], resumed
 
     last = run(*load, "activate:next")
-    assert last["novelText"] == LAST_LINE and not last["novelVoicePlaying"], last
+    assert last["novelText"] == "On the stairs, we heard the rain outside the door ease for the first time that evening." and not last["novelVoicePlaying"], last
     ending = run(*load, "activate:next", "activate:next", "activate:novel-history")
     assert ending["scene"] == "ending" and not ending["novel"] and ending["menu"] == "history", ending
     assert ending["gameVariables"]["light_on"] is False and not ending["novelVoicePlaying"], ending
     assert ending["novelHistory"][:-1] == branch["novelHistory"], ending
     assert ending["novelHistory"][-1]["text"] == LAST_LINE, ending
-    print("Release novel passed: voice, choice history, slot resume, ending")
+    print("Release novel passed: restore open choice, both endings, voice, choice history, branch resume")
 
 
 def main():

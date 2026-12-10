@@ -6,6 +6,7 @@
 #include <QLocale>
 
 #include <algorithm>
+#include <cstring>
 
 namespace cn::studio::qt {
 namespace {
@@ -23,6 +24,16 @@ QJsonObject readCatalog(const QString& language) {
 const StudioLanguage& studioLanguage(const QString& code) {
     const auto found=std::ranges::find_if(studioLanguages,[&](const auto& language){ return code==language.code; });
     return found==studioLanguages.end()?studioLanguages.front():*found;
+}
+
+QString studioDiagnostic(const char* detail) {
+    const auto exact=QCoreApplication::translate("StudioDiagnostics",detail);
+    if (exact!=QString::fromUtf8(detail)) return exact;
+    // Some engine diagnostics append an object ID or file path after the caption.
+    const auto separator=std::strstr(detail,": ");
+    if (!separator) return exact;
+    const QByteArray caption(detail,separator-detail+2);
+    return QCoreApplication::translate("StudioDiagnostics",caption.constData())+QString::fromUtf8(separator+2);
 }
 
 StudioTranslator::StudioTranslator():english_(readCatalog("en")) {}

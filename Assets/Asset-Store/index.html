@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -31,7 +31,7 @@
       <div class="feature">
         <div class="feature-content">
           <p class="eyebrow" data-localize>Коллекция Redmoon Games</p>
-          <h1>Взаперти</h1>
+          <h1 data-localize>Взаперти</h1>
           <p data-localize>Пиксельные фоны, персонажи, мебель и тайлы для вашей следующей истории.</p>
           <button type="button" class="primary" id="collection"><span data-localize>Смотреть коллекцию</span> <span aria-hidden="true">↗</span></button>
         </div>
@@ -74,6 +74,7 @@
             <p class="product-source" id="detail-source"></p>
             <p class="product-price" id="detail-price"></p>
             <button type="button" class="primary" id="detail-action" hidden></button>
+            <button type="button" id="detail-reveal" hidden data-localize>Показать в ассетах</button>
             <p id="detail-status" role="status"></p>
             <dl class="product-facts" id="detail-specs"></dl>
           </aside>

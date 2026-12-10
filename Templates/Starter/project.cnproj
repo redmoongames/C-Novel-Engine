@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "New Project",
   "runtime": "cnovels",
-  "language": "ru",
+  "language": "en",
   "startup": {
     "scene": "startup"
   },

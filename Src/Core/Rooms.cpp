@@ -62,7 +62,7 @@ Json newRoomPlan(int cellSize,int wallHeight,int columns,int rows,int clearanceA
         throw std::runtime_error("Invalid room plan dimensions");
     return {{"schema",1},{"cellSize",cellSize},{"wallHeight",wallHeight},{"clearanceAboveWall",clearanceAboveWall},
         {"columns",columns},{"rows",rows},
-        {"floor",std::vector<std::string>(columns*rows)},{"zones",{{"room",{{"name","Комната"}}}}}};
+        {"floor",std::vector<std::string>(columns*rows)},{"zones",{{"room",{{"name","Room"}}}}}};
 }
 
 RoomPlan readRoomPlan(const Json& data) {

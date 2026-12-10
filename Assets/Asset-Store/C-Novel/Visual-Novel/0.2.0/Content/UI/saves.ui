@@ -1,0 +1,32 @@
+<rml version="2" role="rpg" input="modal">
+  <head>
+    <title>Save Slots</title>
+    <link type="text/rcss" href="menus.rcss" />
+    <style>
+      .slot { display: flex; align-items: stretch; margin-top: 5dp; }
+      .slot-action { flex: 1 1 0; min-width: 0; width: auto; margin: 0; }
+      .slot-delete { flex: 0 0 auto; width: auto; margin: 0 0 0 6dp; }
+      .summary {
+        display: block; margin-top: 2dp; color: #c6d0dc; font-size: 13dp;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+    </style>
+  </head>
+  <body data-model="ui">
+    <div class="panel">
+      <h1 data-if="saving_slots" data-loc="Save Game">Save Game</h1>
+      <h1 data-if="!saving_slots" data-loc="Load Game">Load Game</h1>
+      <div class="slot" data-for="slot : save_slots">
+        <button class="slot-action" data-attr-id="slot.id" data-attr-data-action="slot.action"
+                data-class-selected="slot.selected" data-attrif-disabled="slot.disabled">
+          {{ slot.title }}
+          <span class="summary">{{ slot.text }}</span>
+        </button>
+        <button class="slot-delete" data-if="slot.delete_action != ''" data-attr-id="'delete-' + slot.id"
+                data-attr-data-action="slot.delete_action">{{ 'Delete' | loc }} {{ slot.title }}</button>
+      </div>
+      <p class="notice" data-if="menu_notice != ''">{{ menu_notice }}</p>
+      <button id="menu-back" class="back" data-action="menu.back" data-loc="Back">Back</button>
+    </div>
+  </body>
+</rml>

@@ -4,6 +4,7 @@
 #include "Studio/PlaytestSnapshot.hpp"
 #include "Studio/ProjectEditSession.hpp"
 #include "UI/ResponsiveUi.hpp"
+#include "Core/Prefab.hpp"
 
 #include "World/Map2D.hpp"
 
@@ -28,6 +29,7 @@ class QListView;
 class QPushButton;
 class QScrollArea;
 class QSpinBox;
+class QSettings;
 class QStackedWidget;
 class QToolBar;
 class QTabWidget;
@@ -52,16 +54,19 @@ enum class HierarchyCommand;
 class AssetEditor;
 class AssetFileHistory;
 class AssetStorePanel;
+class BuildPanel;
 class AssetTree;
 class Workspace;
 class TileAtlasModel;
 class RoomPanel;
+enum class ProjectTemplate;
 
 class StudioWindow final : public QMainWindow {
 public:
     explicit StudioWindow(fs::path projectsRoot={});
     ~StudioWindow() override;
     void openProject(const fs::path& path, std::string scene = {});
+    void configureQuickStart(bool firstLaunch,QSettings& settings);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -73,18 +78,20 @@ private:
     MapTool visualTool() const;
     void chooseProject();
     void editProjectAudio();
+    void editProjectSteam();
+    void editProjectAchievements();
+    void saveProjectSettings(const fs::path& path,const Json& original,Json data);
     void loadProjectList();
     void loadProject(Project project,std::string scene);
     bool leaveProject();
+    bool canLeaveProject();
     void unloadProject();
     void closeProject();
-    void showProjectCreation();
-    void createProject(const fs::path& directory,const std::string& name,const fs::path& folder);
-    void openTutorial(const std::string& name,const std::string& resource);
+    void showProjectCreation(ProjectTemplate source);
+    void createProject(const fs::path& directory,const std::string& name,const fs::path& folder,ProjectTemplate source);
     fs::path projectsDirectory() const;
     void recentProjects();
     void editSettings();
-    void buildProject();
     void writeDraft();
     void clearDraft(const std::string& id);
     void pollAgent();
@@ -113,6 +120,7 @@ private:
     void paintRoomPlan(MapCanvas* canvas,const std::vector<RoomCell>& cells,Qt::KeyboardModifiers modifiers,
                        bool eraseSelection=false);
     void refreshSceneUi(SceneTab& entry,bool refreshPreview=false);
+    UiState novelCanvasPreview(const Json& scene,const Json& novel) const;
     AssetEditor* editingAsset() const;
     std::vector<std::string> tabsClosingWithUiAssets(const std::vector<std::string>& tabs) const;
     void activateTab(const std::string& tab);
@@ -185,7 +193,9 @@ private:
     void addTopDownMechanic();
     void addCanvas();
     void addTileMap(std::string target);
-    void addVisualNovel();
+    void addVisualNovel(const NovelScreenPrefab& screen={},bool fromPackage=false);
+    void useNovelMenuPrefab(const fs::path& file);
+    void createNovelFromPackage();
     void populateHierarchyAddMenu(QMenu& menu,const std::string& id,const QString& element={});
     bool canInitializeRoomPlan() const;
     void addRoomRoot(const std::string& suppliedKit={},bool inVisualEditor=false);
@@ -295,6 +305,7 @@ private:
     QPushButton* assetsHome_;
     QPushButton* addHierarchy_;
     AssetStorePanel* assetStore_;
+    BuildPanel* buildPanel_;
     QPlainTextEdit* console_;
     InspectorPanel* inspector_;
     QStackedWidget* inspectorDock_;
@@ -342,7 +353,6 @@ private:
     Json lastAgentState_;
     std::set<std::string> reportedMissingFiles_;
     QMenu* recent_;
-    QProcess builder_;
     HierarchyPanel* rpgHierarchy_;
     QMenu* scenes_;
     QAction *save_, *undo_, *redo_, *play_, *stop_, *pause_, *playProject_, *closeTab_, *saveAll_;

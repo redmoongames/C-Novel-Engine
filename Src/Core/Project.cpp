@@ -5,6 +5,8 @@
 #include "Core/Crafting.hpp"
 #include "Core/QuestBook.hpp"
 #include "Core/Project.hpp"
+#include "Core/AssetPackage.hpp"
+#include "Core/NovelView.hpp"
 #include "Core/GameScreen.hpp"
 #include "Core/SceneAsset.hpp"
 #include "Core/Gameplay.hpp"
@@ -49,6 +51,19 @@ std::string nonce() {
     return std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
 }
 
+std::string newPackageName(std::string_view title) {
+    std::string package;
+    for (const auto letter : title) {
+        if (letter>='A' && letter<='Z') package+=static_cast<char>(letter-'A'+'a');
+        else if ((letter>='a' && letter<='z') || (letter>='0' && letter<='9')) package+=letter;
+        else if (!package.empty() && package.back()!='-') package+='-';
+        if (package.size()>=48) break;
+    }
+    if (!package.empty() && package.back()=='-') package.pop_back();
+    if (package.empty()) package="game";
+    return package+"-"+nonce();
+}
+
 template <class NodeArray>
 auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
     if (!nodes.is_array()) return nullptr;
@@ -62,7 +77,7 @@ auto findIn(NodeArray& nodes, std::string_view id) -> decltype(&nodes.front()) {
 
 void validateCanvasTarget(const Project& project,const Json& roots,const std::string& id,const GameScreen* screen) {
     const auto* target=findNode(roots,id);
-    if (!target || sceneObjectType(*target)!="Interface" || !target->value("enabled",true))
+    if (!target || sceneObjectType(*target)!="Interface" || target->contains("novelView") || !target->value("enabled",true))
         throw std::runtime_error("Unavailable scene Canvas "+id);
     const auto file=project.asset(target->at("asset"));
     if (file.extension()!=".ui" || uiDocument(file,UiRole::Rpg).version!=2)
@@ -167,8 +182,14 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
             if (document.version!=2) throw std::runtime_error(id+" requires a version 2 .ui asset for Canvas settings");
             applyCanvasSettings(document,canvas);
         }
+        if (node.contains("novelView")) {
+            readNovelView(project,node);
+            textNovelView(project.asset(node.at("asset")));
+        }
         bool textNovel=false;
         if (type=="VisualNovel") {
+            if (node.value("packageComponent",std::string{})==visualNovelPackage.component)
+                requireAssetComponent(project,visualNovelPackage);
             const auto mode=novelMode(node.value("mode",std::string{"modal"}));
             const auto asset=node.value("asset",std::string{});
             if (!asset.empty()) {
@@ -772,7 +793,7 @@ int tileLayerOrder(const Json& settings) {
     const auto order=settings.find("orderInLayers");
     if (order==settings.end()) return settings.value("foreground",false)?1:0;
     if (!order->is_number_integer() || order->get<double>() < -maxTileLayerOrder || order->get<double>() > maxTileLayerOrder)
-        throw std::runtime_error("Order In Layers должен быть целым числом от -100000 до 100000");
+        throw std::runtime_error("Order In Layers must be an integer from -100000 to 100000");
     return order->get<int>();
 }
 
@@ -861,6 +882,11 @@ bool Project::validFolderName(const fs::path& folder) {
 
 Project Project::create(const fs::path& directory,const std::string& name,const fs::path& folder,const fs::path& starter,
                         bool currentSceneFormat) {
+    return create(directory,name,folder,starter,CreationOptions{.currentSceneFormat=currentSceneFormat});
+}
+
+Project Project::create(const fs::path& directory,const std::string& name,const fs::path& folder,const fs::path& starter,
+                        CreationOptions options) {
     if (name.find_first_not_of(" \t\r\n")==std::string::npos || name.find_first_of("\r\n\t")!=std::string::npos)
         throw std::runtime_error("Enter a project name on one line");
     if (!validFolderName(folder)) throw std::runtime_error("Enter a valid project folder name");
@@ -876,9 +902,10 @@ Project Project::create(const fs::path& directory,const std::string& name,const 
         const auto manifest = staging / "project.cnproj";
         auto config = readJson(manifest);
         config["name"] = name;
+        if (!options.inheritPackageName && config.contains("packageName")) config["packageName"]=newPackageName(name);
         writeJson(manifest, config);
         auto project=open(manifest);
-        if (currentSceneFormat) for (const auto& [id,location]:config.at("scenes").items()) {
+        if (options.currentSceneFormat) for (const auto& [id,location]:config.at("scenes").items()) {
             const auto path=project.scenePath(id);
             writeJson(path,upgradeSceneAsset(readJson(path)));
         }
@@ -1081,6 +1108,7 @@ Json Project::validate() const {
                           {"field","modules"},{"message",error.what()}});
     }
     try {
+        if (steamAppId(data)) (void)steamAchievementBindings(data);
         readAudioBusGains(data);
         readMusicDucking(data);
         const auto& startup = data.at("startup");

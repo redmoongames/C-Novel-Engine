@@ -1,6 +1,6 @@
 <rml version="2" role="rpg" input="modal" focus="history-back">
   <head>
-    <title>История реплик</title>
+    <title>Dialogue History</title>
     <link type="text/rcss" href="menus.rcss" />
     <style>
       .panel { max-width: 620dp; }
@@ -12,15 +12,15 @@
   </head>
   <body data-model="ui">
     <div class="panel">
-      <h1>История реплик</h1>
+      <h1 data-loc="Dialogue History">Dialogue History</h1>
       <div class="history" data-style-font-size="text_size + '%'">
-        <p data-if="novel_history.size == 0">История пока пуста.</p>
+        <p data-if="novel_history.size == 0" data-loc="No dialogue yet.">No dialogue yet.</p>
         <div class="entry" data-for="reply : novel_history">
           <div class="speaker" data-if="reply.speaker != ''">{{ reply.speaker }}</div>
           <div class="reply">{{ reply.text }}</div>
         </div>
       </div>
-      <button id="history-back" class="back" data-action="menu.back">Назад</button>
+      <button id="history-back" class="back" data-action="menu.back" data-loc="Back">Back</button>
     </div>
   </body>
 </rml>

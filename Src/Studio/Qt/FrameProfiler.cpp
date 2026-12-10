@@ -1,4 +1,5 @@
 #include "Studio/Qt/FrameProfiler.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Core/FrameProfile.hpp"
 #include "Studio/Qt/GameView.hpp"
 
@@ -195,7 +196,7 @@ void FrameProfiler::record() {
         status_->setText(tr("Записываются кадры Game View…"));
     } catch (const std::exception& error) {
         complete();
-        status_->setText(QString::fromUtf8(error.what()));
+        status_->setText(studioDiagnostic(error.what()));
     }
 }
 
@@ -221,7 +222,7 @@ void FrameProfiler::poll() {
         view_.finishProfile(&capture);
         showCapture(std::move(capture));
     } catch (const std::exception& failure) {
-        status_->setText(QString::fromUtf8(failure.what()));
+        status_->setText(studioDiagnostic(failure.what()));
     }
     fs::remove(result_,error);
     complete();
@@ -309,7 +310,7 @@ void FrameProfiler::openCapture() {
     const auto path=QFileDialog::getOpenFileName(this,tr("Открыть запись кадров"),{},tr("Записи кадров (*.json)"));
     if (path.isEmpty()) return;
     try { showCapture(readJson(fs::path(path.toStdU16String()))); }
-    catch (const std::exception& error) { status_->setText(QString::fromUtf8(error.what())); }
+    catch (const std::exception& error) { status_->setText(studioDiagnostic(error.what())); }
 }
 
 void FrameProfiler::saveCapture() {
@@ -317,7 +318,7 @@ void FrameProfiler::saveCapture() {
                                                 tr("Записи кадров (*.json)"));
     if (path.isEmpty()) return;
     try { writeJson(fs::path(path.toStdU16String()),capture_); }
-    catch (const std::exception& error) { status_->setText(QString::fromUtf8(error.what())); }
+    catch (const std::exception& error) { status_->setText(studioDiagnostic(error.what())); }
 }
 
 }

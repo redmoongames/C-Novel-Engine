@@ -33,6 +33,7 @@ public:
     std::pair<std::string,QString> selectedElement() const;
     void setSelection(const std::vector<std::string>& ids,bool reveal=false);
     QPushButton* addButton(const QString& label);
+    void focusObjects();
     void focusSearch();
     using FileWarnings=std::map<std::string,std::vector<std::string>,std::less<>>;
     void setFileWarnings(FileWarnings warnings);

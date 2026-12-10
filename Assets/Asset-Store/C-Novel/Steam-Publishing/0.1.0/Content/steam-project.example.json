@@ -1,0 +1,8 @@
+{
+  "packageName": "my-novel",
+  "steam": {
+    "appId": 1234560,
+    "depots": {"windows": 1234561, "macos": 1234562, "linux": 1234563},
+    "achievements": {"ending.first": "ACH_FIRST_ENDING"}
+  }
+}

@@ -1,4 +1,5 @@
 #include "Studio/Qt/MapCanvas.hpp"
+#include "Studio/Qt/StudioTranslator.hpp"
 #include "Studio/Qt/GizmoIcon.hpp"
 
 #include <QApplication>
@@ -334,7 +335,7 @@ void MapCanvas::paintEvent(QPaintEvent*) {
         drawLightMarkers(painter);
         drawGizmos(painter);
     } catch (const std::exception& error) {
-        painter.drawText(rect(),Qt::AlignCenter,QString::fromUtf8(error.what()));
+        painter.drawText(rect(),Qt::AlignCenter,studioDiagnostic(error.what()));
     }
     drawSceneOrigin(painter);
 }

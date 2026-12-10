@@ -215,6 +215,42 @@ void projectCommitWorkflow(const fs::path& starter) {
             "Startup must finish the group, keep a newer draft, and make replay idempotent");
 }
 
+void packageCommitWorkflow(const fs::path& starter) {
+    QTemporaryDir directory;
+    require(directory.isValid(),"Temporary package update project must be available");
+    const auto project=Project::create(fs::path(directory.path().toStdU16String()),"Package Update Journal",starter);
+    const auto metadata=project.asset("Assets/Asset-Store/Test/Package/package.json");
+    const auto asset=metadata.parent_path()/"z-image.png";
+    cn::writeText(metadata,R"({"version":"0.1.0"})");
+    cn::studio::ProjectSavePlan update;
+    update.revisions.emplace(metadata,cn::readText(metadata));
+    update.writes.emplace(metadata,R"({"version":"0.2.0"})");
+    update.writes.emplace(asset,originalBytes);
+    update.newFiles.insert(asset);
+    update.publishLast=metadata;
+    cn::studio::stageProjectSave(project,update);
+    cn::writeText(asset,"Author file");
+    bool rejected=false;
+    try { cn::studio::replayProjectSaveJournal(project); }
+    catch (const std::exception&) { rejected=true; }
+    require(rejected && cn::readText(asset)=="Author file" && cn::readJson(metadata).at("version")=="0.1.0",
+            "Recovery must preserve files created after staging an update");
+    fs::remove(asset);
+    bool interruptedWrite=false;
+    try {
+        cn::studio::replayProjectSaveJournal(project,[&](const fs::path& path,std::string_view contents){
+            require(path==asset,"The version must be published after the binary additions");
+            cn::writeDurableText(path,contents);
+            throw std::runtime_error("Simulated interruption");
+        });
+    } catch (const std::exception&) { interruptedWrite=true; }
+    require(interruptedWrite && cn::readText(asset)==originalBytes && cn::readJson(metadata).at("version")=="0.1.0",
+            "An interruption must leave the preceding package version visible");
+    require(cn::studio::replayProjectSaveJournal(project) && cn::readText(asset)==originalBytes &&
+            cn::readJson(metadata).at("version")=="0.2.0" && !cn::studio::replayProjectSaveJournal(project),
+            "Retry must resume the update without replacing the added binary");
+}
+
 }
 
 int main(int argc,char** argv) {
@@ -226,6 +262,7 @@ int main(int argc,char** argv) {
         cn::studio::qt::applyStudioTheme(app);
         recoveryWorkflow(argv[1]);
         projectCommitWorkflow(argv[1]);
+        packageCommitWorkflow(argv[1]);
         SDL_Quit();
         return 0;
     } catch (const std::exception& error) {

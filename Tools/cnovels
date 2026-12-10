@@ -2,6 +2,7 @@
 """Build a game project or interact with C-Novel-Studio."""
 import argparse
 from base64 import b32encode
+from contextlib import contextmanager
 import hashlib
 from functools import cache
 import json
@@ -14,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -766,6 +768,8 @@ def bundled_player():
     player = kit / "MacOS" / "cnovels_player"
     if NATIVE == "macos" and player.is_file() and (kit / "Frameworks").is_dir():
         return player
+    if NATIVE in {"windows", "linux"} and (ENGINE/"PlayerKit/kit.json").is_file():
+        return desktop_player_kit(ENGINE/"PlayerKit", NATIVE, native_arch())[0]
     return None
 
 
@@ -782,7 +786,7 @@ def preparation_tool(explicit=None):
     if installed.is_file():
         return installed
     if bundled_player() is not None:
-        installed = ENGINE.parent / "MacOS" / name
+        installed = ENGINE.parent / "MacOS" / name if NATIVE == "macos" else ENGINE.parent / name
         if not installed.is_file():
             raise ValueError(f"Cannot find the bundled project preparation tool: {installed}")
         return installed
@@ -990,10 +994,10 @@ def package_ui_fonts(resources):
     copy_tree(fonts/"UI", resources/"Fonts/UI")
 
 
-def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False):
+def configure(build_dir, config, log, *, locked_project="", entry="", arch="", studio_enabled=False, steam_sdk=""):
     args = ["cmake","-S",ENGINE,"-B",build_dir,"-G","Ninja",f"-DCMAKE_BUILD_TYPE={config}",
             f"-DCNE_LOCKED_PROJECT={locked_project}",f"-DCNE_ENTRY={entry}",
-            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}"]
+            f"-DCNE_STUDIO={'ON' if studio_enabled else 'OFF'}",f"-DCNE_STEAM_SDK={steam_sdk}"]
     if arch and NATIVE == "macos":
         args += [f"-DCMAKE_OSX_ARCHITECTURES={arch}"]
     run(args,log)
@@ -1107,30 +1111,194 @@ def macos_bundle_identifier(package_name):
     return f"com.cnovels.export.{token}"
 
 
+def native_arch():
+    machine = platform.machine().lower()
+    return {"amd64": "x86_64", "aarch64": "arm64", "i386": "x86", "i686": "x86", "armv7l": "arm"}.get(machine, machine)
+
+
+def desktop_binary_arch(binary, target):
+    with binary.open("rb") as stream:
+        header = stream.read(64)
+        if target == "windows" and header.startswith(b"MZ") and len(header) == 64:
+            stream.seek(int.from_bytes(header[60:64], "little"))
+            pe = stream.read(6)
+            if pe.startswith(b"PE\0\0"):
+                return {0x14c: "x86", 0x8664: "x86_64", 0xaa64: "arm64"}.get(int.from_bytes(pe[4:6], "little"))
+        if target == "linux" and header.startswith(b"\x7fELF") and len(header) >= 20 and header[5] in {1, 2}:
+            machine = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
+            return {3: "x86", 40: "arm", 62: "x86_64", 183: "arm64", 243: "riscv64"}.get(machine)
+    return None
+
+
+def desktop_player_kit(directory, target, arch=None):
+    info = read(directory/"kit.json")
+    if target not in {"windows", "linux"} or info.get("platform") != target:
+        raise ValueError(f"Expected a {target} Player kit")
+    if info.get("schema") != 1 or info.get("engineVersion") != STUDIO_VERSION:
+        raise ValueError(f"Use a Player kit for C-Novel {STUDIO_VERSION}")
+    architecture = info.get("architecture")
+    if not isinstance(architecture, str) or not re.fullmatch(r"[a-z0-9_]+", architecture) or (arch and arch != architecture):
+        raise ValueError(f"Player kit architecture does not match: {architecture}")
+    binary = directory/("cnovels_player.exe" if target == "windows" else "cnovels_player")
+    if not binary.is_file():
+        raise ValueError(f"Player kit is missing {binary.name}")
+    if desktop_binary_arch(binary, target) != architecture:
+        raise ValueError("The Player executable does not match the kit platform and architecture")
+    if not (directory/"RmlUi-LICENSE.txt").is_file():
+        raise ValueError("Player kit is missing RmlUi-LICENSE.txt")
+    return binary, architecture
+
+
+def linux_player_libraries(binary):
+    lines = subprocess.check_output(["ldd", binary], text=True).splitlines()
+    system = ("libc.so.", "libm.so.", "libdl.so.", "librt.so.", "libpthread.so.", "libresolv.so.",
+              "libgcc_s.so.", "libstdc++.so.", "ld-linux", "libGL.so.", "libGLX.so.", "libEGL.so.",
+              "libGLdispatch.so.", "libsteam_api.so")
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == "=>" and not fields[0].startswith(system):
+            library = Path(fields[2])
+            if not library.is_absolute() or not library.is_file():
+                raise ValueError(f"Player dependency is missing: {fields[0]}")
+            yield fields[0], library
+
+
+def make_player_kit(args):
+    if NATIVE not in {"windows", "linux"}:
+        raise ValueError("Create a desktop Player kit on Windows or Linux")
+    binary = args.player.resolve()
+    architecture = desktop_binary_arch(binary, NATIVE)
+    if architecture != native_arch():
+        raise ValueError("Use a Release Player compiled for this operating system and CPU")
+    output = args.output.resolve()
+    if output.exists():
+        raise ValueError(f"Choose a new directory for the kit: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cn-kit-", dir=output.parent) as folder:
+        staging = Path(folder)/"kit"
+        staging.mkdir()
+        player = staging/("cnovels_player.exe" if NATIVE == "windows" else "cnovels_player")
+        shutil.copy2(binary, player)
+        shutil.copy2(args.license, staging/"RmlUi-LICENSE.txt")
+        if NATIVE == "windows":
+            libraries = args.libraries or binary.parent
+            if not libraries.is_dir():
+                raise ValueError(f"Cannot find Windows runtime DLL directory: {libraries}")
+            for library in libraries.glob("*.dll"):
+                if library.name.lower() not in {"steam_api.dll", "steam_api64.dll"}:
+                    shutil.copy2(library, staging/library.name)
+            symbols = binary.with_suffix(".pdb")
+            if symbols.is_file():
+                shutil.copy2(symbols, staging/player.with_suffix(".pdb").name)
+            launcher = player
+        else:
+            for name, library in linux_player_libraries(binary):
+                shutil.copy2(library, staging/name)
+            launcher = linux_launcher(staging, player)
+        # Validate the reusable Player and its packaged dependencies before distributing the kit.
+        package_ui_fonts(staging/"Resources")
+        with tempfile.TemporaryDirectory(prefix="cn-kit-smoke-") as work:
+            env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software", SDL_AUDIODRIVER="dummy")
+            env.pop("LD_LIBRARY_PATH", None)
+            starter = (ENGINE/"Templates/Starter").resolve()
+            log = Path(folder)/"smoke.log"
+            try:
+                run([launcher, "--project", starter, "--font", ENGINE/"Assets/Fonts/Montserrat-Regular.ttf",
+                     "--frames", "2", "--expect-scene", "startup"], env=env, cwd=work, timeout=30, log=log)
+            except subprocess.SubprocessError as error:
+                raise ValueError(log.read_text(encoding="utf-8", errors="replace")) from error
+        shutil.rmtree(staging/"Resources")
+        write(staging/"kit.json", {"schema": 1, "engineVersion": STUDIO_VERSION,
+                                  "platform": NATIVE, "architecture": architecture})
+        staging.rename(output)
+    return {"ok": True, "kit": str(output), "platform": NATIVE, "architecture": architecture}
+
+
+def linux_launcher(directory, player):
+    if not any(directory.glob("*.so*")):
+        return player
+    launcher = directory/("launch-game" if player.name == "run" else "run")
+    with launcher.open("w", encoding="utf-8", newline="\n") as script:
+        script.write('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\n'
+                     'export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+                     'exec "./'+player.name+'" "$@"\n')
+    launcher.chmod(0o755)
+    return launcher
+
+
+@contextmanager
+def project_build_lock(root):
+    lock = root/".cnovels"/"build.lock"
+    lock.parent.mkdir(exist_ok=True)
+    with lock.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if NATIVE == "windows":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ValueError("A build is already running for this project") from error
+        yield
+
+
 def build_project(args):
     project_file = project_file_path(args.project).resolve()
     root, manifest = project(project_file)
+    with project_build_lock(root):
+        return export_project(args, project_file, root, manifest)
+
+
+def export_project(args, project_file, root, manifest):
     locked = manifest.get("runtime") == "locked"
     startup = manifest["startup"]
     managed = not locked and "source" not in startup
+    target_platform = args.platform
+    default_arch = native_arch()
+    kit = args.player_kit.expanduser().resolve() if args.player_kit else None
     installed = bundled_player()
-    if installed is not None and (not managed or args.config != "Release" or args.build_dir):
-        raise ValueError("The Studio exporter supports standard projects in Release. Use Tools/cnovels from the engine checkout for native builds or custom build profiles.")
+    if kit:
+        player, arch = desktop_player_kit(kit, target_platform, args.arch)
+    else:
+        if target_platform != NATIVE:
+            raise ValueError(f"Build on {target_platform} or select a {target_platform} Player kit for Windows or Linux")
+        arch = args.arch or default_arch
+        if arch != default_arch:
+            raise ValueError(f"The native toolchain builds {default_arch}. Select a matching Windows or Linux Player kit for another architecture.")
+        player = installed
+        if installed is not None and NATIVE != "macos":
+            kit = ENGINE/"PlayerKit"
+    can_run = target_platform == NATIVE and arch == default_arch
+    steam_sdk = args.steam_sdk.expanduser().resolve() if args.steam_sdk else ""
+    steam_app = None
+    if steam_sdk:
+        steam_app, _ = steam_tooling().release_settings(root,manifest)
+        if player is not None or not managed or args.config != "Release":
+            raise ValueError("Build with the Steamworks SDK from the engine checkout using a standard Release project")
+        if not (steam_sdk/"public/steam/steam_api.h").is_file():
+            raise ValueError(f"Steamworks SDK is missing public/steam/steam_api.h: {steam_sdk}")
+    if player is not None and (not managed or args.config != "Release" or args.build_dir):
+        raise ValueError("A prebuilt Player exports standard projects in Release. Build from the engine checkout on the target platform for Debug or a custom native entry point.")
+    if args.startup_scene and (not managed or args.startup_scene not in manifest["scenes"]):
+        raise ValueError("Select a startup scene from the standard project's scene list")
+    if args.bundle_id and (target_platform != "macos" or not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", args.bundle_id)):
+        raise ValueError("A macOS bundle identifier must be in reverse-DNS form, for example com.example.game")
+    if args.windows_symbols and target_platform != "windows":
+        raise ValueError("Debug symbols in PDB format are available for Windows only")
     if not managed:
         issues = validate(root, manifest)
         if issues:
             return {"ok":False,"issues":issues}
-    if args.platform != NATIVE:
-        raise ValueError(f"{args.platform} must be built on a {args.platform} machine. Use this same command on its runner.")
     if locked and not (root/"CMakeLists.txt").is_file():
         raise ValueError("The compatibility project must include its CMakeLists.txt")
-    default_arch = platform.machine().lower().replace("amd64","x86_64")
-    arch = args.arch or default_arch
-    if arch != default_arch:
-        raise ValueError(f"This profile uses the installed native toolchain ({default_arch}). Configure architecture-specific dependencies first.")
-    build_dir = Path(args.build_dir).resolve() if args.build_dir else root/"Output"/"Build"/f"CNE-{args.platform}-{arch}-{args.config}"
-    out = Path(args.output).resolve() if args.output else root/"Output"/"Dist"/args.platform
-    out.mkdir(parents=True,exist_ok=True)
+    profile = "Steam" if steam_sdk else "CNE"
+    build_dir = Path(args.build_dir).resolve() if args.build_dir else root/"Output"/"Build"/f"{profile}-{args.platform}-{arch}-{args.config}"
+    dist = root/"Output"/"Dist"
+    out = Path(args.output).expanduser().resolve() if args.output else (dist/"Steam" if steam_sdk else dist)/args.platform
+    if any(out.is_relative_to((root/location).resolve()) for location in ("Assets", ".cnovels")):
+        raise ValueError("Choose a build output directory outside Assets and .cnovels")
     state = root/".cnovels"/"build.json"
     log = root/".cnovels"/"build.log"
     log.parent.mkdir(exist_ok=True)
@@ -1140,8 +1308,9 @@ def build_project(args):
     version = args.version or "0.1.0"
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",version):
         raise ValueError("Version must have the form major.minor.patch")
+    out.mkdir(parents=True,exist_ok=True)
     target = "locked" if locked else "cnovels_player"
-    suffix = ".exe" if NATIVE == "windows" else ""
+    suffix = ".exe" if target_platform == "windows" else ""
     editor_artifact = None
     smoke = None
     inputs = {}
@@ -1153,15 +1322,15 @@ def build_project(args):
         status("failed", issues=issues)
         return {"ok":False, "issues":issues, "log":str(log)}
     try:
-        if installed is None:
+        if player is None:
             status("configure")
             entry = within(root,startup["source"]) if not locked and "source" in startup else ""
-            configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch)
+            configure(build_dir,args.config,log,locked_project=root if locked else "",entry=entry,arch=arch,steam_sdk=steam_sdk)
         with tempfile.TemporaryDirectory(prefix="cn-project-") as input_folder:
             snapshot = None
             if managed:
                 status("prepare")
-                if installed is None:
+                if player is None:
                     run(["cmake","--build",build_dir,"--target","cnovels_prepare","-j",str(args.jobs)],log)
                     native_tool = build_dir/"Bin"/("cnovels_prepare"+suffix)
                 else:
@@ -1172,6 +1341,9 @@ def build_project(args):
                     return reject(issues)
                 snapshot = Path(input_folder).resolve()/"project"
                 stage_managed_project(project_file, root, manifest, dependencies, snapshot)
+                if args.startup_scene:
+                    manifest = {**manifest, "startup": {**startup, "scene": args.startup_scene}}
+                    write(snapshot/"project.cnproj", manifest)
                 issues = validate_for_tools(snapshot/"project.cnproj", snapshot, manifest, native_tool=native_tool)
                 if issues:
                     return reject(issues)
@@ -1179,15 +1351,15 @@ def build_project(args):
                 input_path = root/".cnovels"/"build-inputs.json"
                 write(input_path, input_manifest)
                 inputs = {"inputRevision":input_manifest["revision"], "inputManifest":str(input_path)}
-            if installed is None:
+            if player is None:
                 status("compile")
                 targets = [target, "locked_tile_editor"] if locked and NATIVE == "macos" else [target]
                 run(["cmake","--build",build_dir,"--target",*targets,"-j",str(args.jobs)],log)
             status("package")
-            binary = installed if installed is not None else build_dir/"Bin"/(target+suffix)
+            binary = player if player is not None else build_dir/"Bin"/(target+suffix)
             with tempfile.TemporaryDirectory(prefix=".cn-package-",dir=out) as folder:
                 staging = Path(folder)
-                macos = NATIVE == "macos"
+                macos = target_platform == "macos"
                 staged_game = staging/(name+".app" if macos else name)
                 resources = staged_game/"Contents"/"Resources" if macos else staged_game
                 if macos:
@@ -1202,23 +1374,28 @@ def build_project(args):
                     resources.mkdir()
                     shutil.copy2(project_file,resources/"project.cnproj")
                     copy_tree(root/"Assets",resources/"Assets")
+                if steam_sdk:
+                    steam = steam_tooling()
+                    staged_app, _ = steam.release_settings(resources,read(resources/"project.cnproj"))
+                    if staged_app != steam_app:
+                        raise ValueError("Steam App ID changed during export. Retry the build.")
+                    write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch))
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
                 if not locked:
                     if not (resources/"Assets/Fonts/Montserrat-Regular.ttf").is_file():
                         package_legacy_font(resources/"Assets/Fonts")
                     package_ui_fonts(resources if macos else resources/"Resources")
-                    licenses = ENGINE if installed is not None else build_dir
+                    licenses = kit if kit else ENGINE if installed is not None else build_dir
                     shutil.copy2(licenses/"RmlUi-LICENSE.txt",resources/"RmlUi-LICENSE.txt")
-                    if macos:
-                        lua_license = ENGINE/("Lua-LICENSE.txt" if installed is not None else "Third-Party/Lua/LICENSE.txt")
-                        shutil.copy2(lua_license,resources/"Lua-LICENSE.txt")
+                    lua_license = ENGINE/("Lua-LICENSE.txt" if installed is not None else "Third-Party/Lua/LICENSE.txt")
+                    shutil.copy2(lua_license,resources/"Lua-LICENSE.txt")
                 launcher = executable
                 if macos:
                     for license in root.glob("LICENSE*"):
                         shutil.copy2(license,resources/license.name)
                     info = {"CFBundleExecutable":executable.name,"CFBundleName":manifest["name"],"CFBundleDisplayName":manifest["name"],
-                        "CFBundleIdentifier":macos_bundle_identifier(package_name),
+                        "CFBundleIdentifier":args.bundle_id or macos_bundle_identifier(package_name),
                         "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":version,"NSHighResolutionCapable":True}
                     icon = root/"Packaging"/"MacOS"/"locked.icns"
                     if icon.exists():
@@ -1227,25 +1404,35 @@ def build_project(args):
                     (staged_game/"Contents"/"Info.plist").write_bytes(plistlib.dumps(info))
                     if installed is None:
                         mac_libraries(staged_game,[(binary,executable)],log)
+                        if steam_sdk and not (staged_game/"Contents"/"Frameworks"/"libsteam_api.dylib").is_file():
+                            raise ValueError("The macOS game bundle is missing the Steamworks library")
                     else:
                         copy_tree(installed.parent.parent/"Frameworks", staged_game/"Contents"/"Frameworks")
                         sign_mac_bundle(staged_game, log)
-                elif NATIVE == "windows":
-                    for library in build_dir.glob("**/*.dll"):
-                        shutil.copy2(library,staged_game/library.name)
+                elif target_platform == "windows":
+                    libraries = kit.glob("*.dll") if kit else build_dir.glob("**/*.dll")
+                    for library in libraries:
+                        if not managed or library.name.lower() not in {"steam_api.dll", "steam_api64.dll"}:
+                            shutil.copy2(library,staged_game/library.name)
+                    if steam_sdk:
+                        shutil.copy2(binary.with_name("steam_api64.dll"),staged_game/"steam_api64.dll")
+                    if args.windows_symbols:
+                        symbols = binary.with_suffix(".pdb")
+                        if not symbols.is_file():
+                            raise ValueError("This Player has no PDB file. Use a Debug build or a Player kit with symbols.")
+                        shutil.copy2(symbols, executable.with_suffix(".pdb"))
                 else:
-                    for line in subprocess.check_output(["ldd",binary],text=True).splitlines():
-                        fields=line.split()
-                        if len(fields)>2 and fields[1]=="=>" and fields[0].startswith(("libSDL","libfreetype","libharfbuzz")):
-                            lib=Path(fields[2])
-                            if lib.is_file(): shutil.copy2(lib,staged_game/lib.name)
-                    if any(staged_game.glob("*.so*")):
-                        launcher = staged_game/"run"
-                        launcher.write_text('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\nexport LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\nexec "./'+name+'" "$@"\n',encoding="utf-8")
-                        launcher.chmod(0o755)
-                if managed:
+                    libraries = ((path.name, path) for path in kit.glob("*.so*")) if kit else linux_player_libraries(binary)
+                    for library_name, library in libraries:
+                        shutil.copy2(library, staged_game/library_name)
+                    if steam_sdk:
+                        shutil.copy2(binary.with_name("libsteam_api.so"),staged_game/"libsteam_api.so")
+                    launcher = linux_launcher(staged_game, executable)
+                if managed and can_run:
                     status("smoke")
                     smoke = smoke_staged_player(launcher, staging, manifest, log)
+                elif managed:
+                    smoke = {"status": "skipped", "reason": "target-runtime", "startupScene": manifest["startup"]["scene"]}
                 extras = []
                 if macos:
                     package = staging/f"{name}-{version}-macOS-{arch}.zip"
@@ -1259,14 +1446,27 @@ def build_project(args):
                         mac_libraries(map_editor,[(source_editor/entry_path,map_editor/entry_path)],log)
                         editor_artifact = out/map_editor_name
                         extras.append((map_editor,editor_artifact))
+                elif target_platform == "windows":
+                    package = Path(shutil.make_archive(str(staging/f"{name}-{version}-windows-{arch}"), "zip", staging, name))
                 else:
-                    package = Path(shutil.make_archive(str(staging/f"{name}-{version}-{NATIVE}-{arch}"),
-                                                       "zip" if NATIVE=="windows" else "gztar",staging,name))
+                    compression = args.linux_archive
+                    package = staging/f"{name}-{version}-linux-{arch}.tar.{compression}"
+                    executables = {f"{name}/{path.name}" for path in (executable, launcher)}
+                    def preserve_executables(info):
+                        if info.name in executables:
+                            info.mode |= 0o111
+                        return info
+                    with tarfile.open(package, "w:"+compression) as archive_file:
+                        archive_file.add(staged_game, arcname=name, filter=preserve_executables)
                 artifact, archive, *_ = publish((staged_game,out/staged_game.name), (package,out/package.name), *extras)
-        packages = {"artifact":str(artifact),"archive":str(archive),**inputs}
+        launch_path = artifact if macos else artifact/launcher.relative_to(staged_game)
+        packages = {"artifact":str(artifact),"archive":str(archive),"launcher":str(launch_path),
+                    "canRun":can_run,**inputs}
         if managed:
             packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
-                            playerProfile="bundled-release" if installed is not None else "source")
+                            playerProfile="player-kit" if args.player_kit else "bundled-release" if installed is not None else "source")
+        if steam_sdk:
+            packages["steamAppId"]=steam_app
         if smoke is not None:
             packages["smoke"] = smoke
         if editor_artifact:
@@ -1367,6 +1567,7 @@ def studio(args):
             shutil.copy2(Path(__file__).resolve().with_name("unity_sprites.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("grid_migration.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("unity_scene.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("steam_release.py"), tools)
             shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
@@ -1395,6 +1596,10 @@ def studio(args):
         run([player,"--project",tutorial,"--activate","new-game","--input","activate:next","--expect-scene","startup","--frames","1"],
             log,env=env)
         run([prepare,tutorial/"project.cnproj"],log)
+        rpg=resources/"Tutorials"/"TopDownRPG"
+        run([prepare,rpg/"project.cnproj"],log)
+        run([player,"--project",rpg,"--save",Path(folder)/"rpg-test.json",
+             "--expect-scene","valley","--frames","1"],log,env=env)
         artifact,=publish((bundle,out/APP))
     return {"ok":True,"artifact":str(artifact),"log":str(log),"version":STUDIO_VERSION}
 
@@ -1793,6 +1998,12 @@ class CommandParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def steam_tooling():
+    sys.dont_write_bytecode=True
+    import steam_release
+    return steam_release
+
+
 def main():
     parser=CommandParser(description=__doc__)
     parser.add_argument("--version", action="version", version=f"{STUDIO_NAME} {STUDIO_VERSION}")
@@ -1846,6 +2057,23 @@ def main():
     build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
     build.add_argument("--arch")
     build.add_argument("--version")
+    build.add_argument("--startup-scene", help="override the startup scene in the exported project")
+    build.add_argument("--bundle-id", help="override the macOS bundle identifier")
+    build.add_argument("--windows-symbols", action="store_true", help="include the Windows Player PDB")
+    build.add_argument("--linux-archive", choices=["gz","xz"], default="gz")
+    build.add_argument("--player-kit", type=Path, help="directory of a matching prebuilt Windows or Linux Player kit")
+    build.add_argument("--steam-sdk",type=Path,help="link a local Steamworks SDK for this Release build")
+    kit=commands.add_parser("player-kit",help="package a native Release Player for Windows or Linux exports")
+    kit.add_argument("--player", required=True, type=Path)
+    kit.add_argument("--license", required=True, type=Path, help="path to the CMake build's RmlUi-LICENSE.txt")
+    kit.add_argument("--libraries", type=Path, help="directory of Windows runtime DLLs")
+    kit.add_argument("--output", required=True, type=Path)
+    steam=commands.add_parser("steam",help="prepare SteamPipe and Steam Auto-Cloud configuration")
+    steam.add_argument("project")
+    steam.add_argument("--artifact",action="append",default=[],metavar="PLATFORM=PATH",
+                       help="directory or .app returned by build; repeat for each depot")
+    steam.add_argument("--output",type=Path)
+    steam.add_argument("--preview",action="store_true",help="generate a SteamPipe preview build that skips upload")
     live=commands.choices["agent"]
     live.add_argument("action",choices=agent_protocol()["commands"])
     live.add_argument("--studio",choices=["qt"],help=argparse.SUPPRESS)
@@ -1868,6 +2096,7 @@ def main():
         if NATIVE!="macos": raise ValueError("Studio packaging is currently available on macOS")
         return studio(args)
     if args.command=="build": return build_project(args)
+    if args.command=="player-kit": return make_player_kit(args)
     if args.command=="agent": return agent(args)
     if args.command=="inspect": return inspect_project(args)
     if args.command=="play": return play_project(args)
@@ -1879,6 +2108,8 @@ def main():
     if args.command=="migrate-maps": return migrate_maps(args)
     if args.command=="migrate-scene-model": return migrate_scene_model(args)
     root,manifest=project(args.project)
+    if args.command=="steam":
+        return steam_tooling().prepare(args,root,manifest,write)
     if args.command=="migrate-grid":
         sys.dont_write_bytecode=True
         from grid_migration import migrate_grid
