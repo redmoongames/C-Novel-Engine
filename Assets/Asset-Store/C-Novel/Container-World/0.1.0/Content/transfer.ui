@@ -1,0 +1,46 @@
+<rml version="2" role="rpg" input="modal" focus="world-storage-close">
+  <head>
+    <title>Storage</title>
+    <style>
+      .transfer { display: block; position: absolute; left: 8%; top: 8%; width: 84%; height: 84%;
+                  padding: 14dp; box-sizing: border-box; background-color: #20232a; color: #f0efe6; }
+      .columns { display: flex; height: 88%; }
+      .container { width: 50%; overflow: auto; margin: 4dp; background-color: #292e37; padding: 8dp; }
+      .title { display: flex; justify-content: space-between; margin-bottom: 6dp; }
+      button { color: #f0efe6; background-color: #353a45; padding: 4dp 8dp; }
+      button:hover, button:focus, .slot.selected { background-color: #5a6780; }
+      .tile { display: inline-block; vertical-align: top; }
+      .slot { display: block; min-width: 76dp; min-height: 34dp;
+              margin: 2dp; drag: drag-drop; }
+      .slot img { width: 18dp; height: 18dp; vertical-align: middle; }
+      .context { margin: 2dp; padding: 4dp; background-color: #11161e; }
+    </style>
+  </head>
+  <body data-model="ui" style="width: 100%; height: 100%; margin: 0;">
+    <section class="transfer" data-input="capture">
+      <button id="world-storage-close" data-action="close_world_storage" data-loc="Close">Close</button>
+      <div class="columns">
+        <div class="container" data-for="container : item_containers">
+          <div class="title">
+            <strong>{{ container.title }}</strong>
+            <button data-attr-data-action="container.action" data-loc="Sort">Sort</button>
+          </div>
+          <div class="tile" data-for="slot : item_slots" data-if="slot.container == container.id">
+            <button class="slot" data-class-selected="slot.selected" data-attr-title="slot.description"
+                    data-attr-id="slot.container == container.id ? 'world-slot-' + slot.container + '-' + slot.index : ''"
+                    data-attr-data-inventory-slot="slot.drop_key" data-attr-data-action="slot.action">
+              <img data-if="slot.icon != ''" data-attr-src="'/' + slot.icon"/>
+              <span>{{ slot.name }}</span><span data-if="slot.count > 0"> × {{ slot.count }}</span>
+              <span data-if="slot.quality > 0"> · ★{{ slot.quality }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="context" data-if="item_menu.size > 0">
+        <button data-for="entry : item_menu" data-attr-id="entry.id"
+                data-attr-data-action="entry.action">{{ entry.title }}</button>
+        <button data-action="items.context.close" data-loc="Close menu">Close menu</button>
+      </div>
+    </section>
+  </body>
+</rml>

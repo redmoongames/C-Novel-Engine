@@ -1,6 +1,8 @@
 #include "Studio/AssetStore.hpp"
 #include "Core/AssetPackage.hpp"
 #include "Studio/ProjectSaveJournal.hpp"
+#include "Core/ItemContainers.hpp"
+#include "Core/Interface.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -47,6 +49,10 @@ fs::path updatePath(const fs::path& base,const fs::path& relative) {
             throw std::runtime_error("An asset package update cannot use a symbolic link: "+file.string());
     }
     return file;
+}
+
+bool isConstructionPackage(const AssetPackage& package) {
+    return package.publisher==constructionPackage.publisher && package.id==constructionPackage.package;
 }
 
 AssetPackage readPackage(const fs::path& directory,bool bundled) {
@@ -102,15 +108,38 @@ void updateAssetPackage(const Project& project,const AssetPackage& package,const
                         const std::string& manifest) {
     const auto installed=readText(destination/packageFile);
     const auto previous=Json::parse(installed);
-    if (!samePackageId(previous,package) || !package.additions.contains(previous.at("version").get<std::string>()))
+    const auto version=previous.at("version").get<std::string>();
+    const bool construction=isConstructionPackage(package);
+    const auto additions=package.additions.find(version);
+    const bool appendConstruction=construction && additions==package.additions.end();
+    if (!samePackageId(previous,package) ||
+        (additions==package.additions.end() && (!construction || parseVersion(version)>=package.revision)))
         throw std::runtime_error("The installed asset package changed. Refresh the catalog.");
     if (package.publisher==visualNovelPackage.publisher && package.id==visualNovelPackage.package)
         validateAssetComponent(previous,visualNovelPackage);
+    const auto content=package.directory/contentFolder;
+    std::vector<fs::path> files;
+    if (construction) {
+        validateAssetComponent(previous,constructionPackage);
+        if (readText(package.directory/"LICENSE.txt")!=readText(updatePath(destination,"LICENSE.txt")))
+            throw std::runtime_error("Construction update has a different license");
+    }
+    if (appendConstruction) {
+        for (const auto& entry:fs::recursive_directory_iterator(content)) {
+            const auto relative=entry.path().lexically_relative(content);
+            const auto status=entry.symlink_status();
+            if (fs::is_directory(status)) continue;
+            if (!fs::is_regular_file(status) || relative==packageFile || relative=="LICENSE.txt")
+                throw std::runtime_error("Invalid Construction update file: "+relative.generic_string());
+            files.push_back(relative);
+        }
+    } else files=additions->second;
     ProjectSavePlan transaction;
-    for (const auto& addition:package.additions.at(previous.at("version").get<std::string>())) {
+    for (const auto& addition:files) {
         const auto file=updatePath(destination,addition);
-        auto contents=readText(updatePath(package.directory/contentFolder,addition));
         const auto status=fs::symlink_status(file);
+        if (appendConstruction && fs::is_regular_file(status)) continue;
+        auto contents=readText(updatePath(content,addition));
         if (fs::exists(status)) {
             if (!fs::is_regular_file(status) || readText(file)!=contents)
                 throw std::runtime_error("The asset package update would replace a project file: "+
@@ -179,6 +208,11 @@ PackageState packageState(const Project& project,const AssetPackage& package) {
         const auto manifest=readJson(destination/packageFile);
         if (!samePackageId(manifest,package)) return PackageState::Conflict;
         const auto version=manifest.at("version").get<std::string>();
+        if (isConstructionPackage(package)) {
+            validateAssetComponent(manifest,constructionPackage);
+            validateAssetComponent(readJson(package.directory/packageFile),constructionPackage);
+            if (parseVersion(version)<package.revision) return PackageState::UpdateAvailable;
+        }
         if (version==package.version) return PackageState::Imported;
         return package.additions.contains(version)?PackageState::UpdateAvailable:PackageState::Conflict;
     } catch (const std::exception&) {
@@ -198,6 +232,7 @@ bool importAssetPackage(const Project& project,const AssetPackage& package) {
         validateAssetComponent(metadata,visualNovelPackage);
     if (source.publisher==achievementsPackage.publisher && source.id==achievementsPackage.package)
         validateAssetComponent(metadata,achievementsPackage);
+    if (isConstructionPackage(source)) validateAssetComponent(metadata,constructionPackage);
     const auto state=packageState(project,source);
     if (state==PackageState::Imported) return false;
     if (state==PackageState::Conflict) throw std::runtime_error("The project already contains a different package in this folder");
@@ -212,12 +247,31 @@ bool importAssetPackage(const Project& project,const AssetPackage& package) {
     if (!fs::create_directory(staging)) throw std::runtime_error("Could not stage asset package");
     try {
         const auto content=source.directory/contentFolder;
+        std::vector<std::string> itemFiles;
         for (const auto& entry : fs::recursive_directory_iterator(content)) {
             const auto target=staging/entry.path().lexically_relative(content);
             const auto status=entry.symlink_status();
             if (fs::is_directory(status)) fs::create_directory(target);
-            else if (fs::is_regular_file(status)) fs::copy_file(entry.path(),target);
+            else if (fs::is_regular_file(status)) {
+                fs::copy_file(entry.path(),target);
+                if (target.extension()==".item") itemFiles.push_back(target.lexically_relative(project.root()).generic_string());
+            }
             else throw std::runtime_error("The asset package contains a symbolic link or unsupported file");
+        }
+        if (!itemFiles.empty()) {
+            std::ranges::sort(itemFiles);
+            auto catalog=readContainerCatalog(project);
+            for (const auto& file:itemFiles) {
+                auto [id,item]=readItemAsset(project,file);
+                if (!catalog.items.emplace(id,std::move(item)).second)
+                    throw std::runtime_error("Duplicate Item ID: "+id+" in package "+source.title);
+            }
+        }
+        if (source.publisher==containerWorldPackage.publisher && source.id==containerWorldPackage.package) {
+            validateAssetComponent(metadata,containerWorldPackage);
+            const auto layout=uiDocument(staging/"transfer.ui",UiRole::Rpg);
+            if (layout.version!=2 || !layout.modal)
+                throw std::runtime_error("Container World requires a modal version 2 transfer.ui Canvas");
         }
         fs::copy_file(source.directory/"LICENSE.txt",staging/"LICENSE.txt");
         if (fs::exists(fs::symlink_status(staging/packageFile)))

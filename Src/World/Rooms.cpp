@@ -19,7 +19,7 @@ int wrap(int value,int mod) { return (value%mod+mod)%mod; }
 
 const Json& material(const Json& data,std::string_view id) {
     for (const auto& entry:data)
-        if (entry.at("id")==id) return entry;
+        if (jsonStringEquals(entry.at("id"),id)) return entry;
     throw std::runtime_error("Unknown room wall material: "+std::string(id));
 }
 

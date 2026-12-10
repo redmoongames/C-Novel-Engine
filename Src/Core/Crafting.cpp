@@ -54,9 +54,11 @@ CraftingCatalog readCraftingCatalog(const Json& manifest,const ContainerCatalog&
     for (const auto& [id,data]:stations.items()) {
         CraftStation station{data.at("input"),data.value("output",data.at("input").get<std::string>()),
             data.value("fuel",data.at("input").get<std::string>()),data.value("automatic",std::string{}),
-            integer(data.value("queueLimit",Json(4)),1,64)};
+            integer(data.value("queueLimit",Json(4)),1,64),data.value("manual",false)};
         if (id.empty() || !items.containers.contains(station.input) || !items.containers.contains(station.output) ||
             !items.containers.contains(station.fuel)) throw std::runtime_error("Invalid crafting station: "+id);
+        if (station.manual && !station.automatic.empty())
+            throw std::runtime_error("A manual station cannot start recipes automatically: "+id);
         catalog.stations.emplace(id,std::move(station));
     }
     for (const auto& [id,data]:recipes.items()) {
@@ -148,20 +150,31 @@ bool Crafting::finish(std::string_view id,const Job& job,ItemContainers& invento
     return inventory.add(catalog_->stations.find(id)->second.output,output.item,output.count,output.quality);
 }
 
+bool Crafting::advance(std::string_view id,int ticks,ItemContainers& inventory) {
+    auto& jobs=queues_.find(id)->second;
+    auto& first=jobs.front();
+    first.ticks=std::max(0,first.ticks-ticks);
+    if (first.ticks || !finish(id,first,inventory)) return false;
+    jobs.erase(jobs.begin());
+    return true;
+}
+
+bool Crafting::work(std::string_view id,int ticks,ItemContainers& inventory) {
+    const auto station=catalog_->stations.find(id);
+    const auto jobs=queues_.find(id);
+    if (station==catalog_->stations.end() || !station->second.manual || ticks<=0 ||
+        jobs==queues_.end() || jobs->second.empty()) return false;
+    const auto progressed=jobs->second.front().ticks>0;
+    return advance(id,ticks,inventory) || progressed;
+}
+
 bool Crafting::step(ItemContainers& inventory,Json& game) {
     bool changed=false;
     for (const auto& [id,station]:catalog_->stations) {
-        auto jobs=queues_.find(id);
+        const auto jobs=queues_.find(id);
         if (jobs==queues_.end() || jobs->second.empty()) {
             if (!station.automatic.empty()) changed=start(station.automatic,inventory,game) || changed;
-            continue;
-        }
-        auto& first=jobs->second.front();
-        if (first.ticks>0) --first.ticks;
-        if (!first.ticks && finish(id,first,inventory)) {
-            jobs->second.erase(jobs->second.begin());
-            changed=true;
-        }
+        } else changed=advance(id,station.manual?0:1,inventory) || changed;
     }
     return changed;
 }

@@ -51,31 +51,45 @@ std::optional<SDL_FPoint> MapPropEdit::position(std::string_view id) const {
     return std::nullopt;
 }
 
-const char* MapPropEdit::placement(SDL_FRect body,SDL_FPoint delta,std::optional<std::size_t> ignored) const {
+namespace {
+
+const char* checkPlacement(const Map2D& map,SDL_FRect body,SDL_FPoint delta,SDL_FPoint player,
+                           const CombatWorld* combat,std::optional<std::size_t> ignored) {
     const auto target=translated(body,delta);
-    if (!inside(*map_,target)) return "outside_map";
+    if (!inside(map,target)) return "outside_map";
     const auto hits=[&](const SDL_FRect& obstacle) {
         return overlaps(target,obstacle) || blocksMovement(body,delta,obstacle);
     };
-    for (std::size_t i=0;i<map_->obstacles.size();++i)
-        if (i!=ignored && hits(map_->obstacles[i])) return "blocked";
-    for (const auto& obstacle : map_->conditionalObstacles)
+    for (std::size_t i=0;i<map.obstacles.size();++i)
+        if (i!=ignored && hits(map.obstacles[i])) return "blocked";
+    for (const auto& obstacle : map.conditionalObstacles)
         if (obstacle.active && hits(obstacle.bounds)) return "blocked";
-    for (const auto& door : map_->doors)
+    for (const auto& door : map.doors)
         if (!door.open && hits(door.bounds)) return "blocked";
-    if (hits(playerBody(*map_,player_)) || (combat_ && combat_->blocksProp(body,delta))) return "occupied";
+    if (hits(playerBody(map,player)) || (combat && combat->blocksProp(body,delta))) return "occupied";
     const auto coversSpawn=[&](SDL_FPoint point) {
-        return overlaps(target,playerBody(*map_,point));
+        return overlaps(target,playerBody(map,point));
     };
-    if (coversSpawn(map_->spawn) || std::ranges::any_of(map_->spawns,[&](const auto& spawn) {
+    if (coversSpawn(map.spawn) || std::ranges::any_of(map.spawns,[&](const auto& spawn) {
         return coversSpawn(spawn.second);
     })) return "spawn_point";
     return nullptr;
 }
 
+}
+
+const char* MapPropEdit::placement(SDL_FRect body,SDL_FPoint delta,std::optional<std::size_t> ignored) const {
+    return checkPlacement(*map_,body,delta,player_,combat_,ignored);
+}
+
+const char* checkMapPropPlacement(const Map2D& map,SDL_FRect footprint,SDL_FPoint player,const CombatWorld* combat) {
+    return checkPlacement(map,footprint,{},player,combat,{});
+}
+
 const char* MapPropEdit::move(std::string_view id,SDL_FPoint destination) {
     if (!map_) return "no_map";
     if (pending_) return "edit_pending";
+    if (id.starts_with("@build.")) return "fixed_construction";
     const auto found=map_->props.find(id);
     if (found==map_->props.end()) return "unknown_object";
     const auto& prop=found->second;
@@ -89,7 +103,7 @@ const char* MapPropEdit::move(std::string_view id,SDL_FPoint destination) {
 const char* MapPropEdit::spawn(std::string_view prefab,std::string_view id,SDL_FPoint destination) {
     if (!map_) return "no_map";
     if (pending_) return "edit_pending";
-    if (!unused(*map_,sceneIds_,id)) return "id_in_use";
+    if (id.starts_with("@build.") || !unused(*map_,sceneIds_,id)) return "id_in_use";
     if (!std::isfinite(destination.x) || !std::isfinite(destination.y)) return "outside_map";
     const std::string name(id),asset(prefab);
     std::optional<MapPropArtwork> artwork;

@@ -15,10 +15,17 @@
 namespace cn {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
+
+inline bool jsonStringEquals(const Json& value,std::string_view expected) {
+    const auto* text=value.get_ptr<const Json::string_t*>();
+    return text && std::string_view(*text)==expected;
+}
+
 struct Project;
 struct MapAssetCatalog;
 inline constexpr auto scriptAssetsDirectory = "Assets/Scripts";
 
+std::optional<float> parseDecimalFloat(std::string_view text);
 std::string readText(const fs::path& path);
 Json readJson(const fs::path& path);
 void writeText(const fs::path& path, std::string_view text);

@@ -1,3 +1,4 @@
+#include "Core/ItemContainers.hpp"
 #include "Studio/Qt/GameView.hpp"
 #include "Studio/Qt/FrameProfiler.hpp"
 #include "Studio/Qt/StudioWindow.hpp"
@@ -465,7 +466,7 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
         finishPendingProjectSave();
         return importAssetPackage(*project_,package);
     };
-    assetStore_->onImported=[this]{ scanProjectTilesets(); refreshTilePalette(); };
+    assetStore_->onImported=[this]{ scanProjectTilesets(); refreshTilePalette(); refreshInspector(); };
     assetStore_->onCreateNovel=[this]{ run([this]{ createNovelFromPackage(); }); };
     assetStore_->onConfigureSteam=[this]{ run([this]{ editProjectSteam(); }); };
     assetStore_->onConfigureAchievements=[this]{ run([this]{ editProjectAchievements(); }); };
@@ -640,6 +641,15 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     });
     find->setShortcut(QKeySequence::Find);
     auto* view=menuBar()->addMenu(tr("Вид"));
+    mapGeometry_=view->addAction(tr("Коллизии и зоны взаимодействия"));
+    mapGeometry_->setObjectName("showMapGeometry");
+    mapGeometry_->setCheckable(true);
+    mapGeometry_->setChecked(QSettings().value("mapGeometry",false).toBool());
+    connect(mapGeometry_,&QAction::toggled,this,[this](bool visible){
+        QSettings().setValue("mapGeometry",visible);
+        for (const auto& [id,scene]:documents_) scene.canvas->showMapGeometry(visible);
+        visualCanvas_->showMapGeometry(visible);
+    });
     combatGuides_=view->addAction(tr("Радиусы спавна и маршруты монстров"));
     combatGuides_->setObjectName("showCombatGuides");
     combatGuides_->setCheckable(true);
@@ -905,6 +915,7 @@ void StudioWindow::unloadProject() {
     objectTool_=ObjectTool::Off;
     visualObjectTool_->setCurrentIndex(0);
     visualCanvas_->setObjectGrid(false);
+    visualCanvas_->showMapGeometry(mapGeometry_->isChecked());
     activeAsset_=nullptr;
     document_=nullptr;
     canvas_=nullptr;
@@ -1302,7 +1313,7 @@ void StudioWindow::loadAssetTab(const std::string& tab) {
     if (assetEditors_.contains(tab)) return;
     const auto path=project_->asset(tab.substr(6));
     if (path.extension()!=".novel" && path.extension()!=".rml" && path.extension()!=".ui" && path.extension()!=".rcss" &&
-        path.extension()!=".lua" && path.extension()!=".prefab" && !path.filename().string().ends_with(novelCastSuffix))
+        path.extension()!=".lua" && path.extension()!=".prefab" && path.extension()!=".blueprint" && !path.filename().string().ends_with(novelCastSuffix))
         throw std::runtime_error("Unknown editable asset");
     auto* editor=new AssetEditor(path,*project_,workspace_,resourceRoot()/"Fonts/UI");
     const auto title=QFileInfo(pathString(path)).fileName();
@@ -1511,6 +1522,7 @@ void StudioWindow::addSceneTab(const std::string& id,Document document) {
     auto* canvas=new MapCanvas(page);
     page->addWidget(canvas);
     canvas->setProperty("sceneId",string(id));
+    canvas->showMapGeometry(mapGeometry_->isChecked());
     canvas->showCombatGuides(combatGuides_->isChecked());
     if (id==previewCombatScene_) canvas->setCombatPreview(previewCombat_);
     const auto* mapNode=editingMap(document);
@@ -3004,6 +3016,9 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
     menu->addAction(tr("Новый документ UI (.ui)…"),this,[this,parent]{
         run([&]{ createAssetFile(parent,AssetFileType::Ui); });
     })->setObjectName("newAssetUi");
+    menu->addAction(tr("Новый предмет (.item)…"),this,[this,parent]{
+        run([&]{ createAssetFile(parent,AssetFileType::Item); });
+    })->setObjectName("newAssetItem");
     const auto popup=[&]{ menu->popup(assets_->viewport()->mapToGlobal(point)); };
     if (!index.isValid()) {
         popup();
@@ -3058,6 +3073,19 @@ void StudioWindow::showAssetMenu(const QPoint& point) {
                 ->setObjectName("useNovelMenuPrefab");
         } else use=menu->addAction(tr("Создать экземпляр на карте"),this,[this,relative]{ run([&]{ addObjectPrefab(relative); }); });
     }
+    if (!directory && file.extension()==".prefab")
+        menu->addAction(tr("Создать чертёж…"),this,[this,file,relative]{
+            run([&]{
+                if (!assetHistory_) return;
+                const auto name=askAssetName(tr("Новый чертёж"),tr("Название чертежа"),pathString(file.stem()));
+                if (!name || name->trimmed().isEmpty()) return;
+                const auto id="blueprint."+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                const Json data={{"schema",1},{"id",id},{"name",name->toStdString()},{"prefab",relative},
+                    {"steps",3},{"materials",Json::object()}};
+                assetHistory_->createFile(file.parent_path(),fs::path(name->toStdU16String())+=".blueprint",data.dump(2)+'\n');
+                assetFilesChanged();
+            });
+        })->setObjectName("newBlueprintFromPrefab");
     if (!directory && file.extension()==".furniture")
         use=menu->addAction(tr("Добавить на карту"),this,[this,relative]{ run([&]{ addFurniture(relative); }); });
     if (!directory && file.filename().string().ends_with(".room-kit.json"))
@@ -3104,9 +3132,10 @@ void StudioWindow::createAssetFolder(const fs::path& directory) {
 void StudioWindow::createAssetFile(const fs::path& directory,AssetFileType type) {
     if (!assetHistory_) return;
     const bool map=type==AssetFileType::Map;
-    const auto extension=map?QStringLiteral(".map"):QStringLiteral(".ui");
-    const auto suggestedName=(map?QStringLiteral("Map2D"):QStringLiteral("Interface"))+extension;
-    auto name=askAssetName(map?tr("Новая карта"):tr("Новый документ UI"),tr("Название файла"),suggestedName);
+    const bool item=type==AssetFileType::Item;
+    const auto extension=map?QStringLiteral(".map"):item?QStringLiteral(".item"):QStringLiteral(".ui");
+    const auto suggestedName=(map?QStringLiteral("Map2D"):item?QStringLiteral("Item"):QStringLiteral("Interface"))+extension;
+    auto name=askAssetName(map?tr("Новая карта"):item?tr("Новый предмет"):tr("Новый документ UI"),tr("Название файла"),suggestedName);
     if (!name) return;
     if (name->endsWith(extension,Qt::CaseInsensitive)) name->chop(extension.size());
     if (name->trimmed().isEmpty()) throw std::runtime_error("Введите название файла");
@@ -3115,6 +3144,10 @@ void StudioWindow::createAssetFile(const fs::path& directory,AssetFileType type)
     if (map) {
         auto data=newEditableMapAsset(QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString());
         data["object"]["name"]=name->toStdString();
+        assetHistory_->createFile(directory,file,data.dump(2)+'\n');
+    } else if (item) {
+        const auto id="item."+QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        const Json data={{"schema",1},{"id",id},{"name",name->toStdString()},{"stackLimit",1}};
         assetHistory_->createFile(directory,file,data.dump(2)+'\n');
     } else {
         assetHistory_->createFile(directory,file,emptyRpgUi);
@@ -3148,13 +3181,17 @@ void StudioWindow::assetFilesChanged() {
 }
 
 bool StudioWindow::openAssetInEditor(const fs::path& file) {
+    if (file.extension()==".item") {
+        editItemAsset(file);
+        return true;
+    }
     if (file.filename().string().ends_with(".room-kit.json")) {
         openPanel("rooms");
         roomPanel_->inspectKit(*project_,file.lexically_relative(project_->root()).generic_string());
         return true;
     }
     if (file.extension()==".novel" || file.extension()==".rml" || file.extension()==".ui" ||
-        file.extension()==".rcss" || file.extension()==".lua" || file.extension()==".prefab" ||
+        file.extension()==".rcss" || file.extension()==".lua" || file.extension()==".prefab" || file.extension()==".blueprint" ||
         file.filename().string().ends_with(novelCastSuffix)) {
         openAsset(file.lexically_relative(project_->root()).generic_string());
         return true;
@@ -3167,6 +3204,81 @@ bool StudioWindow::openAssetInEditor(const fs::path& file) {
             }
         }
     return false;
+}
+
+void StudioWindow::editItemAsset(const fs::path& file) {
+    const auto relative=file.lexically_relative(project_->root()).generic_string();
+    auto data=readJson(project_->asset(relative));
+    const auto [id,item]=parseItemAsset(*project_,relative,data);
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Предмет"));
+    QFormLayout form(&dialog);
+    QLineEdit identity(string(id),&dialog);
+    identity.setReadOnly(true);
+    QLineEdit name(string(item.name),&dialog);
+    name.setObjectName("itemName");
+    QLineEdit description(string(item.description),&dialog);
+    QSpinBox stack(&dialog);
+    stack.setObjectName("itemStackLimit");
+    stack.setRange(1,100000);
+    stack.setValue(item.stackLimit);
+    QStringList tagNames;
+    for (const auto& tag:item.tags) tagNames.push_back(string(tag));
+    QLineEdit tags(tagNames.join(QStringLiteral(", ")),&dialog);
+    form.addRow(tr("ID"),&identity);
+    form.addRow(tr("Название"),&name);
+    form.addRow(tr("Описание"),&description);
+    form.addRow(tr("Предел стака"),&stack);
+    form.addRow(tr("Теги через запятую"),&tags);
+    const auto imageField=[&](const QString& label,const char* key) {
+        auto* row=new QWidget(&dialog);
+        auto* layout=new QHBoxLayout(row);
+        layout->setContentsMargins(0,0,0,0);
+        auto* field=new QLineEdit(string(data.value(key,std::string{})),row);
+        auto* browse=new QPushButton(tr("Выбрать…"),row);
+        layout->addWidget(field);
+        layout->addWidget(browse);
+        connect(browse,&QPushButton::clicked,&dialog,[&,field]{
+            const auto selected=QFileDialog::getOpenFileName(&dialog,tr("Выбрать изображение"),
+                pathString(project_->asset("Assets")),tr("PNG (*.png *.PNG)"));
+            if (selected.isEmpty()) return;
+            const auto path=fs::path(selected.toStdU16String());
+            if (!containsPath(project_->root(),path)) {
+                QMessageBox::warning(&dialog,dialog.windowTitle(),tr("Выберите изображение внутри проекта."));
+                return;
+            }
+            field->setText(pathString(path.lexically_relative(file.parent_path())));
+        });
+        form.addRow(label,row);
+        return field;
+    };
+    const auto* icon=imageField(tr("Иконка"),"icon");
+    const auto* worldSprite=imageField(tr("Спрайт на карте"),"worldSprite");
+    QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{
+        try {
+            auto updated=data;
+            updated["name"]=name.text().trimmed().toStdString();
+            if (updated.at("name")=="") throw std::runtime_error("Введите название предмета");
+            updated["description"]=description.text().toStdString();
+            updated["stackLimit"]=stack.value();
+            updated["icon"]=icon->text().trimmed().toStdString();
+            updated["worldSprite"]=worldSprite->text().trimmed().toStdString();
+            updated["tags"]=Json::array();
+            for (const auto& tag:tags.text().split(',')) {
+                const auto trimmed=tag.trimmed();
+                if (!trimmed.isEmpty()) updated["tags"].push_back(trimmed.toStdString());
+            }
+            parseItemAsset(*project_,relative,updated);
+            if (updated!=data) writeJson(file,updated);
+            dialog.accept();
+        } catch (const std::exception& failure) {
+            QMessageBox::warning(&dialog,dialog.windowTitle(),QString::fromUtf8(failure.what()));
+        }
+    });
+    dialog.exec();
 }
 
 void StudioWindow::showAssetInFileBrowser(const fs::path& file) {

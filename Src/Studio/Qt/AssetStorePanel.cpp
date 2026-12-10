@@ -279,6 +279,7 @@ void AssetStorePanel::showSelection() {
         return;
     }
     try {
+        import_->setText(tr("Импортировать в проект"));
         switch (packageState(*project_,package)) {
         case PackageState::Available:
             status_->setText(tr("Папка проекта · %1").arg(string(package.projectFolder())));

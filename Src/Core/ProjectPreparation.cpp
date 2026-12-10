@@ -5,9 +5,11 @@
 #include "AI/LuaBehavior.hpp"
 #include "AI/LuaGameplayModule.hpp"
 #include "AI/LuaVm.hpp"
+#include "Core/Construction.hpp"
 #include "Core/GameScreen.hpp"
 #include "Core/Gameplay.hpp"
 #include "Core/GameplayModules.hpp"
+#include "Core/ItemContainers.hpp"
 #include "Core/Novel.hpp"
 
 #include <libxml/parser.h>
@@ -282,6 +284,23 @@ private:
             }
         }
         else if (extension==".tsj") file(path.parent_path(),string(readJson(path),"image"));
+        else if (extension==".item") {
+            const auto [id,item]=readItemAsset(project_,pathString(path.lexically_relative(root_)));
+            file(root_,item.icon);
+            file(root_,item.worldSprite);
+        }
+        else if (extension==".blueprint") {
+            const auto blueprint=readJson(path);
+            file(root_,string(blueprint,"prefab"));
+            file(root_,string(blueprint,"scaffoldSprite"));
+        } else if (extension==".prefab") {
+            const auto prefab=readJson(path);
+            const auto& object=member(prefab,"object");
+            for (const auto* key:{"asset","overlayAsset","openAsset"}) {
+                file(root_,string(object,key));
+                file(root_,string(member(object,"sprite"),key));
+            }
+        }
         else if (extension==".furniture") {
             const auto furniture=readJson(path);
             for (const auto& view:member(furniture,"views")) file(root_,string(view,"image"));
@@ -330,6 +349,13 @@ private:
             if (sceneObjectType(node)=="VisualNovel" && node.value("packageComponent",std::string{})==visualNovelPackage.component)
                 file(root_,visualNovelPackage.manifest());
             file(root_,string(member(node,"novelView"),"cast"));
+            if (node.contains("container") || node.contains("containerWorld")) {
+                file(root_,containerWorldPackage.manifest());
+                file(root_,containerWorldCanvas);
+            }
+            if (node.contains("buildZone") || node.contains("buildDesk")) file(root_,constructionPackage.manifest());
+            for (const auto& blueprint:member(member(node,"buildZone"),"blueprints"))
+                if (blueprint.is_string()) file(root_,blueprint.get_ref<const std::string&>());
             animationAssets(node);
             for (const auto& layer:member(node,"chunkLayers"))
                 for (const auto& chunk:member(layer,"chunks")) file(root_,string(chunk,"asset"));
@@ -411,7 +437,11 @@ private:
         const auto& inventory=member(project_.data,"inventory");
         file(root_,string(inventory,"layout"));
         for (const auto& item:member(inventory,"items")) file(root_,string(item,"icon"));
-        for (const auto& item:member(project_.data,"items")) file(root_,string(item,"icon"));
+        for (const auto& item:member(project_.data,"items")) {
+            file(root_,string(item,"icon"));
+            file(root_,string(item,"worldSprite"));
+        }
+        for (const auto& item:itemAssetPaths(project_)) file(root_,item);
         file(root_,"Assets/Fonts/Montserrat-Regular.ttf");
         const auto locales=root_/"Assets/Locales";
         if (fs::is_directory(locales)) {

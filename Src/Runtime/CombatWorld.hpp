@@ -22,6 +22,7 @@ public:
     bool playerCanMove(SDL_FPoint from,SDL_FPoint to) const;
     bool blocksProp(SDL_FRect body,SDL_FPoint delta) const;
     void obstaclesChanged();
+    std::optional<SDL_FPoint> defeatedPosition(std::string_view id) const;
     std::optional<SDL_FPoint> actorPosition(std::string_view id) const;
     bool step(float dt,SDL_FPoint player,Json& variables);
     bool strike(SDL_FPoint player,SDL_Point facing,int damage=1);

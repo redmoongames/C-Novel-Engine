@@ -54,7 +54,7 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
     connect(source_,&QPlainTextEdit::textChanged,this,[this]{ if (changed) changed(); });
     connect(source_->document(),&QTextDocument::undoAvailable,this,[this]{ if (changed) changed(); });
     connect(source_->document(),&QTextDocument::redoAvailable,this,[this]{ if (changed) changed(); });
-    if (path.extension()==".rcss" || path.extension()==".lua" || path.extension()==".prefab" ||
+    if (path.extension()==".rcss" || path.extension()==".lua" || path.extension()==".prefab" || path.extension()==".blueprint" ||
         path.filename().string().ends_with(novelCastSuffix)) {
         layout->addWidget(source_);
         if (path.extension()==".lua") {
@@ -170,6 +170,11 @@ std::optional<AssetEditor::SaveDraft> AssetEditor::prepareSave() const {
         else if (isNovelMenuPrefab(prefab)) readNovelMenuPrefab(root_,path,prefab);
         else if (prefab.value("schema",0)!=1 || prefab.at("object").value("type",std::string{})!="Object")
             throw std::runtime_error("Invalid object prefab");
+    } else if (path.extension()==".blueprint") {
+        const auto data=Json::parse(text);
+        if (data.value("schema",0)!=1 || data.value("id",std::string{}).empty() ||
+            data.value("prefab",std::string{}).empty() || !data.at("materials").is_object())
+            throw std::runtime_error("Invalid Blueprint");
     } else if (path.extension()!=".rcss" && path.extension()!=".lua") {
         interfaceElements(text,path);
     }

@@ -75,7 +75,7 @@ configure_file("${CNE_RMLUI_SOURCE}/LICENSE.txt" "${CMAKE_CURRENT_BINARY_DIR}/Rm
 
 add_library(cne_core STATIC Src/Core/AssetPackage.cpp Src/Core/Combat.cpp Src/Core/Inventory.cpp Src/Core/ItemContainers.cpp Src/Core/Crafting.cpp Src/Core/QuestBook.cpp Src/Core/GameClock.cpp Src/Core/Project.cpp Src/Core/SceneAsset.cpp Src/Core/GameScreen.cpp Src/Core/MapInstance.cpp Src/Core/ObjectMetadata.cpp Src/Core/Gameplay.cpp Src/Core/Interface.cpp Src/Core/NovelView.cpp Src/Core/Prefab.cpp Src/Core/ProjectDirectory.cpp Src/Core/ProjectCatalog.cpp Src/Core/Rooms.cpp Src/Core/SmartTile.cpp)
 target_sources(cne_core PRIVATE Src/Core/Novel.cpp Src/Core/AudioSettings.cpp Src/Core/GameplayModules.cpp
-  Src/Core/SpriteAnimation.cpp Src/Core/Weather.cpp Src/Core/TileChunks.cpp)
+  Src/Core/SpriteAnimation.cpp Src/Core/Weather.cpp Src/Core/TileChunks.cpp Src/Core/Production.cpp Src/Core/Construction.cpp)
 set(cne_novel_view "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Studio/novel-view.ui")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cne_novel_view}")
 file(READ "${cne_novel_view}" cne_novel_view_source)
@@ -109,7 +109,7 @@ target_link_libraries(cnovels_prepare PRIVATE cne_project_preparation)
 add_library(cne_images STATIC Src/World/Png.cpp)
 target_include_directories(cne_images PUBLIC Third-Party)
 
-add_library(cne_world STATIC Src/World/Map2D.cpp Src/World/Lighting.cpp Src/World/Rooms.cpp Src/World/RoomDecor.cpp Src/World/Navigation.cpp)
+add_library(cne_world STATIC Src/World/WorldItems.cpp Src/World/Map2D.cpp Src/World/Lighting.cpp Src/World/Rooms.cpp Src/World/RoomDecor.cpp Src/World/Navigation.cpp)
 target_link_libraries(cne_world PRIVATE cne_images)
 target_link_libraries(cne_world PUBLIC cne_core SDL3::SDL3)
 
@@ -140,7 +140,7 @@ target_link_libraries(cne_ui_shaping PUBLIC RmlUi::Core PRIVATE Freetype::Freety
 add_library(cne_ui STATIC Src/UI/ResponsiveUi.cpp Src/UI/ImageDecorator.cpp Src/UI/SdlUiLayers.cpp)
 target_link_libraries(cne_ui PUBLIC cne_core SDL3::SDL3 PRIVATE cne_ui_shaping cne_images)
 
-add_library(cne_runtime STATIC Src/Runtime/Runtime.cpp Src/Runtime/LuaGameplay.cpp Src/Runtime/MapPropEdit.cpp Src/Runtime/Audio.cpp Src/Runtime/AudioCodecs.cpp Third-Party/Audio/stb_vorbis.c Src/Runtime/AudioSystem.cpp Src/Runtime/PreviewHost.cpp Src/Runtime/CombatWorld.cpp)
+add_library(cne_runtime STATIC Src/Runtime/Runtime.cpp Src/Runtime/LuaGameplay.cpp Src/Runtime/MapPropEdit.cpp Src/Runtime/Construction.cpp Src/Runtime/Audio.cpp Src/Runtime/AudioCodecs.cpp Third-Party/Audio/stb_vorbis.c Src/Runtime/AudioSystem.cpp Src/Runtime/PreviewHost.cpp Src/Runtime/CombatWorld.cpp)
 target_sources(cne_runtime PRIVATE Src/Runtime/WorldEffects.cpp Src/Runtime/SteamAchievements.cpp)
 target_link_libraries(cne_runtime PUBLIC cne_world cne_ui SDL3_ttf::SDL3_ttf PRIVATE cne_lua cne_scripting)
 if(CNE_STEAM_SDK)

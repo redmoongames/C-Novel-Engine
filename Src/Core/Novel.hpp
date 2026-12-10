@@ -41,7 +41,7 @@ struct NovelInstruction {
 
 struct NovelProgram {
     fs::path file;
-    std::uint64_t revision=0;
+    std::uint64_t revision=0, saveCompatibility=0;
     std::vector<std::string> labels;
     std::map<std::string,std::size_t,std::less<>> entries;
     std::map<std::string,std::string,std::less<>> characters;

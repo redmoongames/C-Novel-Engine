@@ -15,7 +15,7 @@ std::string layerLabel(std::size_t index) {
 const Json* findActiveObject(const Json& objects,std::string_view id) {
     for (const auto& object:objects) {
         if (!object.value("enabled",true)) continue;
-        if (object.at("id")==id) return &object;
+        if (jsonStringEquals(object.at("id"),id)) return &object;
         if (object.contains("children"))
             if (const auto* found=findActiveObject(object.at("children"),id)) return found;
     }

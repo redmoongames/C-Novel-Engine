@@ -1,3 +1,4 @@
+#include "Core/SceneAsset.hpp"
 #include "World/Map2D.hpp"
 #include "World/Navigation.hpp"
 #include "Studio/HierarchyEditing.hpp"
@@ -459,6 +460,91 @@ void stateSpriteAlignment(const cn::Project& project) {
     sprite["offsetY"]=-2;
     const auto preview=cn::previewObjectState(project,grave,"repaired",48).front().bounds;
     require(preview.x==184 && preview.y==362,"Explicit anchor and offsets use world pixels");
+}
+
+void spriteAnchorGeometry(const cn::Project& project) {
+    using cn::Json;
+    Json object={{"id","panel"},{"type","Object"},{"x",200},{"y",300},{"collider",true},
+        {"colliderBounds",{-8,-6,16,8}},{"reach",18},
+        {"on_interaction",Json::array({{{"type","set_state"},{"target","panel"},{"state","active"}}})},
+        {"sprite",{{"asset","atlas.png"},{"width",64},{"height",96},{"anchorX",20},{"anchorY",72},
+                   {"offsetX",2},{"offsetY",-3},{"depthOffset",5}}}};
+    Json map={{"id","map"},{"type","Map2D"},{"asset","grid-48.map"},{"children",Json::array({object})}};
+    const auto legacy=cn::loadMap2D(project,map);
+    auto& authored=map["children"][0];
+    authored["sprite"]["anchorAtPosition"]=true;
+    auto scene=cn::upgradeSceneAsset({{"schema",1},{"id","anchor-test"},{"objects",Json::array({map})}});
+    require(scene.at("schema")==2 && scene.at("objects")[0].at("children")[0].at("components").at("sprite").at("anchorAtPosition")==true,
+            "The anchor belongs to the Sprite component in scene v2");
+    cn::decodeSceneAsset(scene);
+    require(cn::encodeSceneAsset(scene).at("objects")[0].at("children")[0].at("components").at("sprite").at("anchorAtPosition")==true,
+            "The anchor survives saving a v2 scene in Studio");
+    const auto anchored=cn::loadMap2D(project,scene.at("objects")[0]);
+    const auto sameRect=[](SDL_FRect a,SDL_FRect b) { return a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h; };
+    const auto& original=legacy.sprites.front();
+    const auto& sprite=anchored.sprites.front();
+    require(sameRect(original.bounds,{202,297,64,96}) && original.depth==398,
+            "Legacy sprites keep top-left artwork and artwork-based depth");
+    require(sameRect(sprite.bounds,{182,225,64,96}) && sprite.depth==305 &&
+            sprite.rotationCenter.x==18 && sprite.rotationCenter.y==75,
+            "Anchored sprites use object position for placement, depth and rotation");
+    const auto footprint=anchored.furniture.at("panel").footprint;
+    require(sameRect(footprint,{192,294,16,8}) && sameRect(footprint,legacy.furniture.at("panel").footprint) &&
+            !cn::canWalk(anchored,{199,298,2,2}) && cn::canWalk(anchored,{185,230,2,2}),
+            "Moving artwork leaves the collision body at the authored offset");
+    const auto& interaction=anchored.authoredInteractionAreas.front();
+    require(sameRect(interaction.bounds,footprint) && interaction.reach==18,
+            "The interaction overlay uses the same footprint and reach as the action");
+
+    authored["states"]=Json::array({
+        {{"id","idle"}},
+        {{"id","active"},{"sprite",{{"asset","atlas.png"},{"width",80},{"height",108},{"offsetY",4},{"depthOffset",5}}}}
+    });
+    authored["state"]="active";
+    const auto active=cn::loadMap2D(project,map);
+    const auto preview=cn::previewObjectState(project,authored,"active",48).front();
+    require(sameRect(active.sprites.front().bounds,{160,196,80,108}) &&
+            sameRect(preview.bounds,active.sprites.front().bounds) && preview.depth==305 &&
+            sameRect(active.furniture.at("panel").footprint,footprint),
+            "State artwork inherits the anchored origin and uses its own default bottom center");
+}
+
+void mapGeometryOverlay() {
+    std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
+        SDL_CreateSurface(128,96,SDL_PIXELFORMAT_RGBA32),SDL_DestroySurface);
+    require(bool(surface),"The map overlay test requires a surface");
+    std::unique_ptr<SDL_Renderer,decltype(&SDL_DestroyRenderer)> renderer(
+        SDL_CreateSoftwareRenderer(surface.get()),SDL_DestroyRenderer);
+    require(bool(renderer),"The map overlay test requires a renderer");
+    SDL_SetRenderDrawColor(renderer.get(),0,0,0,255);
+    SDL_RenderClear(renderer.get());
+
+    cn::Map2D map;
+    map.obstacles.push_back({18,20,12,10});
+    map.conditionalObstacles.push_back({{28,35,12,10},{cn::VariableRef::Scope::Game,"enabled"},true,true});
+    map.conditionalObstacles.push_back({{53,35,12,10},{cn::VariableRef::Scope::Game,"disabled"},true,false});
+    cn::MapDoor door{};
+    door.bounds={38,20,12,10};
+    map.doors.push_back(door);
+    door.bounds.x=58;
+    door.open=true;
+    map.doors.push_back(door);
+    map.spawns.emplace("return",SDL_FPoint{60,50});
+    const cn::MapInteractionArea areas[]{{{50,55,10,8},5.f},{{20,55,10,8},0.f}};
+    cn::drawMapGeometry(renderer.get(),map,{{10,10},128,96,2.f},{65,17},areas);
+    SDL_RenderPresent(renderer.get());
+
+    const auto pixel=[&](int x,int y) {
+        SDL_Color color{};
+        require(SDL_ReadSurfacePixel(surface.get(),x,y,&color.r,&color.g,&color.b,&color.a),
+                "Could not read the overlay pixel");
+        return color;
+    };
+    require(pixel(16,24).r>160 && pixel(56,24).r>160 && pixel(36,54).r>160 &&
+            pixel(96,24).r==0 && pixel(86,54).r==0,
+            "Visible outlines follow the camera and show active obstacles and closed doors");
+    require(pixel(89,80).r>100 && pixel(20,91).r>150 && pixel(102,16).g>160 && pixel(100,80).b>160,
+            "The overlay distinguishes interaction ranges, entry zones, the player footprint and named spawn points");
 }
 
 void mechanicComponents(const cn::Project& project) {
@@ -947,6 +1033,8 @@ int main(int argc, char** argv) {
         wallReceivers(argv[2]);
         grid48(cn::Project::open(argv[2]));
         stateSpriteAlignment(cn::Project::open(argv[2]));
+        spriteAnchorGeometry(cn::Project::open(argv[2]));
+        mapGeometryOverlay();
         mechanicComponents(cn::Project::open(argv[2]));
         wallLights(argv[2], renderer.get(), surface.get());
         const unsigned char png[]={

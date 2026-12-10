@@ -17,12 +17,12 @@ constexpr ComponentRule components[]={
     {"movement",true},{"wall",true},{"tileLayer",true},{"tile",true},{"smartTile",true},
     {"health",true},{"attack",true},{"navigationAgent",true},{"loot",true},{"spawner",true},
     {"itemPickup",true},{"door",true},{"shadowCaster",true},{"trigger",true},{"interaction2D",true},{"mapItems",true},
-    {"routine",true},{"portable",true},
+    {"routine",true},{"portable",true},{"container",true},{"containerWorld",true},{"itemWorld",true},{"inventoryMagnet",true},{"carry",true},{"resourceNode",true},{"craftStation",true},{"buildZone",true},{"buildDesk",true},
 };
 
 SceneObjectKind parseKind(const Json& value) {
     for (const auto kind:{SceneObjectKind::SceneObject,SceneObjectKind::WorldObject,SceneObjectKind::CanvasObject,SceneObjectKind::Map2D})
-        if (value==sceneObjectKindName(kind)) return kind;
+        if (jsonStringEquals(value,sceneObjectKindName(kind))) return kind;
     throw std::runtime_error("Unknown scene object kind: "+value.dump());
 }
 
