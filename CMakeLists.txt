@@ -108,6 +108,7 @@ target_link_libraries(cnovels_prepare PRIVATE cne_project_preparation)
 
 add_library(cne_images STATIC Src/World/Png.cpp)
 target_include_directories(cne_images PUBLIC Third-Party)
+target_link_libraries(cne_core PRIVATE cne_images)
 
 add_library(cne_world STATIC Src/World/Map2D.cpp Src/World/Lighting.cpp Src/World/Rooms.cpp Src/World/RoomDecor.cpp Src/World/Navigation.cpp)
 target_link_libraries(cne_world PRIVATE cne_images)

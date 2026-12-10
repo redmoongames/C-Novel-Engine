@@ -54,6 +54,8 @@
 #include <QLineEdit>
 #include <QLockFile>
 #include <QHeaderView>
+#include <QImage>
+#include <QPixmap>
 #include <QRegularExpression>
 #include <QTableWidget>
 #include <QPushButton>
@@ -589,6 +591,9 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     build->setObjectName("buildProject");
     build->setShortcut(QKeySequence(Qt::CTRL|Qt::Key_B));
     auto* projectMenu=menuBar()->addMenu(tr("Проект"));
+    projectAppearance_=projectMenu->addAction(tr("Оформление игры…"),this,[this]{ run([this]{ editProjectAppearance(); }); });
+    projectAppearance_->setObjectName("projectAppearance");
+    projectAppearance_->setEnabled(false);
     projectAudio_=projectMenu->addAction(tr("Аудио…"),this,[this]{ run([this]{ editProjectAudio(); }); });
     projectAudio_->setObjectName("projectAudio");
     projectAudio_->setEnabled(false);
@@ -948,6 +953,111 @@ void StudioWindow::changeEvent(QEvent* event) {
     QMainWindow::changeEvent(event);
     if (event->type()==QEvent::ActivationChange && isActiveWindow() && !project_ && launcher_)
         run([this]{ loadProjectList(); });
+}
+
+void StudioWindow::editProjectAppearance() {
+    if (!project_) return;
+    const auto project=*project_;
+    const auto settings=project.applicationSettings();
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Оформление игры"));
+    QFormLayout form(&dialog);
+    QLineEdit displayName(string(settings.displayName),&dialog);
+    displayName.setObjectName("applicationDisplayName");
+    displayName.setPlaceholderText(string(project.name()));
+    form.addRow(tr("Отображаемое имя"),&displayName);
+    QLineEdit publisher(string(settings.publisher),&dialog);
+    publisher.setObjectName("applicationPublisher");
+    form.addRow(tr("Издатель"),&publisher);
+    QLineEdit description(string(settings.description),&dialog);
+    description.setObjectName("applicationDescription");
+    form.addRow(tr("Описание"),&description);
+    QSpinBox buildNumber(&dialog);
+    buildNumber.setObjectName("applicationBuildNumber");
+    buildNumber.setRange(0,65535);
+    buildNumber.setSpecialValueText(tr("По версии игры"));
+    buildNumber.setValue(settings.buildNumber);
+    form.addRow(tr("Номер сборки"),&buildNumber);
+
+    QWidget iconRow(&dialog);
+    QHBoxLayout iconLayout(&iconRow);
+    iconLayout.setContentsMargins(0,0,0,0);
+    QLineEdit iconPath(string(settings.icon),&iconRow);
+    iconPath.setObjectName("applicationIcon");
+    iconPath.setPlaceholderText("Assets/Art/icon.png");
+    QPushButton choose(tr("Выбрать…"),&iconRow);
+    QPushButton clear(tr("Очистить"),&iconRow);
+    iconLayout.addWidget(&iconPath,1);
+    iconLayout.addWidget(&choose);
+    iconLayout.addWidget(&clear);
+    form.addRow(tr("Иконка приложения"),&iconRow);
+
+    QWidget previewRow(&dialog);
+    QHBoxLayout previews(&previewRow);
+    previews.setContentsMargins(0,0,0,0);
+    QLabel large(&previewRow),small(&previewRow),error(&previewRow);
+    large.setObjectName("applicationIconPreview");
+    large.setFixedSize(64,64);
+    small.setFixedSize(24,24);
+    error.setWordWrap(true);
+    error.setTextFormat(Qt::PlainText);
+    previews.addWidget(&large);
+    previews.addWidget(&small);
+    previews.addWidget(&error,1);
+    form.addRow(tr("Предпросмотр"),&previewRow);
+    const auto updatePreview=[&] {
+        large.clear();
+        small.clear();
+        error.clear();
+        const auto asset=iconPath.text().trimmed();
+        if (asset.isEmpty()) return true;
+        try {
+            const auto icon=readApplicationIcon(project.applicationIconPath(asset.toStdString()));
+            const auto image=QImage(icon.rgba.data(),icon.size,icon.size,icon.size*4,QImage::Format_RGBA8888).copy();
+            for (auto* view:{&large,&small})
+                view->setPixmap(QPixmap::fromImage(image.scaled(view->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation)));
+            return true;
+        } catch (const std::exception& failure) {
+            error.setText(studioDiagnostic(failure.what()));
+            return false;
+        }
+    };
+    connect(&iconPath,&QLineEdit::textChanged,&dialog,[&]{ updatePreview(); });
+    connect(&clear,&QPushButton::clicked,&iconPath,&QLineEdit::clear);
+    connect(&choose,&QPushButton::clicked,&dialog,[&]{
+        const auto file=QFileDialog::getOpenFileName(&dialog,tr("Выберите иконку приложения"),
+            pathString(project.root()/"Assets"),tr("Изображения PNG (*.png)"));
+        if (file.isEmpty()) return;
+        const fs::path selected(file.toStdU16String());
+        if (!containsPath(project.root()/"Assets",selected)) {
+            error.setText(tr("Выберите файл из папки Assets проекта."));
+            return;
+        }
+        iconPath.setText(QDir::fromNativeSeparators(pathString(selected.lexically_relative(project.root()))));
+    });
+    updatePreview();
+
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{ if (updatePreview()) dialog.accept(); });
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    if (dialog.exec()!=QDialog::Accepted || !updatePreview()) return;
+    auto updated=project.data;
+    auto application=project.data.value("application",Json::object());
+    const auto save=[&](const char* key,const QLineEdit& field) {
+        const auto value=field.text().trimmed().toStdString();
+        if (value.empty()) application.erase(key);
+        else application[key]=value;
+    };
+    save("displayName",displayName);
+    save("publisher",publisher);
+    save("description",description);
+    save("icon",iconPath);
+    if (buildNumber.value()) application["buildNumber"]=buildNumber.value();
+    else application.erase("buildNumber");
+    if (application.empty()) updated.erase("application");
+    else updated["application"]=std::move(application);
+    saveProjectSettings(project.manifest,project.data,std::move(updated));
 }
 
 void StudioWindow::editProjectAudio() {
@@ -3371,6 +3481,7 @@ void StudioWindow::refreshInspector() {
     closeTab_->setEnabled(project_.has_value());
     saveAll_->setEnabled(project_.has_value());
     scenes_->setEnabled(project_.has_value());
+    projectAppearance_->setEnabled(project_.has_value());
     projectAudio_->setEnabled(project_.has_value());
     save_->setEnabled(activeAsset_?activeAsset_->dirty():dirty);
     refreshHistoryActions();

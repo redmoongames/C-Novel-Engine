@@ -77,6 +77,7 @@ private:
     enum class ObjectTool { Off, Brush, Row, Rectangle, Grid, Zone };
     MapTool visualTool() const;
     void chooseProject();
+    void editProjectAppearance();
     void editProjectAudio();
     void editProjectSteam();
     void editProjectAchievements();
@@ -361,6 +362,7 @@ private:
     std::unique_ptr<QTemporaryDir> preview_;
     QTimer previewStopTimer_, combatPreviewTimer_;
     QAction* combatGuides_=nullptr;
+    QAction* projectAppearance_=nullptr;
     QAction* projectAudio_=nullptr;
     fs::path previewStatePath_;
     fs::file_time_type previewStateStamp_{};

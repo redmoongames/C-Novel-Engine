@@ -2,6 +2,11 @@ name: Build Studio desktop previews
 
 on:
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: Run only the Linux job
+        type: boolean
+        default: false
   pull_request:
     paths: ['CMakeLists.txt', 'Src/**', 'Tests/**', 'Tools/**', 'Templates/**', '.github/workflows/studio-preview.yml']
   push:
@@ -13,6 +18,7 @@ permissions:
 
 jobs:
   windows:
+    if: ${{ !inputs.linux_only }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -88,7 +94,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-wayland libsdl3-dev libsdl3-ttf-dev libxml2-dev libfreetype-dev libharfbuzz-dev ninja-build
+          sudo apt-get install -y --no-install-recommends qt6-base-dev qt6-wayland libsdl3-dev libsdl3-ttf-dev libxml2-dev libfreetype-dev libharfbuzz-dev ninja-build desktop-file-utils libglib2.0-bin
       - name: Build Studio and acceptance tests
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
@@ -111,7 +117,24 @@ jobs:
           cp Third-Party/Lua/LICENSE.txt "$resources/Lua-LICENSE.txt"
           cp Tools/cnovels Tools/AgentCommands.json "$resources/Tools/"
           python3 Tools/cnovels player-kit --player build/Bin/cnovels_player --license build/RmlUi-LICENSE.txt --output "$resources/PlayerKit"
-          python3 "$resources/Tools/cnovels" build Templates/Starter --platform linux --output game-build
+          cp -a Templates/Starter menu-game
+          cp Assets/Studio/AppIcon.png 'menu-game/Assets/Menu Icon.png'
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          project = Path('menu-game/project.cnproj')
+          manifest = json.loads(project.read_text(encoding='utf-8'))
+          manifest['application'] = {'displayName': 'Игра C-Novel', 'icon': 'Assets/Menu Icon.png'}
+          project.write_text(json.dumps(manifest), encoding='utf-8')
+          PY
+          export_result=$(python3 "$resources/Tools/cnovels" build menu-game --platform linux --output game-build)
+          printf '%s\n' "$export_result" > game-build/result.json
+          archive=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["archive"])' <<< "$export_result")
+          launch_path=$(python3 -c 'import json, pathlib, sys; r=json.load(sys.stdin); print(pathlib.Path(r["launcher"]).relative_to(pathlib.Path(r["artifact"]).parent))' <<< "$export_result")
+          mkdir archive-smoke
+          tar -xf "$archive" -C archive-smoke
+          SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software SDL_AUDIODRIVER=dummy \
+            "./archive-smoke/$launch_path" --frames 2 --expect-scene startup
           tar -C "$resources" -czf "C-Novel-Player-$version-Linux-x64.tar.gz" PlayerKit
           qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
           for group in platforms imageformats platforminputcontexts wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do
@@ -139,6 +162,10 @@ jobs:
           EOF
           chmod +x "$package/C-Novel-Studio"
           tar -czf "C-Novel-Studio-$version-Linux-x64.tar.gz" "$package"
+      - name: Check Linux x64 application menu
+        run: |
+          test "$(uname -m)" = x86_64
+          python3 Tests/LinuxMenu.py game-build/result.json
       - uses: actions/upload-artifact@v4
         with:
           name: studio-linux-x64

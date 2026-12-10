@@ -947,8 +947,21 @@ public:
         } else {
             const auto flags=SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
                 (options.frames || !options.screenshot.empty()?SDL_WINDOW_HIDDEN:0);
-            window_.reset(SDL_CreateWindow(project_.name().c_str(),options.width,options.height,flags));
+            const auto application=project_.applicationSettings();
+            const auto title=application.displayName.empty()?project_.name():application.displayName;
+            window_.reset(SDL_CreateWindow(title.c_str(),options.width,options.height,flags));
             if (!window_) throw std::runtime_error(SDL_GetError());
+            if (normalLaunch && !application.icon.empty()) {
+                try {
+                    auto icon=cn::readApplicationIcon(project_.applicationIconPath(application.icon));
+                    const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
+                        SDL_CreateSurfaceFrom(icon.size,icon.size,SDL_PIXELFORMAT_RGBA32,icon.rgba.data(),icon.size*4),
+                        SDL_DestroySurface);
+                    if (surface) SDL_SetWindowIcon(window_.get(),surface.get());
+                } catch (const std::exception& error) {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot set the application icon: %s",error.what());
+                }
+            }
             renderer_.reset(SDL_CreateRenderer(window_.get(),nullptr));
         }
         if (!renderer_) throw std::runtime_error(SDL_GetError());

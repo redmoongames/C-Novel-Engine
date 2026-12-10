@@ -74,6 +74,18 @@ WallComponent readWallComponent(const Json& object);
 std::string sceneObjectType(const Json& node);
 std::vector<std::uint8_t> wallCells(const Json& map, const Json& edits);
 
+struct ApplicationSettings {
+    std::string displayName,publisher,description,icon;
+    int buildNumber=0;
+};
+
+struct ApplicationIcon {
+    int size;
+    std::vector<std::uint8_t> rgba;
+};
+
+ApplicationIcon readApplicationIcon(const fs::path& path);
+
 struct Project {
     struct CreationOptions {
         bool currentSceneFormat=false;
@@ -102,6 +114,8 @@ struct Project {
         return configured.empty()?"en":configured;
     }
     std::string startupScene() const { return data.at("startup").at("scene"); }
+    ApplicationSettings applicationSettings() const;
+    fs::path applicationIconPath(std::string_view icon) const;
     bool locked() const { return data.value("runtime", std::string{}) == "locked"; }
     Json validate() const;
 };

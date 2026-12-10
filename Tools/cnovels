@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1111,6 +1112,16 @@ def macos_bundle_identifier(package_name):
     return f"com.cnovels.export.{token}"
 
 
+def application_icon_source(resources, application):
+    icon_asset = application.get("icon")
+    if not icon_asset:
+        return None
+    source = within(resources, icon_asset)
+    if not source.is_file() or not source.is_relative_to((resources/"Assets").resolve()):
+        raise ValueError("Choose an existing application icon inside the project's Assets folder")
+    return source
+
+
 def native_arch():
     machine = platform.machine().lower()
     return {"amd64": "x86_64", "aarch64": "arm64", "i386": "x86", "i686": "x86", "armv7l": "arm"}.get(machine, machine)
@@ -1219,11 +1230,98 @@ def linux_launcher(directory, player):
         return player
     launcher = directory/("launch-game" if player.name == "run" else "run")
     with launcher.open("w", encoding="utf-8", newline="\n") as script:
-        script.write('#!/bin/sh\ncd -- "$(dirname -- "$0")" || exit 1\n'
+        script.write('#!/bin/sh\ncase $0 in */*) directory=${0%/*};; *) directory=.;; esac\n'
+                     'CDPATH= cd -P -- "$directory" || exit 1\n'
                      'export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
                      'exec "./'+player.name+'" "$@"\n')
     launcher.chmod(0o755)
     return launcher
+
+
+def linux_menu_installer(directory, launcher, package_name, display_name, description, icon):
+    def desktop_text(value):
+        return (value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+                .replace("\t", "\\t").replace(" ", "\\s"))
+
+    digest = hashlib.sha256(package_name.encode("utf-8")).hexdigest()[:32]
+    desktop_id = f"com.cnovels.game.g{digest}"
+    # Keep the absolute game path in Path. Exec has separate quoting and field code rules.
+    fields = ["[Desktop Entry]", "Type=Application", "Name="+desktop_text(display_name),
+              f"Exec=/usr/bin/env SDL_APP_ID={desktop_id} ./{launcher.name}",
+              "Terminal=false", "Categories=Game;"]
+    if description:
+        fields.append("Comment="+desktop_text(description))
+    icon_path = icon.relative_to(directory).as_posix() if icon else ""
+    installer = directory/"Resources"/"install-menu-entry"
+    installer.parent.mkdir(exist_ok=True)
+    header = "\n".join(fields)
+    script = (
+        "#!/bin/sh\nset -eu\n"
+        f"desktop_id={desktop_id}\nlauncher={shlex.quote(launcher.name)}\n"
+        f"icon={shlex.quote(icon_path)}\nheader={shlex.quote(header)}\n" + r'''
+case ${XDG_DATA_HOME:-} in
+    /*) data_home=$XDG_DATA_HOME ;;
+    *) data_home=${HOME:?Set HOME or an absolute XDG_DATA_HOME}/.local/share ;;
+esac
+applications=$data_home/applications
+entry=$applications/$desktop_id.desktop
+
+case $#:${1:-} in
+    0:) ;;
+    1:--remove) rm -f -- "$entry"; printf 'Removed menu entry: %s\n' "$entry"; exit ;;
+    *) printf 'Usage: %s [--remove]\n' "$0" >&2; exit 2 ;;
+esac
+
+case $0 in */*) directory=${0%/*};; *) directory=.;; esac
+CDPATH= cd -P -- "$directory/.."
+game_dir=$PWD
+if [ ! -x "$game_dir/$launcher" ]; then
+    printf 'Game launcher is missing or is not executable: %s\n' "$game_dir/$launcher" >&2
+    exit 1
+fi
+
+desktop_string() {
+    # Append a marker so an input ending in a newline keeps its final empty line.
+    printf '%s.\n' "$1" | LC_ALL=C awk '
+        NR > 1 { emit(previous); printf "\\n" }
+        { previous = $0 }
+        END { emit(substr(previous, 1, length(previous)-1)); printf "\n" }
+        function emit(value, i, c) {
+            for (i = 1; i <= length(value); i++) {
+                c = substr(value, i, 1)
+                if (c == "\\") printf "\\\\"
+                else if (c == "\r") printf "\\r"
+                else if (c == "\t") printf "\\t"
+                else if (c == " ") printf "\\s"
+                else printf "%s", c
+            }
+        }'
+}
+
+mkdir -p -- "$applications"
+if [ -d "$entry" ]; then
+    printf 'Menu entry path is a directory: %s\n' "$entry" >&2
+    exit 1
+fi
+temporary=$(mktemp "$applications/.$desktop_id.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+{
+    printf '%s\n' "$header"
+    printf 'Path='; desktop_string "$game_dir"
+    printf 'TryExec='; desktop_string "$game_dir/$launcher"
+    if [ -n "$icon" ] && [ -f "$game_dir/$icon" ]; then
+        printf 'Icon='; desktop_string "$game_dir/$icon"
+    else
+        printf 'Icon=applications-games\n'
+    fi
+} > "$temporary"
+mv -f -- "$temporary" "$entry"
+printf 'Installed menu entry: %s\n' "$entry"
+''')
+    installer.write_bytes(script.encode("utf-8"))
+    installer.chmod(0o755)
+    return installer
 
 
 @contextmanager
@@ -1428,6 +1526,13 @@ def export_project(args, project_file, root, manifest):
                     if steam_sdk:
                         shutil.copy2(binary.with_name("libsteam_api.so"),staged_game/"libsteam_api.so")
                     launcher = linux_launcher(staged_game, executable)
+                    staged_manifest = read(resources/"project.cnproj")
+                    application = staged_manifest.get("application", {})
+                    if not isinstance(application, dict):
+                        raise ValueError("Application settings must be an object")
+                    menu_installer = linux_menu_installer(
+                        staged_game, launcher, package_name, application.get("displayName") or staged_manifest["name"],
+                        application.get("description"), application_icon_source(resources, application))
                 if managed and can_run:
                     status("smoke")
                     smoke = smoke_staged_player(launcher, staging, manifest, log)
@@ -1451,7 +1556,8 @@ def export_project(args, project_file, root, manifest):
                 else:
                     compression = args.linux_archive
                     package = staging/f"{name}-{version}-linux-{arch}.tar.{compression}"
-                    executables = {f"{name}/{path.name}" for path in (executable, launcher)}
+                    executables = {f"{name}/{path.relative_to(staged_game).as_posix()}"
+                                   for path in (executable, launcher, menu_installer)}
                     def preserve_executables(info):
                         if info.name in executables:
                             info.mode |= 0o111
@@ -1462,6 +1568,8 @@ def export_project(args, project_file, root, manifest):
         launch_path = artifact if macos else artifact/launcher.relative_to(staged_game)
         packages = {"artifact":str(artifact),"archive":str(archive),"launcher":str(launch_path),
                     "canRun":can_run,**inputs}
+        if target_platform == "linux" and application:
+            packages["application"] = application
         if managed:
             packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
                             playerProfile="player-kit" if args.player_kit else "bundled-release" if installed is not None else "source")
