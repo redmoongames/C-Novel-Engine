@@ -27,7 +27,7 @@ void WorldEffects::burst(SDL_FPoint origin,const ParticleBurst& definition) {
         const auto angle=random()*2.f*std::numbers::pi_v<float>;
         const auto speed=definition.speed*(.4f+.6f*random());
         particles_.push_back({origin,{std::cos(angle)*speed,std::sin(angle)*speed},definition.gravity,
-                              0.f,definition.lifetime,definition.color,Kind::Clear});
+                              0.f,definition.lifetime,definition.color,Kind::Clear,definition.size});
     }
 }
 
@@ -83,7 +83,7 @@ void WorldEffects::draw(SDL_Renderer* renderer,const Weather* weather,SDL_FPoint
         if (particle.kind==Kind::Rain)
             SDL_RenderLine(renderer,point.x,point.y,point.x-particle.velocity.x*.03f,point.y-particle.velocity.y*.03f);
         else {
-            const SDL_FRect flake{point.x,point.y,2.f,2.f};
+            const SDL_FRect flake{point.x,point.y,particle.size,particle.size};
             SDL_RenderFillRect(renderer,&flake);
         }
     }

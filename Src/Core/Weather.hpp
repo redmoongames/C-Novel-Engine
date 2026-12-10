@@ -21,6 +21,7 @@ struct ParticleBurst {
     int count;
     float lifetime,speed,gravity;
     EffectColor color;
+    float size=2.f;
 };
 
 Weather readWeather(const Json& scene);

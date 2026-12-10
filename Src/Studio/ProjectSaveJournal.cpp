@@ -164,6 +164,7 @@ fs::path projectWritePath(const Project& project,const fs::path& file) {
     const auto path=projectFilePath(project,file);
     if (path==project.manifest) return path;
     const auto extension=path.extension();
+    if (extension==".json" && path.parent_path()==project.asset(".cnovels/MapReferences")) return path;
     const auto name=path.filename().generic_u8string();
     const bool asset=extension==".scene" || extension==".map" || extension==".ui" || extension==".rml" ||
         extension==".rcss" || extension==".novel" || extension==".lua" || extension==".prefab" ||

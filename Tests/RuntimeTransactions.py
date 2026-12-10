@@ -156,6 +156,14 @@ return {
     assert crossed["sceneVariables"]["entered"], crossed
     overlay, _ = run("--novel", "canvas-novel", "--ticks", "24")
     assert overlay["openCanvases"] == ["yard-controls", "notice"] and overlay["sceneVariables"]["ticks_seen"] == 24, overlay
+    yard["hudSafeArea"] = [12, 24, 8, 40]
+    notice = next(node for node in yard["objects"] if node["id"] == "notice")
+    notice["canvas"].update(safeArea=[0, 0, 8, 6], size=[180, 34], anchor="bottom-right", priority=7)
+    write(yard_path, yard)
+    safe, _ = run("--novel", "canvas-novel", "--ticks", "24")
+    assert safe["worldViewport"] == [12, 24, safe["camera"][0] - 20, safe["camera"][1] - 64], safe
+    assert safe["openCanvases"] == overlay["openCanvases"] and safe["player"] == overlay["player"], safe
+    del yard["hudSafeArea"]
 
 
 def script_saves(run, assets, yard_path, yard, slots):
@@ -228,10 +236,11 @@ return {
     map_items["children"].append({
         "id": "marker", "type": "Object", "x": 83, "y": 153, "width": 26, "height": 16, "reach": 48,
         "state": "broken", "states": [
-            {"id": "broken", "collider": True, "audio": {"asset": "Assets/tone.wav", "loop": True, "playOnAwake": True},
+            {"id": "broken", "label": "Repair marker", "collider": True, "audio": {"asset": "Assets/tone.wav", "loop": True, "playOnAwake": True},
              "sprite": {"asset": "Assets/Art/player.png", "width": 26, "height": 16},
              "interaction": [{"type": "set_state", "target": "marker", "state": "repaired"}]},
-            {"id": "repaired", "collider": False, "interaction": [
+            {"id": "repaired", "collider": False, "sprite": {"asset": "Assets/Art/player.png", "width": 40, "height": 30},
+             "interaction": [
                 {"type": "set_variable", "variable": {"scope": "scene", "name": "checked_marker"}, "value": True}]},
             {"id": "hidden", "visibility": False},
         ],
@@ -259,6 +268,9 @@ return {
     repaired = exact_ticks("repaired-marker", 2, inputs=("interact:marker", "interact:marker"))
     assert repaired["objectStates"]["marker"] == "repaired" and repaired["sceneVariables"]["checked_marker"], repaired
     assert repaired["player"][1] < broken["player"][1] and "marker" not in repaired["audioSources"], repaired
+    before_save, _ = run(inputs=("interact:marker", "interact:save-write"))
+    after_save, _ = run(inputs=("interact:save-read",))
+    assert after_save["objectStates"]["marker"] == "repaired" and after_save["player"] == before_save["player"], after_save
     hidden, _ = run(inputs=("interact:marker", "interact:hide-marker", "interact:save-write"))
     assert hidden["objectStates"]["marker"] == "hidden" and not hidden["sceneVariables"]["checked_marker"], hidden
     saved = read(slots / "slot-2.json")

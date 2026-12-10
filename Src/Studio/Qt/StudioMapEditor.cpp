@@ -4,20 +4,29 @@
 #include "Studio/Qt/Workspace.hpp"
 #include "Studio/HierarchyEditing.hpp"
 #include "Studio/SceneEditing.hpp"
+#include "Core/Gameplay.hpp"
 
 #include <QAction>
 #include <QActionGroup>
 #include <QButtonGroup>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStyle>
+#include <QSpinBox>
 #include <QToolBar>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace cn::studio::qt {
@@ -150,6 +159,34 @@ std::vector<RoomCell> cellsIn(QRect bounds) {
         for (int x=bounds.left();x<=bounds.right();++x) cells.push_back({x,y});
     return cells;
 }
+
+bool stampable(const Json& node) {
+    return sceneObjectType(node)=="Object" && !node.contains("mapItems") && !isTileObject(node) &&
+        !isTileLayerObject(node) && node.contains("x") && node.contains("y");
+}
+
+void translateZone(Json& nodes,QPointF delta) {
+    for (auto& node:nodes) {
+        if (node.contains("x")) node["x"]=node.at("x").get<double>()+delta.x();
+        if (node.contains("y")) node["y"]=node.at("y").get<double>()+delta.y();
+        if (node.contains("children")) translateZone(node.at("children"),delta);
+    }
+}
+
+void nameStamp(Json& nodes,const std::string& suffix) {
+    std::set<std::string> ids;
+    const auto walk=[&](auto& self,Json& children,const auto& action)->void {
+        for (auto& node:children) {
+            action(node);
+            if (node.contains("children")) self(self,node.at("children"),action);
+        }
+    };
+    walk(walk,nodes,[&](Json& node){ ids.insert(node.at("id")); });
+    walk(walk,nodes,[&](Json& node){
+        node["id"]=node.at("id").get<std::string>()+suffix;
+        rewriteObjectLinks(node,[&](const std::string& id,const char*){ return ids.contains(id)?id+suffix:id; });
+    });
+}
 }
 
 void StudioWindow::setupVisualMapEditor() {
@@ -175,6 +212,9 @@ void StudioWindow::setupVisualMapEditor() {
     layout->addLayout(modes);
     const auto setMode=[this](bool planning){
         visualPlanning_=planning;
+        objectTool_=ObjectTool::Off;
+        visualObjectTool_->setCurrentIndex(0);
+        visualCanvas_->setObjectGrid(false);
         visualCanvas_->setTileSelection({});
         visualCanvas_->cancelInteraction();
         refreshVisualMapTools();
@@ -231,6 +271,45 @@ void StudioWindow::setupVisualMapEditor() {
         connect(buttonAction,&QAction::triggered,action,&QAction::trigger);
     }
     layout->addWidget(toolbar);
+    auto* placement=new QHBoxLayout;
+    auto* reference=new QPushButton(tr("Подложка…"),body);
+    reference->setObjectName("visualMapReference");
+    placement->addWidget(reference);
+    visualObjectTool_=new QComboBox(body);
+    visualObjectTool_->setObjectName("visualObjectTool");
+    visualObjectTool_->addItems({tr("Тайлы"),tr("Кисть объектов"),tr("Ряд объектов"),tr("Контур из объектов"),
+                                 tr("Сетка объектов"),tr("Зона объектов")});
+    placement->addWidget(visualObjectTool_);
+    visualObjectBrush_=new QPushButton(tr("Взять выбранный объект"),body);
+    visualObjectBrush_->setObjectName("visualObjectBrush");
+    placement->addWidget(visualObjectBrush_);
+    auto* copy=new QPushButton(tr("Копировать зону"),body);
+    copy->setObjectName("visualObjectCopy");
+    placement->addWidget(copy);
+    auto* paste=new QPushButton(tr("Вставить зону"),body);
+    paste->setObjectName("visualObjectPaste");
+    placement->addWidget(paste);
+    placement->addStretch();
+    layout->addLayout(placement);
+    connect(reference,&QPushButton::clicked,this,[this]{ run([this]{ editVisualMapReference(); }); });
+    connect(visualObjectTool_,&QComboBox::activated,this,[this](int index){
+        objectTool_=ObjectTool(index);
+        visualCanvas_->setObjectGrid(objectTool_!=ObjectTool::Off);
+        visualCanvas_->setTileSelection({});
+        visualCanvas_->cancelInteraction();
+        refreshVisualMapTools();
+        visualCanvas_->setFocus();
+    });
+    connect(visualObjectBrush_,&QPushButton::clicked,this,[this]{ run([this]{
+        if (!document_) return;
+        const auto* node=findNode(document_->data.at("objects"),document_->selected);
+        if (!node || !stampable(*node)) throw std::runtime_error("Выберите объект карты с координатами X и Y");
+        objectBrush_=copySceneObjects(*document_,{document_->selected});
+        objectBrushScene_=sceneId_;
+        refreshVisualMapTools();
+    }); });
+    connect(copy,&QPushButton::clicked,this,[this]{ run([this]{ copyVisualObjectZone(); }); });
+    connect(paste,&QPushButton::clicked,this,[this]{ run([this]{ pasteVisualObjectZone(); }); });
     auto* status=new QHBoxLayout;
     status->setSpacing(6);
     visualMapWarning_=new QLabel(body);
@@ -280,6 +359,9 @@ void StudioWindow::setupVisualMapEditor() {
     connect(fit,&QAction::triggered,visualCanvas_,&MapCanvas::frameMap);
     connect(palette,&QAction::triggered,this,[this]{ openTilePalette(true); });
     connect(visualTools_,&QActionGroup::triggered,this,[this]{
+        objectTool_=ObjectTool::Off;
+        visualObjectTool_->setCurrentIndex(0);
+        visualCanvas_->setObjectGrid(false);
         visualCanvas_->cancelInteraction();
         refreshVisualMapTools();
         visualCanvas_->setFocus();
@@ -338,6 +420,7 @@ void StudioWindow::refreshVisualMap() {
         visualCanvas_->setRootGizmos(document_->data,node);
         if (switched || newGeometry) QTimer::singleShot(0,visualCanvas_,&MapCanvas::frameMap);
     } else visualCanvas_->setMap(std::nullopt,Json::array(),false);
+    refreshVisualMapReference();
     refreshVisualMapTools();
 }
 
@@ -364,7 +447,8 @@ bool StudioWindow::visualBrushAvailable() const {
 void StudioWindow::refreshVisualMapTools() {
     if (!visualMapActive_) return;
     const bool roomEditing=visualRoomEditing();
-    const bool showRoomPanel=visualPlanning_ || roomEditing;
+    const bool placing=objectTool_!=ObjectTool::Off;
+    const bool showRoomPanel=!placing && (visualPlanning_ || roomEditing);
     visualPlanButton_->setChecked(visualPlanning_);
     visualPaintButton_->setChecked(!visualPlanning_);
 
@@ -386,7 +470,7 @@ void StudioWindow::refreshVisualMapTools() {
     visualCanvas_->setRoomHighlight(visualPlanning_ && roomEditing,visualPlanning_ && roomEditing,
         std::nullopt,showRoomPanel?visualRoomPanel_->zone():std::string{});
     visualMapInfo_->setVisible(!showRoomPanel);
-    const auto* layer=showRoomPanel?nullptr:visualPaintLayer();
+    const auto* layer=showRoomPanel || placing?nullptr:visualPaintLayer();
     const auto layerId=layer?layer->name:std::string{};
     if (visualSelectionLayer_!=layerId) {
         visualSelectionLayer_=layerId;
@@ -399,9 +483,16 @@ void StudioWindow::refreshVisualMapTools() {
         const bool usesBrush=mode==MapTool::Brush || mode==MapTool::Fill || mode==MapTool::Rectangle;
         action->setEnabled(mode==MapTool::Hand || (layer && (!usesBrush || brush)));
     }
-    visualCanvas_->setHandTool(!showRoomPanel && visualTool()==MapTool::Hand);
-    visualMapWarning_->setVisible(!showRoomPanel && !layer);
+    visualCanvas_->setHandTool(!placing && !showRoomPanel && visualTool()==MapTool::Hand);
+    visualMapWarning_->setVisible(!placing && !showRoomPanel && !layer);
     if (showRoomPanel) return;
+    if (placing) {
+        visualMapInfo_->setText(objectTool_==ObjectTool::Zone?tr("Выделите прямоугольную зону на карте"):
+            objectBrush_.empty()?tr("Выберите объект в иерархии и нажмите «Взять выбранный объект»"):
+            tr("Объект кисти: %1").arg(QString::fromStdString(objectEditorName(objectBrush_.front()))));
+        visualMapInfo_->setToolTip({});
+        return;
+    }
     if (!layer) {
         visualMapInfo_->setText(tr("Выберите в иерархии объект с компонентом Tile Map 2D, чтобы начать на нем рисовать"));
         visualMapInfo_->setToolTip({});
@@ -416,6 +507,190 @@ void StudioWindow::refreshVisualMapTools() {
 bool StudioWindow::visualRoomEditing() const {
     return visualMapActive_ && visualCanvas_->world() && visualCanvas_->world()->room &&
         (visualPlanning_ || !selectedTileLayer());
+}
+
+fs::path StudioWindow::mapReferencePath(const std::string& scene) const {
+    return project_->root()/".cnovels"/"MapReferences"/
+        (QUrl::toPercentEncoding(QString::fromStdString(scene)).toStdString()+".json");
+}
+
+bool StudioWindow::saveMapReferences(const std::string& scene,Json& serialized,
+                                     const Document& document,const JsonWriter& write) const {
+    auto current=document.data,saved=document.savedData();
+    const auto references=current.value("editorMapReferences",Json::object());
+    if (references!=saved.value("editorMapReferences",Json::object())) write(mapReferencePath(scene),references);
+    for (auto* snapshot:{&serialized,&current,&saved}) snapshot->erase("editorMapReferences");
+    return current!=saved;
+}
+
+void StudioWindow::refreshVisualMapReference() {
+    const auto settings=document_ && !visualMapId_.empty()?
+        document_->data.value("editorMapReferences",Json::object()).value(visualMapId_,Json::object()):Json::object();
+    const auto image=settings.value("referenceImage",std::string{});
+    const auto visible=settings.value("visible",true) && !image.empty();
+    const auto path=visible?project_->asset(image):fs::path{};
+    const auto grid=settings.value("grid",0);
+    visualCanvas_->setMapReference(fs::is_regular_file(path)?path:fs::path{},
+        {settings.value("x",0.),settings.value("y",0.)},settings.value("opacity",1.f),
+        grid==48 || grid==64?grid:0,settings.value("showTiles",true));
+}
+
+void StudioWindow::editVisualMapReference() {
+    if (!document_ || !visualCanvas_->world() || visualMapId_.empty()) return;
+    const auto original=document_->data.value("editorMapReferences",Json::object()).value(visualMapId_,Json::object());
+    auto image=original.value("referenceImage",std::string{});
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Подложка карты"));
+    QFormLayout form(&dialog);
+    QPushButton choose(tr("Выбрать PNG…"),&dialog),clear(tr("Удалить подложку"),&dialog);
+    choose.setObjectName("referenceChooseImage");
+    clear.setObjectName("referenceClearImage");
+    QLineEdit sourcePath(&dialog);
+    sourcePath.setObjectName("referenceSourcePath");
+    sourcePath.setPlaceholderText(image.empty()?tr("Путь к PNG"):
+        QString::fromStdString(fs::path(image).filename().string()));
+    form.addRow(tr("Изображение"),&sourcePath);
+    form.addRow(&choose,&clear);
+    QSpinBox opacity(&dialog),x(&dialog),y(&dialog);
+    opacity.setObjectName("referenceOpacity");
+    opacity.setRange(0,100);
+    opacity.setSuffix("%");
+    opacity.setValue(int(std::round(original.value("opacity",1.)*100)));
+    x.setRange(-1000000,1000000);
+    y.setRange(-1000000,1000000);
+    x.setValue(original.value("x",0));
+    y.setValue(original.value("y",0));
+    QCheckBox visible(tr("Подложка видна"),&dialog),locked(tr("Заблокировать изображение и позицию"),&dialog),
+        showTiles(tr("Показывать тайлы"),&dialog);
+    visible.setObjectName("referenceVisible");
+    locked.setObjectName("referenceLocked");
+    showTiles.setObjectName("referenceShowTiles");
+    visible.setChecked(original.value("visible",true));
+    locked.setChecked(original.value("locked",false));
+    showTiles.setChecked(original.value("showTiles",true));
+    QComboBox grid(&dialog);
+    grid.setObjectName("referenceGrid");
+    grid.addItem(tr("Из карты"),0);
+    grid.addItem("48 px",48);
+    grid.addItem("64 px",64);
+    grid.setCurrentIndex(std::max(0,grid.findData(original.value("grid",0))));
+    form.addRow(tr("Непрозрачность"),&opacity);
+    form.addRow(tr("X"),&x);
+    form.addRow(tr("Y"),&y);
+    form.addRow(tr("Сетка трассировки"),&grid);
+    form.addRow(&visible);
+    form.addRow(&locked);
+    form.addRow(&showTiles);
+    const auto syncLock=[&](bool lock) {
+        for (auto* editor:{static_cast<QWidget*>(&choose),static_cast<QWidget*>(&clear),
+                           static_cast<QWidget*>(&x),static_cast<QWidget*>(&y),static_cast<QWidget*>(&sourcePath)}) editor->setEnabled(!lock);
+    };
+    connect(&locked,&QCheckBox::toggled,&dialog,syncLock);
+    syncLock(locked.isChecked());
+    connect(&choose,&QPushButton::clicked,&dialog,[&]{
+        const auto candidate=QFileDialog::getOpenFileName(&dialog,tr("Подложка карты"),{},tr("PNG (*.png)"));
+        if (candidate.isEmpty()) return;
+        sourcePath.setText(candidate);
+    });
+    connect(&clear,&QPushButton::clicked,&dialog,[&]{
+        image.clear();
+        sourcePath.clear();
+        sourcePath.setPlaceholderText(tr("Путь к PNG"));
+    });
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    if (dialog.exec()!=QDialog::Accepted) return;
+    const auto selected=sourcePath.text().trimmed();
+    if (!selected.isEmpty()) {
+        const auto source=fs::path(selected.toStdU16String());
+        if (QImage(selected,"PNG").isNull()) throw std::runtime_error("Не удалось открыть PNG подложки");
+        const auto bytes=readText(source);
+        const auto digest=QCryptographicHash::hash(QByteArrayView(bytes.data(),qsizetype(bytes.size())),QCryptographicHash::Sha256);
+        image=".cnovels/MapReferences/Images/"+digest.toHex().toStdString()+".png";
+        const auto destination=project_->asset(image);
+        if (!fs::exists(destination)) writeText(destination,bytes);
+    }
+    const Json settings={{"referenceImage",image},{"x",x.value()},{"y",y.value()},{"opacity",opacity.value()/100.},
+        {"grid",grid.currentData().toInt()},{"visible",visible.isChecked()},{"locked",locked.isChecked()},
+        {"showTiles",showTiles.isChecked()}};
+    document_->change([&](Json& scene){ scene["editorMapReferences"][visualMapId_]=settings; });
+    refreshMap();
+}
+
+void StudioWindow::finishVisualObjectStroke(const std::vector<RoomCell>& cells) {
+    const auto* map=editingMap(*document_);
+    if (!map || !visualCanvas_->world()) return;
+    const auto& world=*visualCanvas_->world();
+    const auto grid=visualCanvas_->gestureGridSize();
+    const QRect limits(0,0,(world.columns*world.tileWidth+grid.width()-1)/grid.width(),
+        (world.rows*world.tileHeight+grid.height()-1)/grid.height());
+    const auto a=cells.front(),b=cells.back();
+    const auto area=QRect(QPoint(a.x,a.y),QPoint(b.x,b.y)).normalized().intersected(limits);
+    if (area.isEmpty()) return;
+    if (objectTool_==ObjectTool::Zone) {
+        visualCanvas_->setTileSelection(area);
+        return;
+    }
+    if (objectBrush_.empty()) return;
+    auto positions=objectTool_==ObjectTool::Brush?cells:cellsIn(area);
+    if (objectTool_==ObjectTool::Row) std::erase_if(positions,[&](RoomCell cell){
+        return area.width()>=area.height()?cell.y!=a.y:cell.x!=a.x;
+    });
+    if (objectTool_==ObjectTool::Rectangle) std::erase_if(positions,[&](RoomCell cell){
+        return cell.x!=area.left() && cell.x!=area.right() && cell.y!=area.top() && cell.y!=area.bottom();
+    });
+    std::set<std::pair<int,int>> placed;
+    auto copies=Json::array();
+    const auto& model=objectBrush_.front();
+    const QPointF origin(model.at("x").get<double>(),model.at("y").get<double>());
+    for (const auto cell:positions) {
+        if (!limits.contains(cell.x,cell.y) || !placed.emplace(cell.x,cell.y).second) continue;
+        auto stamp=objectBrush_;
+        nameStamp(stamp,"-stamp-"+std::to_string(cell.x)+"-"+std::to_string(cell.y));
+        translateZone(stamp,QPointF(cell.x*grid.width(),cell.y*grid.height())-origin);
+        for (auto& object:stamp) copies.push_back(std::move(object));
+    }
+    const auto parent=mapItemRoot(document_->data.at("objects"),*map).at("id").get<std::string>();
+    if (!document_->editorLocked.contains(parent) && !pasteSceneObjects(*project_,*document_,parent,std::move(copies),objectBrushScene_).empty())
+        refreshMap();
+}
+
+void StudioWindow::copyVisualObjectZone() {
+    const auto area=visualCanvas_->tileSelection();
+    if (!document_ || objectTool_!=ObjectTool::Zone || !area.isValid() || !visualCanvas_->world()) return;
+    const auto* map=editingMap(*document_);
+    if (!map) return;
+    const auto grid=visualCanvas_->gestureGridSize();
+    const auto& roots=document_->data.at("objects");
+    std::vector<std::string> ids;
+    const auto collect=[&](auto& self,const Json& nodes)->void {
+        for (const auto& node:nodes) {
+            const auto id=node.at("id").get<std::string>();
+            if (document_->editorLocked.contains(id) || document_->isEditorHidden(id)) continue;
+            if (stampable(node) && area.contains(int(std::floor(node.at("x").get<double>()/grid.width())),
+                                                  int(std::floor(node.at("y").get<double>()/grid.height())))) ids.push_back(id);
+            else if (node.contains("children")) self(self,node.at("children"));
+        }
+    };
+    collect(collect,sceneMapChildren(roots,*map));
+    objectZone_=copySceneObjects(*document_,ids);
+    objectZoneScene_=sceneId_;
+    translateZone(objectZone_,{-double(area.x()*grid.width()),-double(area.y()*grid.height())});
+}
+
+void StudioWindow::pasteVisualObjectZone() {
+    if (!document_ || !visualCanvas_->world() || objectZone_.empty() || objectTool_!=ObjectTool::Zone) return;
+    const auto area=visualCanvas_->tileSelection();
+    const auto* map=editingMap(*document_);
+    if (!map || !area.isValid()) return;
+    const auto grid=visualCanvas_->gestureGridSize();
+    auto copies=objectZone_;
+    translateZone(copies,{double(area.x()*grid.width()),double(area.y()*grid.height())});
+    const auto parent=mapItemRoot(document_->data.at("objects"),*map).at("id").get<std::string>();
+    if (!document_->editorLocked.contains(parent) && !pasteSceneObjects(*project_,*document_,parent,std::move(copies),objectZoneScene_).empty())
+        refreshMap();
 }
 
 void StudioWindow::paintVisualTiles(std::span<const RoomCell> cells,std::uint32_t gid) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Core/Project.hpp"
+
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +14,12 @@ namespace cn {
 enum class UiRole { Rpg, VisualNovel, Radio };
 UiRole novelUiRole(std::string_view mode);
 
+struct HudFrame {
+    std::array<int,4> safeArea{};
+    std::array<int,2> size{};
+    int horizontal=0,vertical=0;
+};
+
 struct UiDocument {
     std::filesystem::path path;
     std::string source;
@@ -20,8 +28,13 @@ struct UiDocument {
     int order;
     std::string focus;
     bool modal;
+    std::optional<HudFrame> frame;
+    bool hasPriority=false;
 };
 
+std::array<int,4> hudInsets(const Json& value);
+std::array<int,4> insetViewport(int width,int height,const std::array<int,4>& insets);
+void applyCanvasSettings(UiDocument& document,const Json& settings);
 UiDocument uiDocument(const std::filesystem::path& file,std::optional<UiRole> role={});
 UiDocument uiDocument(const std::filesystem::path& file,std::string source,std::optional<UiRole> role={});
 UiDocument defaultNovelView(const std::filesystem::path& path);

@@ -148,6 +148,21 @@ int main(int argc,char** argv) {
                 "A new project must use the built-in Player and have a Lua scripts directory");
         const auto startup=minimal.scenePath("startup");
         const auto originalStartup=cn::readJson(startup);
+        const cn::Json stateMarker={{"id","state-art"},{"type","Object"},{"x",18},{"y",42},{"state","repaired"},
+            {"states",cn::Json::array({
+                {{"id","broken"},{"label","Repair"}},
+                {{"id","repaired"},{"sprite",{{"width",213},{"anchorX",100.5},{"offsetY",-2}}}}
+            })}};
+        cn::Document stateDocument(startup);
+        stateDocument.change([&](cn::Json& data){ data.at("objects").push_back(stateMarker); });
+        stateDocument.save();
+        const auto stateScene=minimal.readScene("startup");
+        const auto& reloaded=*cn::findNode(stateScene.at("objects"),"state-art");
+        const auto active=cn::applyObjectState(reloaded,cn::readInitialObjectState(reloaded));
+        require(reloaded==stateMarker && active.at("x")==18 && active.at("y")==42 &&
+                active.at("sprite").at("anchorX")==100.5 && cn::applyObjectState(reloaded,"broken").at("label")=="Repair",
+                "State, anchor, offset and interaction label survive document save and reload");
+        cn::writeJson(startup,originalStartup);
         auto gridScene=originalStartup;
         auto& mechanic=gridScene.at("objects").emplace_back(cn::Json{
             {"id","grid-test"},{"type","TopDownMechanic"},{"children",cn::Json::array()}});

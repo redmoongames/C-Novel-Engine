@@ -21,6 +21,7 @@ private:
         float gravity,age,lifetime;
         EffectColor color;
         Weather::Kind kind;
+        float size=2.f;
     };
     float random();
     std::mt19937 generator_;

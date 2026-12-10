@@ -50,6 +50,10 @@ def main(cli, preparer, player, starter):
         (scripts / "redirect.lua").write_text(
             'return {on_start = function() return {load_scene = "chapter"} end}\n', encoding="utf-8")
         (source / "Assets/dynamic.txt").write_text("Kept for dynamic asset use", encoding="utf-8")
+        references = source / ".cnovels/MapReferences"
+        references.mkdir(parents=True)
+        (references / "startup.json").write_text('{"map":{"referenceImage":".cnovels/MapReferences/reference.png"}}', encoding="utf-8")
+        (references / "reference.png").write_bytes(b"Editor-only raster")
         if os.name != "nt":
             outside = work / "outside.txt"
             outside.write_text("Outside project", encoding="utf-8")
@@ -78,6 +82,7 @@ def main(cli, preparer, player, starter):
         for location in external | {"Assets/dynamic.txt"}:
             assert (staged / location).read_bytes() == (source / location).read_bytes(), location
         assert not (staged / "Assets/outside.txt").exists()
+        assert not (staged / ".cnovels/MapReferences").exists()
         inventory = tools["export_input_manifest"](staged)
         paths = {file["path"] for file in inventory["files"]}
         assert external | {"project.cnproj", "Assets/dynamic.txt"} <= paths, inventory

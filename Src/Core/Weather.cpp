@@ -41,10 +41,11 @@ ParticleBurst readParticleBurst(const Json& action) {
     if (!count.is_number_integer() || count<1 || count>128)
         throw std::runtime_error("Particle count must be between 1 and 128");
     ParticleBurst burst{count.get<int>(),action.value("lifetime",.6f),action.value("speed",42.f),
-                        action.value("gravity",60.f),readEffectColor(action.value("color",Json("#FFE5B3")))};
+                        action.value("gravity",60.f),readEffectColor(action.value("color",Json("#FFE5B3"))),
+                        action.value("size",2.f)};
     if (!(burst.lifetime>=.05f && burst.lifetime<=5.f && burst.speed>=0.f && burst.speed<=500.f &&
-          burst.gravity>=-1000.f && burst.gravity<=1000.f))
-        throw std::runtime_error("Invalid particle lifetime, speed or gravity");
+          burst.gravity>=-1000.f && burst.gravity<=1000.f && burst.size>0.f && burst.size<=128.f))
+        throw std::runtime_error("Invalid particle lifetime, speed, gravity or size");
     return burst;
 }
 

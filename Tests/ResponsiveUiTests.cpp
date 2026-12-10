@@ -18,7 +18,7 @@ SDL_Color pixel(SDL_Surface* surface,int x,int y) {
 
 int main(int argc,char** argv) {
     try {
-        require(argc==3,"Expected starter and font paths");
+        require(argc==4,"Expected starter, font and inventory template paths");
         const cn::fs::path project=argv[1],font=argv[2];
         const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
             SDL_CreateSurface(1920,1080,SDL_PIXELFORMAT_RGBA32),SDL_DestroySurface);
@@ -47,6 +47,23 @@ int main(int argc,char** argv) {
             const auto problems=ui.takeDiagnostics();
             if (!problems.empty()) throw std::runtime_error(problems.front());
         };
+        frame(960,540);
+        auto dock=cn::uiDocument(project/"dock.ui",R"(<rml version="2" role="rpg"><head><style>
+            #dock-button { position: absolute; right: 0px; bottom: 0px; width: 40px; height: 24px; }
+            </style></head><body><button id="dock-button" data-action="dock">Dock</button></body></rml>)");
+        cn::applyCanvasSettings(dock,{{"safeArea",{10,15,20,25}},{"size",{120,80}},
+                                      {"anchor","bottom-right"},{"priority",5}});
+        require(dock.hasPriority && dock.order==5,"Canvas priority flows into document ordering");
+        ui.open("dock",dock);
+        frame(960,540);
+        auto dockBounds=ui.bounds("dock-button","dock");
+        require(dockBounds && dockBounds->x==900 && dockBounds->y==491,
+                "The bottom-right Canvas follows the safe area");
+        frame(640,480);
+        dockBounds=ui.bounds("dock-button","dock");
+        require(dockBounds && dockBounds->x==580 && dockBounds->y==431,
+                "Anchored Canvas reflows on a viewport resize");
+        ui.close("dock");
         frame(960,540);
         const auto wide=*ui.bounds("counters");
         require(wide.w>wide.h*3,"The wide HUD must stack its counters horizontally");
@@ -371,6 +388,49 @@ int main(int argc,char** argv) {
         const auto content=pixel(surface.get(),85,35);
         require(content.g>30 && content.g<230 && content.b>20,"Content blur must soften and blend its edges");
         require(ui.takeDiagnostics().empty(),"Blur and its composition must produce no render warnings");
+        ui.clear();
+        const auto inventory=cn::uiDocument(project/"Assets/UI/inventory-grid.ui",cn::readText(argv[3]),cn::UiRole::Rpg);
+        state.itemContainers={{"bag","Bag",{},{},{}}};
+        cn::UiItemSlot first,second;
+        first.index=1;
+        first.count=4;
+        first.quality=2;
+        first.name="Wood";
+        first.description="A stack of wood";
+        first.container=second.container="bag";
+        first.dropKey="bag 1";
+        second.index=2;
+        second.dropKey="bag 2";
+        state.itemSlots={first,second};
+        ui.setState(state);
+        ui.open("hud:custom-inventory",inventory);
+        frame(480,270);
+        const auto slotOne=ui.bounds("item-slot-bag-1"),slotTwo=ui.bounds("item-slot-bag-2");
+        require(slotOne && slotTwo && slotTwo->x>slotOne->x,"The inventory template places slots in a grid");
+        const SDL_FPoint from{slotOne->x+slotOne->w/2,slotOne->y+slotOne->h/2};
+        const SDL_FPoint to{slotTwo->x+slotTwo->w/2,slotTwo->y+slotTwo->h/2};
+        SDL_Event mouseDown{},mouseUp{},mouseMove{};
+        mouseDown.type=SDL_EVENT_MOUSE_BUTTON_DOWN;
+        mouseUp.type=SDL_EVENT_MOUSE_BUTTON_UP;
+        mouseMove.type=SDL_EVENT_MOUSE_MOTION;
+        mouseDown.button.button=SDL_BUTTON_RIGHT;
+        require(ui.pointer(mouseDown,from) && ui.takeActions()==std::vector<std::string>{"items.context bag 1"},
+                "The inventory template wires slots to the container context menu");
+        mouseDown.button.button=mouseUp.button.button=SDL_BUTTON_LEFT;
+        ui.pointer(mouseDown,from);
+        ui.pointer(mouseMove,{from.x+8,from.y});
+        ui.pointer(mouseMove,to);
+        ui.pointer(mouseUp,to);
+        require(ui.takeActions()==std::vector<std::string>{"items.move bag 1 bag 2"},
+                "Dragging between rendered slots dispatches an inventory transfer");
+        state.itemSlots.front().contextMenu=true;
+        state.itemMenu={{"split-stack","Split",{},{}, "items.half bag 1"},
+                        {"merge-stack","Merge",{},{}, "items.collect bag 1"}};
+        ui.setState(state);
+        frame(480,270);
+        require(ui.activate("split-stack") && ui.activate("merge-stack") &&
+                ui.takeActions()==std::vector<std::string>{"items.half bag 1","items.collect bag 1"},
+                "The grid context menu dispatches split and merge actions");
         std::cout << "Responsive layout, density, C++ controls, modal input and overlay layering verified\n";
         return 0;
     } catch (const std::exception& error) {

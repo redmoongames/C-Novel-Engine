@@ -67,7 +67,7 @@ void validateCanvasTarget(const Project& project,const Json& roots,const std::st
         throw std::runtime_error("Expected a version 2 RPG Canvas: "+id);
 }
 
-void validateNodes(const Project& project, const Json& nodes, std::set<std::string>& ids, const ObjectMetadata& metadata,
+void validateNodes(const Project& project, const Json& nodes, std::map<std::string,std::string>& ids, const ObjectMetadata& metadata,
                    const ItemCatalog& items,const Json& game,const Json& scene,std::string_view sceneId,Json& issues,bool parentEnabled,
                    const Json* parent=nullptr,bool inMap=false,const Json* roots=nullptr) {
     if (!nodes.is_array()) throw std::runtime_error("objects must be an array");
@@ -75,8 +75,17 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
     for (const auto& node : nodes) {
         const auto id = node.at("id").get<std::string>();
         const auto type = sceneObjectType(node);
-        if (id.empty() || !ids.insert(id).second) throw std::runtime_error("Duplicate or empty object ID: " + id);
+        const auto displayType=type=="Interface"?"Canvas":type;
+        if (id.empty()) throw std::runtime_error("Empty object ID on "+displayType);
+        const auto [used,added]=ids.emplace(id,displayType);
+        if (!added) throw std::runtime_error("Duplicate object ID: "+id+" ("+used->second+" and "+displayType+")");
         if (node.contains("enabled") && !node.at("enabled").is_boolean()) throw std::runtime_error("Invalid enabled field: " + id);
+        if (const auto bounds=node.find("colliderBounds");bounds!=node.end()) {
+            if (!bounds->is_array() || bounds->size()!=4 || std::ranges::any_of(*bounds,[](const Json& value){
+                return !value.is_number() || !std::isfinite(value.get<float>());
+            }) || bounds->at(2)<=0 || bounds->at(3)<=0)
+                throw std::runtime_error(id+" colliderBounds requires [x, y, width, height] with positive size");
+        }
         if (type=="TopDownMechanic") {
             if (parent) throw std::runtime_error(id+" requires a scene root");
             if (node.contains("tileSize")) readTileSize(node.at("tileSize"));
@@ -149,8 +158,11 @@ void validateNodes(const Project& project, const Json& nodes, std::set<std::stri
                 (!input.empty() && input!="modal" && input!="overlay"))
                 throw std::runtime_error(id+" has invalid Canvas settings");
             const auto file=project.asset(asset);
-            if (file.extension()!=".ui" || uiDocument(file).version!=2)
+            if (file.extension()!=".ui")
                 throw std::runtime_error(id+" requires a version 2 .ui asset for Canvas settings");
+            auto document=uiDocument(file);
+            if (document.version!=2) throw std::runtime_error(id+" requires a version 2 .ui asset for Canvas settings");
+            applyCanvasSettings(document,canvas);
         }
         bool textNovel=false;
         if (type=="VisualNovel") {
@@ -1101,6 +1113,7 @@ Json Project::validate() const {
     for (const auto& [id, file] : data.at("scenes").items()) {
         try {
             const auto scene = readScene(id);
+            if (scene.contains("hudSafeArea")) hudInsets(scene.at("hudSafeArea"));
             if (scene.at("schema") != 1 || scene.at("id") != id) throw std::runtime_error("Mismatched scene schema or ID");
             validateSceneMusic(*this,readSceneMusic(scene));
             const auto weather=readWeather(scene);
@@ -1125,7 +1138,7 @@ Json Project::validate() const {
                     issues.push_back({{"code","scene.reference"},{"severity","error"},{"path",file},{"scene",id},
                                       {"field","backgroundMap"},{"message","Unavailable background map: "+backgroundMap}});
             }
-            std::set<std::string> ids{"scene"};
+            std::map<std::string,std::string> ids{{"scene","Scene"}};
             validateNodes(*this,scene.at("objects"),ids,metadata,items,variableDefaults(data),variableDefaults(scene),id,issues,true);
         } catch (const std::exception& error) {
             issues.push_back({{"path", file}, {"scene",id}, {"message", error.what()}});

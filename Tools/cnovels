@@ -141,26 +141,30 @@ def project_map_objects(resource, instance, scene_id, scoped):
     aliases = instance.get("mapObjectAliases", {})
     if not isinstance(aliases, dict) or not all(isinstance(item, str) for item in aliases.values()):
         raise ValueError(f"Invalid Map 2D object aliases on {instance_id}")
-    remap, used = {original: instance_id}, {instance_id}
+    remap, used = {original: instance_id}, {instance_id: "Map2D"}
 
     def objects(node):
         yield node
         for child in node.get("children", []):
             yield from objects(child)
 
-    def record(local):
+    def record(local, kind):
         projected = aliases.get(local, prefix + local) if scoped else local
-        if not local or local in remap or projected in used:
-            raise ValueError(f"Duplicate or empty Map 2D object ID: {local}")
+        if not local or not projected:
+            raise ValueError(f"Empty Map 2D object ID on {kind}")
+        previous = used.get(remap.get(local, projected))
+        if previous is not None:
+            raise ValueError(f"Duplicate Map 2D object ID: {local} ({previous} and {kind})")
         remap[local] = projected
-        used.add(projected)
+        used[projected] = kind
 
     nodes = list(objects(obj))
     folders = {key: folder for key, folder in resource.get("editorFolders", {}).items() if folder["owner"] == original}
     for child in nodes[1:]:
-        record(child["id"])
+        kind = child["type"]
+        record(child["id"], "Canvas" if kind == "Interface" else kind)
     for key in folders:
-        record(key)
+        record(key, "EditorFolder")
 
     link_actions = {"start_novel", "toggle_light", "play_audio", "stop_audio", "set_audio_enabled"}
     for node in nodes:
@@ -557,9 +561,13 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
                 speed = movement.get("speed", 86)
                 if type(speed) not in (int, float) or not 1 <= speed <= 500 or type(movement.get("enabled", True)) is not bool:
                     issues.append({"path": scene, "message": f"{key} has invalid Movement settings"})
-            if key in ids or not key:
-                issues.append({"path": scene, "message": f"Duplicate or empty object ID: {key}"})
-            ids.add(key)
+            display_type = "Canvas" if kind == "Interface" else kind
+            if not key:
+                issues.append({"path": scene, "message": f"Empty object ID on {display_type}"})
+            elif key in ids:
+                issues.append({"path": scene, "message": f"Duplicate object ID: {key} ({ids[key]} and {display_type})"})
+            else:
+                ids[key] = display_type
             tag = node.get("tag", "Untagged")
             layer = node.get("layer", 0)
             if not isinstance(tag, str) or tag not in tags:
@@ -729,7 +737,7 @@ def validate(root, manifest, dependencies=None, *, map_resources=None):
                     issues.append({"path": file, "message": f"Unavailable {field}: {map_id!r}"})
             if scene["schema"] != 1 or scene["id"] != key:
                 issues.append({"path": file, "message": "Mismatched scene schema or ID"})
-            visit(scene["objects"], {"scene"}, file)
+            visit(scene["objects"], {"scene": "Scene"}, file)
     return issues
 
 
@@ -1338,6 +1346,8 @@ def studio(args):
             shutil.copy2(Path(__file__).resolve(), tools/"cnovels")
             shutil.copy2(Path(__file__).resolve().with_name("AgentCommands.json"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("unity_sprites.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("grid_migration.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("unity_scene.py"), tools)
             shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
@@ -1745,6 +1755,16 @@ def main():
     importer.add_argument("source",type=Path)
     importer.add_argument("--output",type=Path,default=Path("Assets/ImportedSprites"))
     importer.add_argument("--atlas-size",type=int,default=2048)
+    unity_scene=commands.add_parser("import-unity-scene",help="create a scene from Unity prefab placements")
+    unity_scene.add_argument("project")
+    unity_scene.add_argument("source",type=Path)
+    grid=commands.add_parser("migrate-grid",help="scale world coordinates in a project copy")
+    grid.add_argument("project")
+    grid.add_argument("--from",dest="source",type=int,required=True)
+    grid.add_argument("--to",dest="target",type=int,required=True)
+    grid.add_argument("--output",type=Path)
+    grid.add_argument("--dry-run",action="store_true",help="print the plan without writing files")
+    grid.add_argument("--report",type=Path,help="write the report when a copy is created")
     play=commands.choices["play"]
     for option in ("player","scene","map","novel","novel-entry","expect-scene","font","state","shot","lang"):
         play.add_argument("--"+option)
@@ -1799,6 +1819,13 @@ def main():
     if args.command=="migrate-hierarchy": return migrate_hierarchy(args)
     if args.command=="migrate-maps": return migrate_maps(args)
     root,manifest=project(args.project)
+    if args.command=="migrate-grid":
+        sys.dont_write_bytecode=True
+        from grid_migration import migrate_grid
+        return migrate_grid(args,project_file_path(args.project),manifest,read,write,within,validate_for_tools)
+    if args.command=="import-unity-scene":
+        from unity_scene import import_unity_scene
+        return import_unity_scene(project_file_path(args.project),manifest,args.source,read,write,within,validate_for_tools)
     if args.command=="import-unity":
         from unity_sprites import import_unity
         return import_unity(root,args.source,args.output,args.atlas_size)

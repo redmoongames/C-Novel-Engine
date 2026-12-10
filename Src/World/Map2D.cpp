@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace cn {
 namespace {
@@ -466,6 +467,37 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
         region=spriteRegion(artworkProperties);
         flip=artworkProperties.value("flipX",false);
     }
+    if (const auto reference=node.find(stateSpriteReferenceField);reference!=node.end()) {
+        SDL_FRect base{rect.x,rect.y,reference->value("width",node.value("width",defaultWidth)),
+                      reference->value("height",node.value("height",16.f))};
+        auto baseFootprint=base;
+        if (fs::path(reference->value("asset",std::string{})).extension()==".furniture") {
+            Json referenceNode={{"x",rect.x},{"y",rect.y},{"id",id},{"type","Object"},{"sprite",*reference}};
+            if (node.contains("width")) referenceNode["width"]=node.at("width");
+            if (node.contains("height")) referenceNode["height"]=node.at("height");
+            Map2D geometry;
+            geometry.tileWidth=map.tileWidth;
+            geometry.tileHeight=map.tileHeight;
+            loadFurniture(geometry,project,referenceNode,true,id,layer,furnitureAssets);
+            const auto& furniture=geometry.furniture.at(id);
+            base=furniture.artwork;
+            baseFootprint=furniture.footprint;
+        }
+        footprint=baseFootprint;
+        footprint.w=node.value("width",footprint.w);
+        footprint.h=node.value("height",footprint.h);
+        artwork.x=base.x+reference->value("anchorX",base.w*.5f)
+            -artworkProperties.value("anchorX",artwork.w*.5f)+artworkProperties.value("offsetX",0.f);
+        artwork.y=base.y+reference->value("anchorY",base.h)
+            -artworkProperties.value("anchorY",artwork.h)+artworkProperties.value("offsetY",0.f);
+    } else {
+        artwork.x+=artworkProperties.value("offsetX",0.f);
+        artwork.y+=artworkProperties.value("offsetY",0.f);
+    }
+    if (node.contains("colliderBounds")) {
+        const auto& box=node.at("colliderBounds");
+        footprint={rect.x+box.at(0).get<float>(),rect.y+box.at(1).get<float>(),box.at(2),box.at(3)};
+    }
     auto plane=Plane::Depth;
     if (kind==FurnitureKind::Ceiling) {
         plane=Plane::Ceiling;
@@ -479,10 +511,20 @@ void loadFurniture(Map2D& map,const Project& project,const Json& node,bool objec
         const auto cover=plane==Plane::Ceiling?std::optional{footprint}:std::nullopt;
         const auto opacity=std::clamp(artworkProperties.value("coveredOpacity",.5f),0.f,1.f);
         const auto drawDepth=depth(artwork);
-        map.sprites.push_back({artwork,image,drawDepth,region,flip,id,layer,plane,cover,opacity});
+        MapSprite sprite{artwork,image,drawDepth,region,flip,id,layer,plane,cover,opacity};
+        sprite.rotation=artworkProperties.value("rotation",0.f);
+        sprite.rotationCenter={rect.x-artwork.x,rect.y-artwork.y};
+        sprite.flipY=artworkProperties.value("flipY",false);
+        sprite.sortingLayer=artworkProperties.value("sortingLayer",0);
+        sprite.sortingOrder=artworkProperties.value("sortingOrder",0);
+        map.sprites.push_back(sprite);
         const auto overlay=artworkProperties.value("overlayAsset",std::string{});
-        if (!overlay.empty()) map.sprites.push_back({artwork,project.asset(overlay),drawDepth,
-                                                     node.contains("health")?region:std::nullopt,node.contains("health") && flip,id,layer,plane,cover,opacity});
+        if (!overlay.empty()) {
+            sprite.image=project.asset(overlay);
+            sprite.source=node.contains("health")?region:std::nullopt;
+            sprite.flipX=node.contains("health") && flip;
+            map.sprites.push_back(std::move(sprite));
+        }
     }
     if (!id.empty() && (!object || node.contains("sprite") || node.value("collider",false)))
         map.furniture.emplace(id,MapFurniture{artwork,footprint,std::move(surface),kind});
@@ -757,6 +799,15 @@ MapPropArtwork readMapProp(const Project& project,const Map2D& map,const Json& o
     if (!geometry.props.contains(id) || geometry.sprites.empty())
         throw std::runtime_error("A placeable prefab needs a Sprite and a solid floor footprint");
     return {std::move(geometry.furniture.at(id)),std::move(geometry.sprites),!geometry.casters.empty()};
+}
+
+std::vector<MapSprite> previewObjectState(const Project& project,const Json& node,std::string_view state,int tileSize) {
+    auto active=applyObjectState(node,state);
+    Map2D geometry;
+    geometry.tileWidth=geometry.tileHeight=tileSize;
+    std::map<fs::path,Json> furnitureAssets;
+    loadFurniture(geometry,project,active,true,node.at("id"),0,furnitureAssets);
+    return std::move(geometry.sprites);
 }
 
 void addMapProp(Map2D& map,const std::string& id,SDL_FPoint position,MapPropArtwork artwork) {
@@ -1101,6 +1152,7 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
     const auto y1=static_cast<int>(std::clamp(std::ceil((view.origin.y+view.height/view.scale-top)/map.tileHeight),0.f,float(map.rows)));
     const auto tileTime=view.tileTimeMs.value_or(SDL_GetTicks());
     const auto tiles = [&](const std::vector<TileLayer>& layers,bool authoredOnly=false) {
+        if (!view.showTiles) return;
         for (const auto& layer : layers) {
             if (authoredOnly && !layer.authored) continue;
             for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
@@ -1152,6 +1204,13 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
         fill({0, 0, float(map.columns * map.tileWidth), float(map.rows * map.tileHeight)},
              view.colors.floor.value_or(map.floor));
         SDL_SetRenderDrawBlendMode(renderer,blend);
+        if (!view.referenceImage.empty()) {
+            auto* texture=image(renderer,view.referenceImage);
+            const auto dst=projectRect({view.referencePosition.x,view.referencePosition.y,float(texture->w),float(texture->h)});
+            SDL_SetTextureAlphaModFloat(texture,view.referenceOpacity);
+            SDL_RenderTexture(renderer,texture,nullptr,&dst);
+            SDL_SetTextureAlphaModFloat(texture,1.f);
+        }
         if (!map.room || !map.room->decor) tiles(map.back);
         for (const auto& wall : map.walls) fill(wall, {86, 80, 105, 255});
         if (map.room && map.room->decor) {
@@ -1177,7 +1236,7 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
     std::vector<const MapSprite*> surfaces,visible,ceilings;
     const auto offer = [&](const MapSprite& sprite) {
         const auto dst = projectRect(sprite.bounds);
-        if (!SDL_HasRectIntersectionFloat(&screen,&dst)) return;
+        if (sprite.rotation==0.f && !SDL_HasRectIntersectionFloat(&screen,&dst)) return;
         auto& queue=sprite.plane==Plane::Surface?surfaces:sprite.plane==Plane::Ceiling?ceilings:visible;
         queue.push_back(&sprite);
     };
@@ -1199,8 +1258,11 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
                 SDL_GetTextureAlphaModFloat(tex,&alpha);
                 SDL_SetTextureAlphaModFloat(tex,alpha*opacity);
             }
-            if (sprite->flipX) SDL_RenderTextureRotated(renderer, tex, source, &dst, 0, nullptr, SDL_FLIP_HORIZONTAL);
-            else SDL_RenderTexture(renderer, tex, source, &dst);
+            const auto flip=static_cast<SDL_FlipMode>((sprite->flipX?SDL_FLIP_HORIZONTAL:0)|(sprite->flipY?SDL_FLIP_VERTICAL:0));
+            const SDL_FPoint pivot{sprite->rotationCenter.x*view.scale,sprite->rotationCenter.y*view.scale};
+            if (flip!=SDL_FLIP_NONE || sprite->rotation!=0.f)
+                SDL_RenderTextureRotated(renderer,tex,source,&dst,sprite->rotation,&pivot,flip);
+            else SDL_RenderTexture(renderer,tex,source,&dst);
             if (opacity!=1.f) SDL_SetTextureAlphaModFloat(tex,alpha);
         } else if (sprite == &hero) {
             fill({player.x - 4, player.y - 8, 8, 12}, {111, 199, 177, 255});
@@ -1229,7 +1291,9 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
         }
     }
     if (drawPlayer && included(map.playerLayer) && !suppressed(map.playerObjectId)) offer(hero);
-    std::stable_sort(visible.begin(), visible.end(), [](const auto* a, const auto* b) { return a->depth < b->depth; });
+    std::stable_sort(visible.begin(),visible.end(),[](const auto* a,const auto* b){
+        return std::tie(a->sortingLayer,a->sortingOrder,a->depth)<std::tie(b->sortingLayer,b->sortingOrder,b->depth);
+    });
     for (const auto* sprite : visible) renderSprite(sprite);
     if (included(map.layer)) tiles(map.front);
     for (const auto* sprite : ceilings) renderSprite(sprite);

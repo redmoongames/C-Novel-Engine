@@ -826,6 +826,11 @@ void StudioWindow::unloadProject() {
     pendingProjectSave_.reset();
     unsavedSceneGroups_.clear();
     assetEditors_.clear();
+    objectBrush_=nullptr;
+    objectZone_=nullptr;
+    objectTool_=ObjectTool::Off;
+    visualObjectTool_->setCurrentIndex(0);
+    visualCanvas_->setObjectGrid(false);
     activeAsset_=nullptr;
     document_=nullptr;
     canvas_=nullptr;
@@ -1235,7 +1240,11 @@ void StudioWindow::addObjectPrefab(const std::string& asset) {
 }
 
 Document StudioWindow::readSceneDocument(const std::string& id,bool reportRecovery) {
-    Document document(project_->scenePath(id),[this](Json& scene){ loadMapAssetDrafts(*project_,scene); });
+    Document document(project_->scenePath(id),[this,&id](Json& scene){
+        loadMapAssetDrafts(*project_,scene);
+        const auto reference=mapReferencePath(id);
+        if (fs::is_regular_file(reference)) scene["editorMapReferences"]=readJson(reference);
+    });
     const auto draft=draftPath(*project_,id);
     if (fs::is_regular_file(draft)) {
         try {
@@ -1323,6 +1332,8 @@ void StudioWindow::bindMapCanvas(const std::string& id,MapCanvas* canvas) {
         using Gesture=MapCanvas::GridGesture;
         if (sceneId_!=id || activeAsset_ || !canvas->world()) return Gesture::None;
         if (canvas==visualCanvas_) {
+            if (objectTool_!=ObjectTool::Off)
+                return objectTool_==ObjectTool::Brush?Gesture::Stroke:Gesture::Rectangle;
             if (visualPlanning_) {
                 if (!visualRoomEditing()) return Gesture::None;
                 const auto tool=visualRoomPanel_->tool();
@@ -1349,6 +1360,7 @@ void StudioWindow::bindMapCanvas(const std::string& id,MapCanvas* canvas) {
     canvas->onGridStroke=[this,id,canvas](const std::vector<RoomCell>& cells,Qt::KeyboardModifiers mods){
         run([&]{
             if (sceneId_!=id || activeAsset_ || !canvas->world() || cells.empty()) return;
+            if (canvas==visualCanvas_ && objectTool_!=ObjectTool::Off) { finishVisualObjectStroke(cells); return; }
             if (canvas==visualCanvas_ && !visualPlanning_) { finishVisualStroke(cells,mods); return; }
             paintRoomPlan(canvas,cells,mods);
         });
@@ -3183,7 +3195,7 @@ void StudioWindow::saveProjectDocuments(std::set<std::string,std::less<>> scenes
         auto serialized=document.data;
         saveSceneAssets(serialized,collectJson,&document.savedData());
         auto revision=document.baseRevision();
-        if (document.dirty()) {
+        if (saveMapReferences(scene,serialized,document,collectJson)) {
             collectJson(document.path,serialized);
             revision=transaction.writes.at(fs::weakly_canonical(document.path));
         }

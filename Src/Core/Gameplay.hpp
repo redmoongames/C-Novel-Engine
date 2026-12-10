@@ -48,6 +48,7 @@ PortableProp readPortableProp(const Json& node);
 void validateInteractionConditions(const Json& conditions);
 std::optional<InteractionAction::Kind> canvasAction(std::string_view kind);
 std::optional<VariableRef> objectStateVariable(const Json& node);
+inline constexpr auto stateSpriteReferenceField="stateSpriteReference";
 std::string readInitialObjectState(const Json& node,const Json* game=nullptr,const Json* scene=nullptr);
 Json applyObjectState(const Json& node,std::string_view state);
 Json variableDefaults(const Json& document);

@@ -75,6 +75,10 @@ struct MapSprite {
     std::optional<SDL_FRect> cover;
     float coveredOpacity = .5f;
     float opacity = 1.f;
+    float rotation=0.f;
+    SDL_FPoint rotationCenter{};
+    bool flipY=false;
+    int sortingLayer=0,sortingOrder=0;
 };
 
 struct MapDoor {
@@ -192,6 +196,7 @@ SDL_FRect doorBounds(const Json& node, int tileWidth, int tileHeight);
 MapSprite playerSprite(const Map2D& map, SDL_FPoint position, SDL_Point facing, float walkTime = 0.f);
 bool canWalk(const Map2D& map, SDL_FRect body);
 MapPropArtwork readMapProp(const Project& project,const Map2D& map,const Json& object);
+std::vector<MapSprite> previewObjectState(const Project& project,const Json& node,std::string_view state,int tileSize);
 void addMapProp(Map2D& map,const std::string& id,SDL_FPoint position,MapPropArtwork artwork);
 void moveMapProp(Map2D& map,const std::string& id,SDL_FPoint position);
 float cameraOffset(float center, float frame, float world);
@@ -210,6 +215,10 @@ struct MapViewport {
         std::span<const std::string> lightIds{};
     } colors{};
     std::optional<std::uint64_t> tileTimeMs;
+    fs::path referenceImage;
+    SDL_FPoint referencePosition{};
+    float referenceOpacity=1.f;
+    bool showTiles=true;
 };
 
 class MapRenderer {

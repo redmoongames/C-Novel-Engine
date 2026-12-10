@@ -175,7 +175,11 @@ void editInspector(const Project& project,Document& document,const Map2D* map,
                 if (asset.extension()!=".ui" || uiDocument(asset).version!=2)
                     throw std::runtime_error("Настройки экземпляра требуют .ui версии 2");
                 if (edit.field=="reset") node->erase("canvas");
-                else setProperty((*node)["canvas"],edit);
+                else {
+                    setProperty((*node)["canvas"],edit);
+                    auto layout=uiDocument(asset);
+                    applyCanvasSettings(layout,node->at("canvas"));
+                }
                 continue;
             }
             const auto type=sceneObjectType(*node);

@@ -96,6 +96,7 @@ Project stagePlaytestProject(const Project& source,const fs::path& destination,
         if (readText(path)!=document.baseRevision())
             throw std::runtime_error("Scene "+id+" was changed outside Studio. Reopen it before Play.");
         auto scene=document.data;
+        scene.erase("editorMapReferences");
         saveSceneMapAssets(staged,scene,collectJson,&document.savedData());
         collectJson(path,scene);
     }

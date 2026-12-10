@@ -63,11 +63,11 @@ return {
 """, encoding="utf-8")
     scene["objects"].extend([
         {"id": "bag-controller", "type": "Object", "script": {"asset": str(lua.relative_to(project)), "mode": "gameplay"}},
-        {"id": "containers", "type": "Interface", "asset": "Assets/UI/containers.ui", "canvas": {"openOnStart": False}},
+        {"id": "containers", "type": "Interface", "asset": "Assets/UI/inventory-grid.ui", "canvas": {"openOnStart": False}},
     ])
     write(project / manifest["scenes"]["interactions"], scene)
-    template = Path(__file__).resolve().parents[1] / "Templates/Starter/Assets/UI/containers.ui"
-    shutil.copyfile(template, project / "Assets/UI/containers.ui")
+    template = Path(__file__).resolve().parents[1] / "Templates/Starter/Assets/UI/inventory-grid.ui"
+    shutil.copyfile(template, project / "Assets/UI/inventory-grid.ui")
     markup = hud.read_text(encoding="utf-8")
     hud.write_text(markup.replace("</body>",
                    '<button id="fill-bag" data-action="script_event bag-controller populate">Fill</button>'
@@ -82,6 +82,8 @@ return {
     assert inventory["containers"]["box"]["selected"] == 1 and before["openCanvases"][-1] == "containers", before
     restored = replay("start", "--activate", "quest-resume", "--save", save)
     assert restored["itemContainers"] == inventory, restored
+    closed = replay("interactions", "--activate", "open-bag", "--input", "activate:inventory-grid-close")
+    assert "containers" not in closed["openCanvases"], closed
 
 
 def progression_workflow(preparer, project, manifest, scene, hud, replay, scratch):

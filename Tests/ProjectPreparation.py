@@ -54,6 +54,11 @@ def main(compiler, cli, tutorials):
         manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
         prepared = prepare([compiler, novel], os.environ)
         assert prepared["ok"], prepared
+        references = novel / ".cnovels/MapReferences"
+        references.mkdir(parents=True)
+        (references / "startup.json").write_text('{"map":{"referenceImage":".cnovels/MapReferences/reference.png"}}', encoding="utf-8")
+        shutil.copyfile(novel / "Assets/Art/room.png", references / "reference.png")
+        assert prepare([compiler, novel], os.environ)["files"] == prepared["files"]
         assert {"Extra/styles.rcss", "Extra/texture.png", "Extra/dynamic.txt"}.issubset(prepared["files"]), prepared
         assert {"file": "Extra/styles.rcss"} in prepared["incoming"]["assets"]["Extra/texture.png"], prepared
         assert any(edge["file"] == "Assets/UI/menu.ui" and edge["field"] == "data-action"

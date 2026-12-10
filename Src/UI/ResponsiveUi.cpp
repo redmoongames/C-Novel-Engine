@@ -456,6 +456,26 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
     Json gameVariables=Json::object(),sceneVariables=Json::object();
     Rml::DataModelHandle model;
     std::map<std::string,Rml::ElementDocument*> documents;
+    std::map<std::string,HudFrame> frames;
+
+    void layoutFrame(const std::string& id,const HudFrame& frame,int width,int height) {
+        const auto available=insetViewport(width,height,frame.safeArea);
+        const auto w=frame.size[0]?std::min(frame.size[0],available[2]):available[2];
+        const auto h=frame.size[1]?std::min(frame.size[1],available[3]):available[3];
+        const auto left=available[0]+(available[2]-w)*frame.horizontal/2;
+        const auto top=available[1]+(available[3]-h)*frame.vertical/2;
+        auto* document=documents.at(id);
+        document->SetProperty("position","absolute");
+        document->SetProperty("margin","0px");
+        document->SetProperty("box-sizing","border-box");
+        document->SetProperty("overflow","hidden");
+        document->SetProperty("left",std::to_string(left)+"px");
+        document->SetProperty("top",std::to_string(top)+"px");
+        document->SetProperty("right","auto");
+        document->SetProperty("bottom","auto");
+        document->SetProperty("width",std::to_string(w)+"px");
+        document->SetProperty("height",std::to_string(h)+"px");
+    }
     std::vector<std::string> actions,diagnostics;
     std::string language,languageBadge;
     bool languageMenu=false;
@@ -600,7 +620,11 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         for (auto* element=event.GetTargetElement();element;element=element->GetParentNode()) {
             const auto action=element->GetAttribute<Rml::String>("data-action",{});
             if (!action.empty() && element->IsVisible() && !element->HasAttribute("disabled")) {
-                actions.push_back(action);
+                if (action=="close_ui self") {
+                    for (const auto& [id,document]:documents)
+                        if (document==element->GetOwnerDocument() && id.starts_with("hud:"))
+                            actions.push_back("close_ui "+id.substr(4));
+                } else actions.push_back(action);
                 break;
             }
         }
@@ -737,7 +761,12 @@ void ResponsiveUi::open(std::string id,const UiDocument& document,bool takeFocus
     if (!loaded) throw std::runtime_error("RmlUi could not open "+utf8(document.path));
     close(id);
     const auto focusDocument=takeFocus || ui.documents.empty() || document.modal;
-    ui.documents.emplace(std::move(id),loaded);
+    ui.documents.emplace(id,loaded);
+    if (document.frame) {
+        ui.frames.emplace(id,*document.frame);
+        const auto dimensions=ui.context->GetDimensions();
+        ui.layoutFrame(id,*document.frame,dimensions.x,dimensions.y);
+    }
     loaded->SetProperty("z-index",std::to_string(document.order));
     if (!ui.language.empty() && !loaded->HasAttribute("lang")) loaded->SetAttribute("lang",ui.language);
     if (ui.translate)
@@ -764,6 +793,7 @@ void ResponsiveUi::close(const std::string& id) {
     if (found==ui.documents.end()) return;
     found->second->Close();
     ui.documents.erase(found);
+    ui.frames.erase(id);
 }
 
 void ResponsiveUi::setModal(const std::string& id,bool modal) {
@@ -775,6 +805,7 @@ void ResponsiveUi::setModal(const std::string& id,bool modal) {
 void ResponsiveUi::clear() {
     auto& ui=*impl_;
     ui.context->UnloadAllDocuments();
+    ui.frames.clear();
     ui.documents.clear();
     ui.actions.clear();
     ui.languageMenu=false;
@@ -925,7 +956,10 @@ void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory&
 void ResponsiveUi::render(int width,int height,float density,FrameProfile* profile) {
     auto& ui=*impl_;
     const FileScope files(ui.root,ui.sources,ui.diagnostics);
-    if (ui.context->GetDimensions()!=Rml::Vector2i(width,height)) ui.context->SetDimensions({width,height});
+    if (ui.context->GetDimensions()!=Rml::Vector2i(width,height)) {
+        ui.context->SetDimensions({width,height});
+        for (const auto& [id,frame]:ui.frames) ui.layoutFrame(id,frame,width,height);
+    }
     if (density>0.f && ui.context->GetDensityIndependentPixelRatio()!=density)
         ui.context->SetDensityIndependentPixelRatio(density);
     SDL_Rect previousClip{};

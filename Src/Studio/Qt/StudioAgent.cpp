@@ -253,10 +253,11 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
         for (const auto& entry:scenes) {
             const auto& target=documents_.at(entry).document;
             revisions[entry]=draftRevision(*project_,target);
-            if (target.dirty()) track(target.path);
             if (sceneNeedsSave(target)) {
                 auto sceneData=target.data;
-                saveSceneAssets(sceneData,[&](const fs::path& path,const Json&){ track(path); },&target.savedData());
+                const JsonWriter collect=[&](const fs::path& path,const Json&){ track(path); };
+                saveSceneAssets(sceneData,collect,&target.savedData());
+                if (saveMapReferences(entry,sceneData,target,collect)) track(target.path);
             }
         }
         for (const auto& entry:assets) {

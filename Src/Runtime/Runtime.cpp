@@ -297,6 +297,11 @@ double scanlineIntegral(double y,const cn::CrtScanlines& settings) {
 struct Level {
     std::string id,name,mapId;
     int width = 480, height = 270;
+    std::array<int,4> hudSafeArea{};
+    SDL_Rect worldViewport() const {
+        const auto box=cn::insetViewport(width,height,hudSafeArea);
+        return {box[0],box[1],box[2],box[3]};
+    }
     SDL_FPoint player{64,64}, camera{240,135};
     SDL_Point facing{0,1};
     float walkTime = 0;
@@ -544,6 +549,7 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
     level.id = id;
     auto source = project.readScene(id);
     level.name=source.value("name",id);
+    if (source.contains("hudSafeArea")) level.hudSafeArea=cn::hudInsets(source.at("hudSafeArea"));
     level.music = cn::readSceneMusic(source);
     level.weather=cn::readWeather(source);
     const auto game = cn::variableDefaults(project.data);
@@ -640,13 +646,6 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
         }
     };
     findNovelCanvases(findNovelCanvases,sceneObjects);
-    const auto applyCanvasSettings=[](cn::UiDocument& layout,const Json& node) {
-        const auto settings=node.value("canvas",Json::object());
-        layout.order=settings.value("order",layout.order);
-        layout.focus=settings.value("focus",layout.focus);
-        const auto input=settings.value("input",std::string{});
-        if (input=="modal" || input=="overlay") layout.modal=input=="modal";
-    };
     const auto gather = [&](const auto& self, const Json& nodes) -> void {
         for (const auto& node : nodes) {
             if (!node.value("enabled",true)) continue;
@@ -688,7 +687,7 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                 auto layout=file.extension()==".ui"?std::optional{layoutFor(file,std::nullopt)}:std::nullopt;
                 if (layout && layout->version==2) {
                     if (layout->role==cn::UiRole::Rpg && !novelCanvases.contains(node.at("id").get<std::string>())) {
-                        applyCanvasSettings(*layout,node);
+                        cn::applyCanvasSettings(*layout,node.value("canvas",Json::object()));
                         level.ui.emplace_back(node.at("id"),std::move(*layout));
                         if (!node.value("canvas",Json::object()).value("openOnStart",true))
                             level.closedCanvases.insert(node.at("id").get<std::string>());
@@ -718,7 +717,7 @@ Level load(const Project& project,const std::string& id,const cn::UiSources& ove
                         const auto draft=overrides.find(fs::weakly_canonical(file));
                         novel.ui=cn::textNovelView(file,draft==overrides.end()?nullptr:&draft->second);
                     }
-                    if (canvas) applyCanvasSettings(*novel.ui,*canvas);
+                    if (canvas) cn::applyCanvasSettings(*novel.ui,canvas->value("canvas",Json::object()));
                     novel.ui->modal=novel.mode!=cn::NovelMode::Overlay;
                 } else {
                     if (canvas) throw std::runtime_error("A scene Canvas requires a text novel");
@@ -1134,8 +1133,10 @@ public:
                 const auto* story=textNovel_?&textNovel_->frame():nullptr;
                 auto canvases=Json::array();
                 for (const auto& entry:openCanvases_) canvases.push_back(entry.id);
+                const auto viewport=level_.worldViewport();
                 cn::writeJson(opts.stateFile,{{"audioSources",audio},{"scene",level_.id},{"novel",novel_},{"frame",frame},
                     {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
+                    {"worldViewport",{viewport.x,viewport.y,viewport.w,viewport.h}},
                     {"novelBlock",block_},{"novelLine",line_},
                     {"novelText",story?translateNovel(story->text):std::string{}},
                     {"novelChoices",story?translatedChoices(*story):std::vector<std::string>{}},
@@ -2068,7 +2069,7 @@ private:
         if (entry.dismissOnEscape) {
             // Documents opened by gameplay sit above the authored HUD and below the system menus.
             constexpr int top=std::numeric_limits<int>::max()-2;
-            document.order=top;
+            if (!document.hasPriority || document.modal || modalBelow) document.order=top;
             document.modal=document.modal || modalBelow;
         }
         ui().open("hud:"+entry.id,document,entry.dismissOnEscape);
@@ -3405,7 +3406,7 @@ private:
         checkpoint();
     }
 
-    SDL_FPoint cameraOrigin(const Level& area) const {
+    SDL_FPoint cameraOrigin(const Level& area,int width,int height) const {
         const auto& map = *area.map;
         auto center=area.camera;
         if (area.follow || (!area.cameraTarget.empty() && area.cameraTarget==map.playerObjectId)) center=area.player;
@@ -3416,8 +3417,16 @@ private:
                 if (const auto live=combat_->actorPosition(area.cameraTarget)) center=*live;
         }
         return {
-            cn::cameraOffset(center.x, area.width, map.columns * map.tileWidth),
-            cn::cameraOffset(center.y, area.height, map.rows * map.tileHeight)};
+            cn::cameraOffset(center.x,width,map.columns * map.tileWidth),
+            cn::cameraOffset(center.y,height,map.rows * map.tileHeight)};
+    }
+
+    std::optional<SDL_FPoint> worldAt(SDL_FPoint screen) const {
+        if (!level_.map) return {};
+        const auto region=level_.worldViewport();
+        if (screen.x<region.x || screen.y<region.y || screen.x>=region.x+region.w || screen.y>=region.y+region.h) return {};
+        const auto origin=cameraOrigin(level_,region.w,region.h);
+        return SDL_FPoint{screen.x-region.x+origin.x,screen.y-region.y+origin.y};
     }
 
     float distanceTo(const SDL_FRect& bounds) const {
@@ -3725,10 +3734,7 @@ private:
                 press_ = id;
                 worldPress_.reset();
                 if (element) action(element->down);
-                else if (level_.map) {
-                    const auto origin = cameraOrigin(level_);
-                    worldPress_ = SDL_FPoint{position.x+origin.x,position.y+origin.y};
-                }
+                else worldPress_=worldAt(position);
             }
             if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
                 const auto clicked = id == press_;
@@ -3741,9 +3747,7 @@ private:
                 if (clicked && scene == level_.id) action(click);
                 const auto* novel = activeNovel();
                 if (!element && worldPress && level_.map && (!novel || novel->mode==cn::NovelMode::Overlay)) {
-                    const auto origin = cameraOrigin(level_);
-                    const SDL_FPoint released{position.x+origin.x,position.y+origin.y};
-                    interact({},&*worldPress,&released);
+                    if (const auto released=worldAt(position)) interact({},&*worldPress,&*released);
                 }
             }
             return;
@@ -4006,7 +4010,8 @@ private:
         }
         if (crafting_.step(containers_,gameVariables_)) { syncWorld(); checkpoint(); }
         if (stepGameplay(dt) || !level_.map) return;
-        effects_.step(dt,activeWeather(),level_.width,level_.height);
+        const auto viewport=level_.worldViewport();
+        effects_.step(dt,activeWeather(),viewport.w,viewport.h);
         stepAnimations();
         stepNpcs(dt);
         speedBoost_=std::max(0.f,speedBoost_-dt);
@@ -4263,14 +4268,18 @@ private:
         cn::ProfileTimer worldTimer(profile?&profile->worldMs:nullptr);
         SDL_SetRenderDrawColor(renderer_.get(),32,25,32,255);
         SDL_RenderClear(renderer_.get());
+        const auto viewport=level_.worldViewport();
+        const auto inset=level_.hudSafeArea!=std::array<int,4>{};
+        if (inset) SDL_SetRenderViewport(renderer_.get(),&viewport);
         if (background_ && background_->map) {
             const auto& preview = *background_;
-            world_.draw(renderer_.get(), *preview.map, {cameraOrigin(preview), level_.width, level_.height, 1.f, level_.visibleLayers},
+            world_.draw(renderer_.get(), *preview.map, {cameraOrigin(preview,inset?viewport.w:preview.width,inset?viewport.h:preview.height),
+                        viewport.w,viewport.h,1.f,level_.visibleLayers},
                         preview.player,preview.facing,true,0.f,{},{},profile);
         }
         if (level_.map) {
             const auto& map = *level_.map;
-            const auto origin=cameraOrigin(level_);
+            const auto origin=cameraOrigin(level_,viewport.w,viewport.h);
             actorSprites_.clear();
             if (combat_) combat_->submitSprites(actorSprites_);
             std::vector<std::string_view> picked;
@@ -4278,11 +4287,12 @@ private:
             for (const auto& [id,condition] : level_.visibility) if (!meets(condition)) picked.push_back(id);
             submitAnimations(picked);
             std::ranges::sort(picked);
-            world_.draw(renderer_.get(),map,{origin,level_.width,level_.height,1.f,level_.visibleLayers,{},picked},
+            world_.draw(renderer_.get(),map,{origin,viewport.w,viewport.h,1.f,level_.visibleLayers,{},picked},
                         level_.player,level_.facing,true,level_.walkTime,actorSprites_,playerLights(),profile);
             if (combat_) combat_->drawEffects(renderer_.get(),origin);
-            effects_.draw(renderer_.get(),activeWeather(),origin,level_.width,level_.height);
+            effects_.draw(renderer_.get(),activeWeather(),origin,viewport.w,viewport.h);
         }
+        if (inset) SDL_SetRenderViewport(renderer_.get(),nullptr);
         worldTimer.stop();
         cn::ProfileTimer uiTimer(profile?&profile->legacyUiMs:nullptr);
         for (std::size_t i=0;i<level_.elements.size();++i) {
@@ -4312,10 +4322,10 @@ private:
                     best=distance;
                 }
             }
-            if (!label.empty()) {
-                const auto y = level_.height - 29.f;
-                fill({12,y,level_.width-24.f,22}, {35,26,38,235});
-                text("[E] " + translate(label), 20, y+3, level_.width-40.f);
+            if (!label.empty() && viewport.w>40 && viewport.h>=29) {
+                const auto y=viewport.y+viewport.h-29.f;
+                fill({viewport.x+12.f,y,viewport.w-24.f,22}, {35,26,38,235});
+                text("[E] "+translate(label),viewport.x+20.f,y+3,viewport.w-40.f);
             }
         }
         if (const auto* novel = activeNovel(); novel && !textNovel_) {

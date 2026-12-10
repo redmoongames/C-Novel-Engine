@@ -206,7 +206,7 @@ if(BUILD_TESTING)
   add_executable(cne_responsive_ui_tests Tests/ResponsiveUiTests.cpp)
   target_link_libraries(cne_responsive_ui_tests PRIVATE cne_ui)
   add_test(NAME cne_responsive_ui COMMAND cne_responsive_ui_tests
-    "${cne_interaction_demo}" "${cne_ui_fonts}")
+    "${cne_interaction_demo}" "${cne_ui_fonts}" "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Starter/Assets/UI/inventory-grid.ui")
   add_executable(cne_tests Tests/ProjectTests.cpp)
   target_link_libraries(cne_tests PRIVATE cne_core)
   add_executable(cne_combat_tests Tests/CombatTests.cpp)
@@ -260,6 +260,16 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameplayModules.py" "$<TARGET_FILE:cnovels_prepare>"
       "$<TARGET_FILE:cnovels_player>" "${cne_interaction_demo}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_gameplay_modules PROPERTIES TIMEOUT 25)
+    add_test(NAME cne_grid_migration COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/GridMigration.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
+      "$<TARGET_FILE:cnovels_prepare>" "$<TARGET_FILE:cnovels_player>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${cne_interaction_demo}")
+    set_tests_properties(cne_grid_migration PROPERTIES TIMEOUT 25)
+    add_test(NAME cne_unity_scene_import COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/UnitySceneImport.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
+      "$<TARGET_FILE:cnovels_prepare>" "$<TARGET_FILE:cnovels_player>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${cne_interaction_demo}")
+    set_tests_properties(cne_unity_scene_import PROPERTIES TIMEOUT 25)
     add_test(NAME cne_unity_sprite_import COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/UnitySpriteImport.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
       "$<TARGET_FILE:cnovels_prepare>" "${cne_interaction_demo}")

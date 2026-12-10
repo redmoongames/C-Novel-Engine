@@ -18,22 +18,27 @@ void projectMapObjects(Json& resource,const std::string& rootId,std::string_view
     auto& object=resource.at("object");
     const auto oldRoot=object.at("id").get<std::string>();
     std::map<std::string,std::string,std::less<>> ids{{oldRoot,rootId}};
-    std::set<std::string,std::less<>> projected{rootId};
-    const auto record=[&](const std::string& id) {
+    std::map<std::string,std::string,std::less<>> projected{{rootId,"Map2D"}};
+    const auto record=[&](const std::string& id,const std::string& type) {
         const auto mapped=projectId(id);
-        if (id.empty() || mapped.empty() || !ids.emplace(id,mapped).second || !projected.insert(mapped).second)
-            throw std::runtime_error("Duplicate or empty Map 2D object ID: "+id);
+        if (id.empty() || mapped.empty()) throw std::runtime_error("Empty Map 2D object ID on "+type);
+        if (const auto older=ids.find(id);older!=ids.end())
+            throw std::runtime_error("Duplicate Map 2D object ID: "+id+" ("+projected.at(older->second)+" and "+type+")");
+        const auto [used,added]=projected.emplace(mapped,type);
+        if (!added) throw std::runtime_error("Duplicate Map 2D object ID: "+id+" ("+used->second+" and "+type+")");
+        ids.emplace(id,mapped);
     };
     const auto indexObjects=[&](auto& self,const Json& node)->void {
         if (node.contains("children")) for (const auto& child:node.at("children")) {
-            record(child.at("id").get_ref<const std::string&>());
+            const auto type=sceneObjectType(child);
+            record(child.at("id").get_ref<const std::string&>(),type=="Interface"?"Canvas":type);
             self(self,child);
         }
     };
     indexObjects(indexObjects,object);
     const auto folders=resource.find("editorFolders");
     if (folders!=resource.end()) for (const auto& [id,folder]:folders->items())
-        if (folder.at("owner")==oldRoot) record(id);
+        if (folder.at("owner")==oldRoot) record(id,"EditorFolder");
 
     const auto translate=[&](const std::string& id) {
         const auto found=ids.find(id);

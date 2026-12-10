@@ -69,6 +69,7 @@ protected:
 
 private:
     enum class MapTool { Select, Brush, Erase, Rectangle, Sample, Fill, Hand };
+    enum class ObjectTool { Off, Brush, Row, Rectangle, Grid, Zone };
     MapTool visualTool() const;
     void chooseProject();
     void editProjectAudio();
@@ -160,6 +161,13 @@ private:
     bool visualBrushAvailable() const;
     void finishVisualStroke(const std::vector<RoomCell>& cells,Qt::KeyboardModifiers modifiers);
     void visualTileClick(RoomCell cell,Qt::KeyboardModifiers modifiers);
+    void editVisualMapReference();
+    void refreshVisualMapReference();
+    void finishVisualObjectStroke(const std::vector<RoomCell>& cells);
+    void copyVisualObjectZone();
+    void pasteVisualObjectZone();
+    fs::path mapReferencePath(const std::string& scene) const;
+    bool saveMapReferences(const std::string& scene,Json& serialized,const Document& document,const JsonWriter& write) const;
     void paintVisualTiles(std::span<const RoomCell> cells,std::uint32_t gid);
     void fillVisualTiles(RoomCell cell);
     void eraseVisualSelection();
@@ -315,6 +323,11 @@ private:
     QActionGroup* visualTools_;
     QToolBar* visualToolbar_;
     QPushButton *visualPlanButton_, *visualPaintButton_;
+    QComboBox* visualObjectTool_;
+    QPushButton* visualObjectBrush_;
+    ObjectTool objectTool_=ObjectTool::Off;
+    Json objectBrush_=nullptr,objectZone_=nullptr;
+    std::string objectBrushScene_,objectZoneScene_;
     bool visualPlanning_=false;
     std::string visualSelectionLayer_;
     std::string visualSceneId_, visualMapId_;

@@ -137,6 +137,12 @@ std::string readInitialObjectState(const Json& node,const Json* game,const Json*
         if (id.empty() || !ids.insert(id).second) throw std::runtime_error("Duplicate or empty object state ID");
         for (const auto& [key,value]:state.items()) {
             if (key=="id") continue;
+            if (key=="label" && value.is_string()) continue;
+            if (key=="sprite" && value.is_object()) {
+                for (const auto* field:{"anchorX","anchorY","offsetX","offsetY"})
+                    if (value.contains(field) && (!value.at(field).is_number() || !std::isfinite(value.at(field).get<float>())))
+                        throw std::runtime_error(id+" sprite "+field+" must be a finite number");
+            }
             if ((key=="sprite" || key=="audio" || key=="animation") && (value.is_object() || value.is_null())) continue;
             if (key=="interaction" && (value.is_array() || value.is_null())) continue;
             if ((key=="collider" || key=="visibility") && value.is_boolean()) continue;
@@ -160,6 +166,16 @@ Json applyObjectState(const Json& node,std::string_view state) {
     auto active=node;
     active.erase("states");
     active["state"]=state;
+    if (node.contains("sprite") && node.at("sprite").is_object()) active[stateSpriteReferenceField]=node.at("sprite");
+    else for (const auto& entry:states) {
+        const auto sprite=entry.find("sprite");
+        if (sprite==entry.end() || !sprite->is_object()) continue;
+        auto reference=*sprite;
+        reference.erase("anchorX");
+        reference.erase("anchorY");
+        active[stateSpriteReferenceField]=std::move(reference);
+        break;
+    }
     for (const auto& [key,value]:found->items()) {
         if (key=="id" || key=="visibility") continue;
         const auto* field=key=="interaction"?"on_interaction":key=="audio"?"audioSource":key.c_str();

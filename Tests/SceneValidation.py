@@ -338,6 +338,20 @@ def main(cli, executable, starter, font):
         shutil.copytree(starter, project)
         path = project / "Assets/Scenes/interactions.scene"
         original = path.read_text(encoding="utf-8")
+        for field, value, expected in (
+            ("hudSafeArea", [0, -1, 0, 0], "HUD safe area"),
+            ("duplicate", {"id": "map", "type": "Interface"}, "Duplicate object ID: map (Map2D and Canvas)"),
+            ("states", {"id": "bad-anchor", "type": "Object", "states": [
+                {"id": "test", "sprite": {"anchorX": "auto"}}]}, "sprite anchorX must be a finite number"),
+        ):
+            invalid = json.loads(original)
+            if field == "hudSafeArea":
+                invalid[field] = value
+            else:
+                invalid["objects"].append(value)
+            write_json(path, invalid)
+            checked = subprocess.run([sys.executable, cli, "validate", project], capture_output=True, text=True)
+            assert checked.returncode == 1 and expected in checked.stdout, checked.stdout
         scene = json.loads(original)
         radio = find_object(scene["objects"], "radio")
         for event in ("on_interaction", "on_enter"):

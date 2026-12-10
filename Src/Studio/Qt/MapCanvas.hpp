@@ -43,6 +43,9 @@ public:
     void showSceneOrigin();
     void setHandTool(bool enabled);
     void setTileSelection(QRect area);
+    void setMapReference(fs::path image,QPointF position,float opacity,int grid,bool showTiles);
+    void setObjectGrid(bool enabled) { objectGrid_=enabled; }
+    QSize gestureGridSize() const;
     QRect tileSelection() const { return tileSelection_; }
     void selectObjects(const std::vector<std::string>& ids);
     bool cancelInteraction();
@@ -128,6 +131,12 @@ private:
     void drawRoomGuides(QPainter& painter);
 
     std::optional<Map2D> map_;
+    fs::path referenceImage_;
+    QPointF referencePosition_;
+    float referenceOpacity_=1.f;
+    int referenceGrid_=0;
+    bool showReferenceTiles_=true;
+    bool objectGrid_=false;
     std::vector<Marker> markers_;
     struct Gizmo { QPointF anchor; QIcon icon; };
     std::vector<Gizmo> gizmos_,rootGizmos_;

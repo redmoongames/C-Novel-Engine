@@ -361,6 +361,50 @@ UiRole novelUiRole(std::string_view mode) {
     return mode=="overlay"?UiRole::Radio:UiRole::VisualNovel;
 }
 
+std::array<int,4> hudInsets(const Json& value) {
+    if (!value.is_array() || value.size()!=4 || std::ranges::any_of(value,[](const Json& edge){
+        return !edge.is_number_integer() || edge<0 || edge>4096;
+    })) throw std::runtime_error("HUD safe area requires [left, top, right, bottom] from 0 to 4096 px");
+    return value.get<std::array<int,4>>();
+}
+
+std::array<int,4> insetViewport(int width,int height,const std::array<int,4>& insets) {
+    const auto left=std::min(insets[0],std::max(0,width-1));
+    const auto top=std::min(insets[1],std::max(0,height-1));
+    return {left,top,std::max(1,width-left-insets[2]),std::max(1,height-top-insets[3])};
+}
+
+void applyCanvasSettings(UiDocument& document,const Json& settings) {
+    document.order=settings.value("order",document.order);
+    document.focus=settings.value("focus",document.focus);
+    const auto input=settings.value("input",std::string{});
+    if (input=="modal" || input=="overlay") document.modal=input=="modal";
+    if (const auto priority=settings.find("priority");priority!=settings.end()) {
+        if (!priority->is_number_integer() || *priority < -10000 || *priority > 10000)
+            throw std::runtime_error("Canvas priority must be an integer from -10000 to 10000");
+        document.order=priority->get<int>();
+        document.hasPriority=true;
+    }
+    if (!settings.contains("safeArea") && !settings.contains("anchor") && !settings.contains("size")) return;
+    HudFrame frame;
+    if (settings.contains("safeArea")) frame.safeArea=hudInsets(settings.at("safeArea"));
+    if (const auto size=settings.find("size");size!=settings.end()) {
+        if (!size->is_array() || size->size()!=2 || std::ranges::any_of(*size,[](const Json& axis) {
+            return !axis.is_number_integer() || axis<1 || axis>4096;
+        })) throw std::runtime_error("Canvas size requires [width, height] from 1 to 4096 px");
+        frame.size=size->get<std::array<int,2>>();
+    }
+    const auto anchor=settings.value("anchor",std::string("top-left"));
+    static constexpr std::array anchors{"top-left","top","top-right","left","center","right",
+        "bottom-left","bottom","bottom-right"};
+    const auto found=std::ranges::find(anchors,anchor);
+    if (found==anchors.end()) throw std::runtime_error("Unknown Canvas anchor: "+anchor);
+    const auto index=int(found-anchors.begin());
+    frame.horizontal=index%3;
+    frame.vertical=index/3;
+    document.frame=frame;
+}
+
 UiDocument defaultNovelView(const std::filesystem::path& path) {
     return uiDocument(path,
 #include "NovelView.inc"

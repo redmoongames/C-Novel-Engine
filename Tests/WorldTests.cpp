@@ -429,6 +429,38 @@ void grid48(const cn::Project& project) {
     }
 }
 
+void stateSpriteAlignment(const cn::Project& project) {
+    using cn::Json;
+    Json grave={{"id","grave"},{"type","Object"},{"x",200},{"y",300},{"collider",true},
+        {"states",Json::array({
+            {{"id","broken"},{"sprite",{{"asset","atlas.png"},{"width",160},{"height",180}}}},
+            {{"id","repaired"},{"sprite",{{"asset","atlas.png"},{"width",213},{"height",240}}}}
+        })}};
+    Json map={{"id","map"},{"type","Map2D"},{"asset","grid-48.map"},{"children",Json::array({grave})}};
+    const auto broken=cn::loadMap2D(project,map);
+    map["children"][0]["state"]="repaired";
+    const auto repaired=cn::loadMap2D(project,map);
+    const auto before=broken.sprites.front().bounds,after=repaired.sprites.front().bounds;
+    require(before.x==200 && before.y==300 && after.x==173.5f && after.y==240 &&
+            before.x+before.w/2==after.x+after.w/2 && before.y+before.h==after.y+after.h,
+            "Different state artwork shares the original bottom-center");
+    require(broken.obstacles.front().w==repaired.obstacles.front().w &&
+            broken.obstacles.front().h==repaired.obstacles.front().h,
+            "State artwork dimensions do not move or resize its collision body");
+    map["children"][0]["width"]=34;
+    map["children"][0]["height"]=18;
+    const auto explicitBody=cn::loadMap2D(project,map).furniture.at("grave").footprint;
+    require(explicitBody.x==200 && explicitBody.y==300 && explicitBody.w==34 && explicitBody.h==18,
+            "An authored state object's bounds define its collider independently of sprite dimensions");
+    auto& sprite=grave["states"][1]["sprite"];
+    sprite["anchorX"]=100;
+    sprite["anchorY"]=116;
+    sprite["offsetX"]=4;
+    sprite["offsetY"]=-2;
+    const auto preview=cn::previewObjectState(project,grave,"repaired",48).front().bounds;
+    require(preview.x==184 && preview.y==362,"Explicit anchor and offsets use world pixels");
+}
+
 void mechanicComponents(const cn::Project& project) {
     using cn::Json;
     auto mechanic=cn::studio::makeTopDownMechanic("mechanic",{{"id","components-map"},{"type","Map2D"},
@@ -914,6 +946,7 @@ int main(int argc, char** argv) {
         tileLayerDrawing(argv[2],renderer.get(),surface.get());
         wallReceivers(argv[2]);
         grid48(cn::Project::open(argv[2]));
+        stateSpriteAlignment(cn::Project::open(argv[2]));
         mechanicComponents(cn::Project::open(argv[2]));
         wallLights(argv[2], renderer.get(), surface.get());
         const unsigned char png[]={

@@ -251,6 +251,18 @@ QPointF MapCanvas::mapToCanvas(QPointF world) const {
     return (world-center_)*zoom_+QPointF{width()/2.,height()/2.};
 }
 
+void MapCanvas::setMapReference(fs::path image,QPointF position,float opacity,int grid,bool showTiles) {
+    if (referenceImage_==image && referencePosition_==position && referenceOpacity_==opacity &&
+        referenceGrid_==grid && showReferenceTiles_==showTiles) return;
+    referenceImage_=std::move(image);
+    referencePosition_=position;
+    referenceOpacity_=opacity;
+    referenceGrid_=grid;
+    showReferenceTiles_=showTiles;
+    frameDirty_=true;
+    update();
+}
+
 void MapCanvas::renderMap() {
     if (!surface_ || surface_->w!=width() || surface_->h!=height()) {
         mapRenderer_.reset();
@@ -271,6 +283,10 @@ void MapCanvas::renderMap() {
     std::vector<std::string_view> hidden(hidden_.begin(),hidden_.end());
     MapViewport view{{float(origin.x()),float(origin.y())},width(),height(),float(zoom_),allLayers,{},hidden};
     view.showImplicitPlayer=false;
+    view.referenceImage=referenceImage_;
+    view.referencePosition={float(referencePosition_.x()),float(referencePosition_.y())};
+    view.referenceOpacity=referenceOpacity_;
+    view.showTiles=showReferenceTiles_;
     using Field=ColorPreview::Field;
     if (colorPreview_) switch (colorPreview_->field) {
     case Field::Floor: view.colors.floor=colorPreview_->color; break;
@@ -343,17 +359,29 @@ void MapCanvas::drawSceneOrigin(QPainter& painter) {
 }
 
 void MapCanvas::drawGrid(QPainter& painter,QRectF bounds) {
-    const auto ink=colorPreview_ && colorPreview_->field==ColorPreview::Field::Grid?colorPreview_->color:map_->gridColor;
-    const auto w=map_->tileWidth,h=map_->tileHeight;
-    if (!ink.a || map_->gridWidth<=0 || std::min(w,h)*zoom_<6) return;
+    const auto ink=referenceGrid_?SDL_Color{218,232,245,110}:
+        colorPreview_ && colorPreview_->field==ColorPreview::Field::Grid?colorPreview_->color:map_->gridColor;
+    const auto w=referenceGrid_?referenceGrid_:map_->tileWidth,h=referenceGrid_?referenceGrid_:map_->tileHeight;
+    if (!ink.a || (!referenceGrid_ && map_->gridWidth<=0) || std::min(w,h)*zoom_<6) return;
     const auto begin=canvasToMap({0,0}),end=canvasToMap({double(width()),double(height())});
     painter.save();
-    painter.setPen(QPen(QColor(ink.r,ink.g,ink.b,ink.a),map_->gridWidth));
+    painter.setPen(QPen(QColor(ink.r,ink.g,ink.b,ink.a),referenceGrid_?1.:map_->gridWidth));
     const auto first=[](double min,double edge,int step){return edge+std::max(0.,std::ceil((min-edge)/step))*step;};
     for (double x=first(begin.x(),bounds.left(),w);x<=std::min(end.x(),bounds.right());x+=w)
         painter.drawLine(mapToCanvas({x,bounds.top()}),mapToCanvas({x,bounds.bottom()}));
     for (double y=first(begin.y(),bounds.top(),h);y<=std::min(end.y(),bounds.bottom());y+=h)
         painter.drawLine(mapToCanvas({bounds.left(),y}),mapToCanvas({bounds.right(),y}));
+    if (referenceGrid_) {
+        const auto every=std::max(1,int(std::ceil(30/(w*zoom_))));
+        const auto xStep=w*every,yStep=h*every;
+        const auto left=std::max(0.,mapToCanvas({bounds.left(),0}).x());
+        const auto top=std::max(0.,mapToCanvas({0,bounds.top()}).y());
+        painter.setPen(palette().brightText().color());
+        for (double x=first(begin.x(),bounds.left(),xStep);x<=std::min(end.x(),bounds.right());x+=xStep)
+            painter.drawText(mapToCanvas({x,0}).x()+3,top+14,QString::number(int(x/w)));
+        for (double y=first(begin.y()+h,bounds.top(),yStep);y<=std::min(end.y(),bounds.bottom());y+=yStep)
+            painter.drawText(left+3,mapToCanvas({0,y}).y()+14,QString::number(int(y/h)));
+    }
     painter.restore();
 }
 
@@ -465,7 +493,8 @@ void MapCanvas::drawRoomGuides(QPainter& painter) {
 void MapCanvas::drawGridStroke(QPainter& painter) {
     const auto& stroke=*gridStroke_;
     const auto tint=stroke.modifiers.testFlag(Qt::AltModifier)?QColor(252,103,109):QColor(82,229,146);
-    const auto w=map_->tileWidth,h=map_->tileHeight;
+    const auto grid=gestureGridSize();
+    const auto w=grid.width(),h=grid.height();
     if (stroke.rectangle) {
         const auto a=stroke.cells.front(),b=stroke.cells.back();
         drawOverlay(painter,{std::min(a.x,b.x)*double(w),std::min(a.y,b.y)*double(h),
@@ -476,7 +505,8 @@ void MapCanvas::drawGridStroke(QPainter& painter) {
 
 void MapCanvas::drawTileSelection(QPainter& painter) {
     if (!tileSelection_.isValid()) return;
-    const auto w=map_->tileWidth,h=map_->tileHeight;
+    const auto grid=gestureGridSize();
+    const auto w=grid.width(),h=grid.height();
     drawOverlay(painter,{tileSelection_.x()*double(w),tileSelection_.y()*double(h),
                          tileSelection_.width()*double(w),tileSelection_.height()*double(h)},QColor(70,157,251),false);
 }
@@ -614,11 +644,13 @@ bool MapCanvas::drawGhost(QPainter& painter,const MapSprite& sprite,QPointF offs
     const auto target=QRectF(mapToCanvas(bounds.topLeft()),mapToCanvas(bounds.bottomRight()));
     painter.save();
     painter.setOpacity(.70);
-    if (sprite.flipX) {
-        painter.translate(target.left()+target.right(),0);
-        painter.scale(-1,1);
-    }
-    painter.drawImage(target,ghost);
+    const QPointF pivot(sprite.rotationCenter.x*zoom_,sprite.rotationCenter.y*zoom_);
+    painter.translate(target.topLeft()+pivot);
+    painter.rotate(sprite.rotation);
+    painter.translate(-pivot);
+    painter.translate(sprite.flipX?target.width():0.,sprite.flipY?target.height():0.);
+    painter.scale(sprite.flipX?-1.:1.,sprite.flipY?-1.:1.);
+    painter.drawImage(QRectF(QPointF{},target.size()),ghost);
     painter.restore();
     return true;
 }
@@ -701,8 +733,9 @@ void MapCanvas::mousePressEvent(QMouseEvent* event) {
     if (const auto mode=onGridStart?onGridStart(event->modifiers()):GridGesture::None;mode!=GridGesture::None) {
         setFocus();
         auto cell=mapCell(event->position());
-        cell.x=std::clamp(cell.x,-1,map_->columns);
-        cell.y=std::clamp(cell.y,-1,map_->rows);
+        const auto grid=gestureGridSize();
+        cell.x=std::clamp(cell.x,-1,(map_->columns*map_->tileWidth+grid.width()-1)/grid.width());
+        cell.y=std::clamp(cell.y,-1,(map_->rows*map_->tileHeight+grid.height()-1)/grid.height());
         gridStroke_=GridStroke{{cell},mode==GridGesture::Rectangle,event->modifiers()};
         update();
         return;
@@ -774,15 +807,22 @@ void MapCanvas::mouseReleaseEvent(QMouseEvent* event) {
         onMove(id,target->position.x,target->position.y);
 }
 
+QSize MapCanvas::gestureGridSize() const {
+    if (objectGrid_ && referenceGrid_) return {referenceGrid_,referenceGrid_};
+    return {map_->tileWidth,map_->tileHeight};
+}
+
 RoomCell MapCanvas::mapCell(QPointF point) const {
     const auto world=canvasToMap(point);
-    return {int(std::floor(world.x()/map_->tileWidth)),int(std::floor(world.y()/map_->tileHeight))};
+    const auto grid=gestureGridSize();
+    return {int(std::floor(world.x()/grid.width())),int(std::floor(world.y()/grid.height()))};
 }
 
 void MapCanvas::addGridPoint(RoomCell cell) {
     auto& stroke=*gridStroke_;
-    cell.x=std::clamp(cell.x,-1,map_->columns);
-    cell.y=std::clamp(cell.y,-1,map_->rows);
+    const auto grid=gestureGridSize();
+    cell.x=std::clamp(cell.x,-1,(map_->columns*map_->tileWidth+grid.width()-1)/grid.width());
+    cell.y=std::clamp(cell.y,-1,(map_->rows*map_->tileHeight+grid.height()-1)/grid.height());
     if (cell==stroke.cells.back()) return;
     if (stroke.rectangle) {
         if (stroke.cells.size()==1) stroke.cells.push_back(cell);

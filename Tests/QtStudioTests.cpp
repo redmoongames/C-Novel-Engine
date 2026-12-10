@@ -2456,6 +2456,8 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
     constexpr auto first="Assets/Map/Map2D.map";
     constexpr auto second="Assets/Map/Map2D-1.map";
     const auto sceneFile=project.scenePath("interactions");
+    const auto image=project.asset(atlas).parent_path()/cn::readJson(project.asset(atlas)).at("image").get<std::string>();
+    const auto relativeImage=image.lexically_relative(project.root()).generic_string();
     const auto original=cn::readJson(sceneFile);
     std::string mapId;
     {
@@ -2674,6 +2676,31 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         studio.findChild<QAction*>("redoScene")->trigger();
         require(!canvas->world()->furniture.contains(worldItemId),"Redo restores the hidden state preview");
         studio.findChild<QAction*>("undoScene")->trigger();
+        bool alignmentEdited=false;
+        QTimer::singleShot(0,&studio,[&] {
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* editor=dialog->findChild<QPlainTextEdit*>();
+            auto* anchor=dialog->findChild<QLineEdit*>("stateSprite.anchorX");
+            auto* preview=dialog->findChild<QLabel*>("stateSpritePreview");
+            auto* controls=dialog->findChild<QDialogButtonBox*>();
+            if (!editor || !anchor || !preview || !controls) { dialog->reject(); return; }
+            editor->setPlainText(QString::fromStdString(Json{{"state","broken"},{"states",Json::array({
+                {{"id","broken"},{"sprite",{{"asset",relativeImage},{"width",160},{"height",180}}},
+                 {"interaction",Json::array({{{"type","set_state"},{"target",worldItemId},{"state","repaired"}}})}},
+                {{"id","repaired"},{"sprite",{{"asset",relativeImage},{"width",213},{"height",240}}}}
+            })}}.dump()));
+            alignmentEdited=!preview->pixmap().isNull() && anchor->isEnabled();
+            anchor->setText("80");
+            controls->button(QDialogButtonBox::Save)->click();
+        });
+        button("editObjectStates")->click();
+        require(alignmentEdited && canvas->world()->furniture.at(worldItemId).artwork.w==160,
+                "The state inspector renders artwork and accepts a numeric anchor");
+        studio.findChild<QAction*>("undoScene")->trigger();
+        require(canvas->world()->furniture.at(worldItemId).artwork.w!=160,"Undo removes the state artwork edit");
+        studio.findChild<QAction*>("redoScene")->trigger();
+        require(canvas->world()->furniture.at(worldItemId).artwork.w==160,"Redo restores the state artwork edit");
         const auto itemAt=inspectorPosition(studio);
         hierarchy->setCurrentItem(hierarchyItem(*hierarchy,secondMechanicId));
         auto* mechanicGrid=inspector->widget()->findChild<QComboBox*>("inspector..tileSize");
@@ -2866,6 +2893,73 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         const auto world=cn::loadSceneMap2D(project,loaded.at("objects"),*cn::findSceneMap(loaded.at("objects"),mapId));
         const auto& loadedLayer=world.back.at(world.back.size()-2);
         const auto tileSlot=world.columns+1;
+        const auto diskScene=cn::readText(sceneFile);
+        const auto editReference=[&](bool visible,int opacity,bool chooseImage) {
+            QTimer::singleShot(0,&studio,[&,visible,opacity,chooseImage]{
+                auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!dialog) return;
+                if (chooseImage)
+                    dialog->findChild<QLineEdit*>("referenceSourcePath")->setText(QString::fromStdString(image.string()));
+                dialog->findChild<QSpinBox*>("referenceOpacity")->setValue(opacity);
+                dialog->findChild<QCheckBox*>("referenceVisible")->setChecked(visible);
+                dialog->findChild<QCheckBox*>("referenceShowTiles")->setChecked(false);
+                auto* grid=dialog->findChild<QComboBox*>("referenceGrid");
+                grid->setCurrentIndex(grid->findData(48));
+                dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+            });
+            studio.findChild<QPushButton*>("visualMapReference")->click();
+        };
+        editReference(true,60,true);
+        studio.findChild<QAction*>("saveScene")->trigger();
+        const auto sidecar=project.root()/".cnovels/MapReferences/interactions.json";
+        const auto reference=cn::readJson(sidecar).at(mapId);
+        require(reference.at("opacity")==.6 && reference.at("visible")==true &&
+                cn::fs::is_regular_file(project.asset(reference.at("referenceImage"))) && cn::readText(sceneFile)==diskScene,
+                "The reference image and its settings save exclusively to Studio data");
+        editReference(false,30,false);
+        undo->trigger();
+        studio.findChild<QAction*>("saveScene")->trigger();
+        require(cn::readJson(sidecar).at(mapId)==reference,"One Undo restores reference visibility and opacity");
+        studio.findChild<QAction*>("redoScene")->trigger();
+        studio.findChild<QAction*>("saveScene")->trigger();
+        require(cn::readJson(sidecar).at(mapId).at("visible")==false && cn::readText(sceneFile)==diskScene,
+                "Redo and saving reference settings leave the game scene bytes intact");
+
+        visual->frameMap();
+        hierarchy->setCurrentItem(hierarchyItem(*hierarchy,worldItemId));
+        studio.findChild<QPushButton*>("visualObjectBrush")->click();
+        auto* objectTool=studio.findChild<QComboBox*>("visualObjectTool");
+        const auto selectObjectTool=[&](int index){
+            objectTool->setCurrentIndex(index);
+            QMetaObject::invokeMethod(objectTool,"activated",Qt::DirectConnection,Q_ARG(int,index));
+        };
+        const auto stroke=[&](QPointF from,QPointF to) {
+            const auto start=visual->mapToCanvas(from).toPoint(),finish=visual->mapToCanvas(to).toPoint();
+            require(visual->rect().contains(start) && visual->rect().contains(finish),"The object gesture fits on the canvas");
+            QTest::mousePress(visual,Qt::LeftButton,Qt::NoModifier,start);
+            QTest::mouseMove(visual,finish);
+            QTest::mouseRelease(visual,Qt::LeftButton,Qt::NoModifier,finish);
+        };
+        const auto objectsBefore=canvas->world()->furniture.size();
+        selectObjectTool(2);
+        stroke({72,120},{504,120});
+        require(canvas->world()->furniture.size()==objectsBefore+10,"One gesture adds a row of ten objects");
+        undo->trigger();
+        require(canvas->world()->furniture.size()==objectsBefore,"One Undo removes the entire row");
+        studio.findChild<QAction*>("redoScene")->trigger();
+        selectObjectTool(5);
+        stroke({72,120},{120,120});
+        studio.findChild<QPushButton*>("visualObjectCopy")->click();
+        stroke({72,264},{72,264});
+        studio.findChild<QPushButton*>("visualObjectPaste")->click();
+        require(canvas->world()->furniture.size()==objectsBefore+12,"Paste adds the two objects copied in the zone");
+        studio.findChild<QAction*>("saveScene")->trigger();
+        const auto placedScene=project.readScene("interactions");
+        const auto& placed=placedScene.at("objects");
+        const auto newId=worldItemId+"-stamp-1-2-copy-copy";
+        const auto* pasted=cn::findNode(placed,newId);
+        require(pasted && pasted->at("states").front().at("interaction").front().at("target")==newId &&
+                cn::findNode(placed,worldItemId),"Copying a zone keeps originals and remaps internal action targets");
         require(loadedLayer.cells[tileSlot]==1 && loadedLayer.displayedTile(tileSlot,0)==2 && world.furniture.contains(worldItemId),
                 "Reloading composes saved tiles and the separate scene items into one playable world");
         auto preview=loaded;

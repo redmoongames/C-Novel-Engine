@@ -13,6 +13,7 @@
 #include "Core/MapInstance.hpp"
 #include "Core/Novel.hpp"
 #include "Core/SmartTile.hpp"
+#include "World/Map2D.hpp"
 
 #include <QColorDialog>
 #include <QDoubleSpinBox>
@@ -35,7 +36,9 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPainter>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QScrollBar>
 #include <QStandardItemModel>
 #include <QToolButton>
@@ -712,7 +715,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         } catch (const std::exception& error) {
             form.row(tr("Состояния"),new QLabel(QString::fromUtf8(error.what()),body));
         }
-        form.button(tr("Редактировать состояния…"),[this,value,object=*detail,submit=form.submit("definition")] {
+        int stateTileSize=16;
+        if (owner && sceneObjectType(*owner)=="Map2D") try {
+            stateTileSize=mapTilePixels(*project,*owner).width;
+        } catch (const std::exception&) {}
+        if (mechanic && mechanic->contains("tileSize")) stateTileSize=readTileSize(mechanic->at("tileSize"));
+        form.button(tr("Редактировать состояния…"),[this,value,object=*detail,project,stateTileSize,submit=form.submit("definition")] {
             QDialog dialog(this);
             dialog.setWindowTitle(tr("Состояния объекта"));
             dialog.resize(520,360);
@@ -720,8 +728,129 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
             QPlainTextEdit json(&dialog);
             json.setPlainText(string((value.empty()?Json{{"state","default"},{"states",Json::array({{{"id","default"}}})}}:value).dump(2)));
             layout.addWidget(&json);
+            QFormLayout alignment;
+            layout.addLayout(&alignment);
+            QComboBox choices(&dialog);
+            choices.setObjectName("stateSpriteChoice");
+            alignment.addRow(tr("Состояние для предпросмотра"),&choices);
+            const std::array fields{"anchorX","anchorY","offsetX","offsetY"};
+            std::array<QLineEdit*,4> inputs{};
+            for (std::size_t index=0;index<fields.size();++index) {
+                auto* input=new QLineEdit(&dialog);
+                input->setObjectName("stateSprite."+QString::fromLatin1(fields[index]));
+                input->setPlaceholderText(index<2?tr("Авто"):QStringLiteral("0"));
+                inputs[index]=input;
+                alignment.addRow(QString::fromLatin1(fields[index]),input);
+            }
+            QLabel preview(&dialog);
+            preview.setObjectName("stateSpritePreview");
+            preview.setAlignment(Qt::AlignCenter);
+            preview.setMinimumHeight(104);
+            layout.addWidget(&preview);
             QDialogButtonBox buttons(QDialogButtonBox::Save|QDialogButtonBox::Cancel,&dialog);
             layout.addWidget(&buttons);
+            const auto updateFields=[&] {
+                preview.clear();
+                for (auto* input:inputs) {
+                    input->setEnabled(false);
+                    input->clear();
+                }
+                if (choices.currentIndex()<0) return;
+                try {
+                    const auto edit=Json::parse(json.toPlainText().toStdString());
+                    const auto selected=choices.currentText().toStdString();
+                    auto candidate=object;
+                    candidate["states"]=edit.at("states");
+                    for (const auto& state:candidate.at("states")) {
+                        if (state.at("id")!=selected || !state.contains("sprite") || !state.at("sprite").is_object()) continue;
+                        const auto& sprite=state.at("sprite");
+                        for (std::size_t index=0;index<fields.size();++index) {
+                            inputs[index]->setEnabled(true);
+                            if (sprite.contains(fields[index])) inputs[index]->setText(string(sprite.at(fields[index]).dump()));
+                        }
+                    }
+                    const auto sprites=previewObjectState(*project,candidate,selected,stateTileSize);
+                    if (sprites.empty()) {
+                        preview.setText(tr("Нет спрайта"));
+                        return;
+                    }
+                    const auto rect=[](SDL_FRect box){ return QRectF(box.x,box.y,box.w,box.h); };
+                    const auto activeBounds=rect(sprites.front().bounds);
+                    QRectF bounds=activeBounds;
+                    for (const auto& state:candidate.at("states"))
+                        for (const auto& sprite:previewObjectState(*project,candidate,state.at("id").get_ref<const std::string&>(),stateTileSize))
+                            bounds|=rect(sprite.bounds);
+                    if (bounds.isEmpty()) return;
+                    QPixmap thumbnail(208,104);
+                    thumbnail.fill(Qt::transparent);
+                    QPainter painter(&thumbnail);
+                    const auto scale=std::min(196./bounds.width(),92./bounds.height());
+                    painter.translate(QRectF(thumbnail.rect()).center());
+                    painter.scale(scale,scale);
+                    painter.translate(-bounds.center());
+                    for (const auto& sprite:sprites) {
+                        auto image=QImage(pathString(sprite.image));
+                        if (sprite.source) image=image.copy(rect(*sprite.source).toRect());
+                        painter.save();
+                        const auto box=rect(sprite.bounds);
+                        painter.translate(box.topLeft()+QPointF(sprite.rotationCenter.x,sprite.rotationCenter.y));
+                        painter.rotate(sprite.rotation);
+                        painter.translate(-sprite.rotationCenter.x,-sprite.rotationCenter.y);
+                        painter.translate(sprite.flipX?box.width():0.,sprite.flipY?box.height():0.);
+                        painter.scale(sprite.flipX?-1.:1.,sprite.flipY?-1.:1.);
+                        painter.drawImage(QRectF(QPointF{},box.size()),image);
+                        painter.restore();
+                    }
+                    painter.end();
+                    preview.setPixmap(thumbnail);
+                    preview.setToolTip(tr("X %1, Y %2").arg(activeBounds.x()).arg(activeBounds.y()));
+                } catch (const std::exception& error) {
+                    preview.setText(QString::fromUtf8(error.what()));
+                }
+            };
+            const auto updateChoices=[&] {
+                const QSignalBlocker blocker(&choices);
+                const auto selected=choices.currentText();
+                choices.clear();
+                try {
+                    const auto edit=Json::parse(json.toPlainText().toStdString());
+                    for (const auto& state:edit.at("states"))
+                        choices.addItem(string(state.at("id").get<std::string>()));
+                    const auto current=choices.findText(selected);
+                    if (current>=0) choices.setCurrentIndex(current);
+                } catch (const std::exception&) {}
+                updateFields();
+            };
+            const auto updateAlignment=[&] {
+                auto edit=Json::parse(json.toPlainText().toStdString());
+                const auto selected=choices.currentText().toStdString();
+                for (auto& state:edit.at("states")) {
+                    if (state.at("id")!=selected || !state.contains("sprite") || !state.at("sprite").is_object()) continue;
+                    auto& sprite=state.at("sprite");
+                    for (std::size_t index=0;index<fields.size();++index) {
+                        const auto text=inputs[index]->text().trimmed();
+                        if (text.isEmpty()) sprite.erase(fields[index]);
+                        else {
+                            bool valid=false;
+                            const auto number=text.toFloat(&valid);
+                            if (!valid || !std::isfinite(number)) throw std::runtime_error(
+                                std::string(fields[index])+" must be a finite number");
+                            if (!sprite.contains(fields[index]) || sprite.at(fields[index]).get<float>()!=number)
+                                sprite[fields[index]]=number;
+                        }
+                    }
+                }
+                return edit;
+            };
+            connect(&json,&QPlainTextEdit::textChanged,&dialog,updateChoices);
+            connect(&choices,&QComboBox::currentIndexChanged,&dialog,updateFields);
+            for (auto* input:inputs) connect(input,&QLineEdit::editingFinished,&dialog,[&] {
+                try {
+                    const auto edit=updateAlignment();
+                    if (edit!=Json::parse(json.toPlainText().toStdString())) json.setPlainText(string(edit.dump(2)));
+                } catch (const std::exception& error) { preview.setText(QString::fromUtf8(error.what())); }
+            });
+            updateChoices();
             connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
             connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&] {
                 try {
@@ -729,6 +858,7 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                     if (!edit.is_object() || (!edit.empty() && !edit.contains("states")))
                         throw std::runtime_error("Укажите states или используйте пустой объект");
                     if (!edit.empty()) {
+                        edit=updateAlignment();
                         auto candidate=object;
                         candidate.erase("state");
                         candidate["states"]=edit.at("states");
@@ -1081,6 +1211,12 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
                                     {tr("Поверх игры"),"overlay"}},canvas.value("input",std::string{}));
                         if (doc.role==UiRole::Rpg) form.flag(tr("Открывать при входе"),"openOnStart",canvas.value("openOnStart",true));
                         form.number(tr("Порядок отрисовки"),"order",canvas.value("order",doc.order),-100000,100000,0);
+                        form.number(tr("Приоритет HUD"),"priority",canvas.value("priority",0),-10000,10000,0);
+                        form.choose(tr("Якорь HUD"),"anchor",{
+                            {tr("Сверху слева"),"top-left"},{tr("Сверху"),"top"},{tr("Сверху справа"),"top-right"},
+                            {tr("Слева"),"left"},{tr("По центру"),"center"},{tr("Справа"),"right"},
+                            {tr("Снизу слева"),"bottom-left"},{tr("Снизу"),"bottom"},{tr("Снизу справа"),"bottom-right"}
+                        },canvas.value("anchor",std::string{"top-left"}));
                         form.text(tr("ID начального фокуса"),"focus",canvas.value("focus",doc.focus));
                         if (!canvas.empty())
                             form.button(tr("Восстановить настройки документа"),[send]{ send({"canvas","reset",nullptr}); });

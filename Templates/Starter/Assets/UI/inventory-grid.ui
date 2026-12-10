@@ -1,0 +1,53 @@
+<rml version="2" role="rpg" input="modal" focus="inventory-grid-close">
+  <head>
+    <title>Инвентарь</title>
+    <style>
+      .inventory { display: block; position: absolute; left: 8%; top: 8%; width: 84%; height: 84%;
+                   padding: 16dp; box-sizing: border-box; overflow: auto; background-color: #20232a; color: #f0efe6; }
+      .container-title { display: flex; justify-content: space-between; margin: 12dp 0 6dp; }
+      .slots { display: flex; flex-direction: row; flex-wrap: wrap; }
+      .tile { flex: 0 0 64dp; position: relative; margin: 2dp; }
+      .item { display: block; position: relative; width: 64dp; height: 64dp;
+              background-color: #353a45; color: #f0efe6; drag: drag-drop; }
+      .item.selected, .item:focus, .item:hover { background-color: #515867; z-index: 1; }
+      .item img { position: absolute; top: 8dp; left: 16dp; width: 32dp; height: 32dp; }
+      .count, .quality { position: absolute; bottom: 3dp; font-size: 13dp; }
+      .count { right: 4dp; }
+      .quality { left: 4dp; color: #ffd578; }
+      .detail, .context { position: absolute; left: 0; top: 100%; width: 144dp; padding: 6dp;
+                          background-color: #11161e; color: #f0efe6; white-space: normal; }
+      .detail { display: none; pointer-events: none; }
+      .item:hover .detail, .item:focus .detail { display: block; }
+      .context { z-index: 2; }
+      .context button { display: block; padding: 3dp; color: #f0efe6; background-color: #353a45; }
+    </style>
+  </head>
+  <body data-model="ui" style="width: 100%; height: 100%; margin: 0;">
+    <section class="inventory" data-input="capture">
+      <button id="inventory-grid-close" data-action="close_ui self">Закрыть инвентарь</button>
+      <div data-for="container : item_containers">
+        <div class="container-title">
+          <strong>{{ container.title }}</strong>
+          <button data-attr-data-action="container.action">Сортировать</button>
+        </div>
+        <div class="slots">
+          <div class="tile" data-for="slot : item_slots" data-if="slot.container == container.id">
+            <button class="item" data-class-selected="slot.selected"
+                    data-attr-id="'item-slot-' + slot.container + '-' + slot.index"
+                    data-attr-data-inventory-slot="slot.drop_key" data-attr-data-action="slot.action">
+              <img data-if="slot.icon != ''" data-attr-src="'/' + slot.icon"/>
+              <span class="count" data-if="slot.count > 0">{{ slot.count }}</span>
+              <span class="quality" data-if="slot.quality > 0">★{{ slot.quality }}</span>
+              <span class="detail" data-if="slot.count > 0"><strong>{{ slot.name }}</strong> {{ slot.description }}</span>
+            </button>
+            <div class="context" data-if="slot.context_menu">
+              <button type="button" data-for="entry : item_menu" data-attr-id="entry.id"
+                      data-attr-data-action="entry.action">{{ entry.title }}</button>
+              <button id="item-menu-close" data-action="items.context.close">Закрыть меню</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </body>
+</rml>
