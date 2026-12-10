@@ -191,8 +191,10 @@ private:
 
 QString editedDate(const ProjectSummary& project) {
     if (!project.edited) return {};
+    // File clocks use different epochs across standard libraries.
+    const auto fileNow=fs::file_time_type::clock::now();
     const auto time=std::chrono::time_point_cast<std::chrono::milliseconds>(
-        fs::file_time_type::clock::to_sys(*project.edited));
+        std::chrono::system_clock::now()+(*project.edited-fileNow));
     const auto date=QDateTime::fromMSecsSinceEpoch(time.time_since_epoch().count()).date();
     const auto today=QDate::currentDate();
     if (date==today) return QObject::tr("Сегодня");

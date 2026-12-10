@@ -25,6 +25,7 @@ struct Project;
 struct MapAssetCatalog;
 inline constexpr auto scriptAssetsDirectory = "Assets/Scripts";
 
+std::optional<float> parseDecimalFloat(std::string_view text);
 std::string readText(const fs::path& path);
 Json readJson(const fs::path& path);
 void writeText(const fs::path& path, std::string_view text);

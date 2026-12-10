@@ -27,8 +27,10 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iterator>
+#include <locale>
 #include <map>
 #include <optional>
 #include <set>
@@ -353,6 +355,15 @@ void validateNodes(const Project& project, const Json& nodes, std::map<std::stri
                                                      sceneId,issues,enabled,screen,&node,childrenInMap,roots);
     }
 }
+}
+
+std::optional<float> parseDecimalFloat(std::string_view text) {
+    if (text.empty() || text.front()=='+') return std::nullopt;
+    std::istringstream input{std::string(text)};
+    input.imbue(std::locale::classic());
+    float value=0.f;
+    if (!(input>>std::noskipws>>value) || !input.eof() || !std::isfinite(value)) return std::nullopt;
+    return value;
 }
 
 std::string readText(const fs::path& path) {

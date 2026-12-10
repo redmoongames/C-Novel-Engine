@@ -2,8 +2,6 @@
 #include "Core/GameplayModules.hpp"
 
 #include <algorithm>
-#include <charconv>
-#include <cmath>
 #include <deque>
 #include <stdexcept>
 #include <utility>
@@ -225,11 +223,9 @@ private:
         if (t.size()==textIndex+1) return;
         if (t.size()!=textIndex+3 || !is(t[textIndex+1],"for") || t.back().quoted)
             fail(line,"Expected 'for' followed by the number of seconds");
-        const auto& seconds=t.back().text;
-        const auto end=seconds.data()+seconds.size();
-        const auto value=std::from_chars(seconds.data(),end,command.seconds);
-        if (value.ec!=std::errc{} || value.ptr!=end || !std::isfinite(command.seconds) ||
-            command.seconds<=0.f || command.seconds>120.f) fail(line,"Line duration must be in (0, 120] seconds");
+        const auto seconds=parseDecimalFloat(t.back().text);
+        if (!seconds || *seconds<=0.f || *seconds>120.f) fail(line,"Line duration must be in (0, 120] seconds");
+        command.seconds=*seconds;
     }
 
     void condition(const Line& line) {
