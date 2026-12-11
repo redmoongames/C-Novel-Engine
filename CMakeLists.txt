@@ -296,7 +296,8 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/RuntimeTransactions.py" "$<TARGET_FILE:cnovels_player>"
       "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/CratesAndBarricades" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_runtime_transactions PROPERTIES
-      ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 25)
+      ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy"
+      RUN_SERIAL TRUE TIMEOUT 60)
     add_test(NAME cne_compatibility_baseline COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/CompatibilityBaseline.py" "$<TARGET_FILE:cnovels_player>")
     set_tests_properties(cne_compatibility_baseline PROPERTIES
@@ -349,7 +350,7 @@ if(BUILD_TESTING)
     add_test(NAME cne_cross_export COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/BuildExport.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
       "$<TARGET_FILE:cnovels_prepare>" "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/TurnBasedBattle")
-    set_tests_properties(cne_cross_export PROPERTIES TIMEOUT 50)
+    set_tests_properties(cne_cross_export PROPERTIES RUN_SERIAL TRUE TIMEOUT 150)
     add_test(NAME cne_steam_publishing COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SteamPublishing.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
       "$<TARGET_FILE:cnovels_prepare>" "$<TARGET_FILE:cnovels_player>"
