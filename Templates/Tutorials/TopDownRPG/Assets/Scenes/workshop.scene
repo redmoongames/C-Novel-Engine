@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "id": "workshop",
+  "name": "Workshop",
+  "variables": {
+    "notice": "Pick up the cloth south of the stone to finish polishing it.",
+    "steps": 0, "stone_hits": 0, "stone_stage": "rough", "polished": false,
+    "picked": false, "assembled": 0, "energy": 20
+  },
+  "objects": [
+    { "id": "workshop-rules", "type": "Object", "name": "Workshop Rules",
+      "script": { "mode": "gameplay", "asset": "Assets/Scripts/workshop.lua" } },
+    { "id": "work-points", "type": "Object", "name": "Work Interactions",
+      "script": { "mode": "gameplay", "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Scripts/interaction_work.lua",
+        "settings": { "notice_variable": "notice", "targets": [
+          { "object": "stone", "animation": "stone", "reach": 72, "stage_variable": "stone_stage",
+            "points": [
+              { "x": -26, "y": 0, "face_x": 1, "face_y": 0 },
+              { "x": 27, "y": 1, "face_x": -1, "face_y": 0 },
+              { "x": 0, "y": 26, "face_x": 0, "face_y": -1 }
+            ],
+            "stages": {
+              "rough": { "clip": "work", "idle_clip": "idle", "effect": "shape-stone",
+                "energy": { "scope": "scene", "variable": "energy", "minimum": 1 } },
+              "settling": { "waiting": true },
+              "polishing": { "clip": "work", "idle_clip": "idle", "effect": "polish-stone",
+                "energy": { "scope": "scene", "variable": "energy", "minimum": 1 },
+                "tool": { "container": "workshop-bag", "item": "polishing-cloth", "message": "A polishing cloth is required." } }
+            }
+          },
+          { "object": "bench", "animation": "bench", "reach": 50,
+            "points": [{ "x": 0, "y": 42, "face_x": 0, "face_y": -1 }],
+            "stages": { "default": { "clip": "work", "idle_clip": "idle", "effect": "assemble-workpiece",
+              "energy": { "scope": "scene", "variable": "energy", "minimum": 1 } } }
+          }
+        ] }
+      }
+    },
+    { "id": "workshop-hud", "type": "Interface", "name": "Workshop HUD", "asset": "Assets/UI/workshop.ui" },
+    { "id": "top-down", "type": "TopDownMechanic", "name": "Top Down Mechanic", "tileSize": 16, "mainCamera": "camera",
+      "children": [
+        { "id": "camera", "type": "Object", "name": "Camera", "x": 240, "y": 136,
+          "camera": { "width": 480, "height": 272, "follow": false } },
+        { "id": "player", "type": "Object", "name": "Player", "x": 82, "y": 143,
+          "player": { "orientation": "right" }, "movement": { "speed": 120 },
+          "sprite": { "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/traveler.png",
+            "width": 16, "height": 22, "anchorX": 8, "anchorY": 19 } },
+        { "id": "moonleaf-valley", "type": "Map2D", "name": "Valley Map",
+          "mapFile": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Maps/moonleaf-valley.map",
+          "mapAssetId": "c629cf48f9ff4f7ca55ebbc91e1b5b79" },
+        { "id": "stone", "type": "Object", "name": "Stone", "x": 142, "y": 143, "width": 16, "height": 16,
+          "collider": true, "colliderBounds": [0, 0, 16, 16],
+          "animation": { "initial": "idle", "clips": {
+            "idle": { "frames": [{ "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [80, 0, 16, 16], "size": [16, 16] }] }] },
+            "work": { "frames": [
+              { "seconds": 0.25, "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [80, 0, 16, 16], "size": [16, 16] }] },
+              { "seconds": 0.25, "event": "rpg-work-contact", "immediate": true, "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [96, 0, 16, 16], "size": [16, 16] }] },
+              { "event": "rpg-work-end", "layers": [] }
+            ] },
+            "settling": { "frames": [
+              { "seconds": 0.65, "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [96, 0, 16, 16], "size": [16, 16] }] },
+              { "event": "stone-ready", "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [80, 0, 16, 16], "size": [16, 16] }] }
+            ] }
+          } }
+        },
+        { "id": "bench", "type": "Object", "name": "Workbench", "x": 240, "y": 143, "width": 22, "height": 16,
+          "collider": true, "colliderBounds": [0, 0, 22, 16],
+          "animation": { "initial": "idle", "clips": {
+            "idle": { "frames": [{ "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [48, 0, 16, 16], "size": [22, 16] }] }] },
+            "work": { "frames": [
+              { "seconds": 0.22, "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [48, 0, 16, 16], "size": [22, 16] }] },
+              { "seconds": 0.25, "event": "rpg-work-contact", "immediate": true, "layers": [{ "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/terrain.png", "source": [64, 0, 16, 16], "size": [22, 16] }] },
+              { "event": "rpg-work-end", "layers": [] }
+            ] }
+          } }
+        },
+        { "id": "cloth", "type": "Object", "name": "Polishing cloth", "x": 71, "y": 205, "width": 16, "height": 12,
+          "sprite": { "asset": "Assets/Asset-Store/C-Novel/Top-Down-RPG/Art/moonleaf.png", "width": 16, "height": 16 },
+          "on_interaction": [{ "type": "script_event", "target": "workshop-rules", "event": "workshop-key" }]
+        }
+      ]
+    }
+  ]
+}

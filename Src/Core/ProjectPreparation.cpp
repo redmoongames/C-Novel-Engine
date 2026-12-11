@@ -239,13 +239,17 @@ private:
             return;
         }
         try {
-            const auto program=compileNovel(text,path);
+            const auto program=compileProjectNovel(text,path,project_.data);
             using Kind=NovelInstruction::Kind;
             for (const auto& instruction:program.instructions) {
-                if (instruction.kind==Kind::Scene || instruction.kind==Kind::Show || instruction.kind==Kind::Pose ||
-                    instruction.kind==Kind::Portrait || instruction.kind==Kind::Voice) file(root_,instruction.text);
+                if (instruction.kind==Kind::Scene || instruction.kind==Kind::Background ||
+                    instruction.kind==Kind::Show || instruction.kind==Kind::Pose ||
+                    instruction.kind==Kind::Portrait || instruction.kind==Kind::Voice ||
+                    instruction.kind==Kind::Music || instruction.kind==Kind::Sound) file(root_,instruction.text);
                 else if (instruction.kind==Kind::LoadScene)
                     sceneReference(instruction.text,{},{},{{"field","load_scene"},{"line",instruction.line}});
+                else if (instruction.kind==Kind::Menu)
+                    for (const auto& option:instruction.options) file(root_,option.image);
             }
         } catch (const NovelSourceError&) {
             // Project::validate reports the source error with its scene and component.
@@ -381,7 +385,21 @@ private:
 
     void collect() {
         source_=pathString(project_.manifest.filename());
-        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu"}) file(root_,string(project_.data,key));
+        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu","endingsMenu"}) file(root_,string(project_.data,key));
+        for (const auto& sound:novelDeliveryAssets(project_.data)) file(root_,sound);
+        for (const auto& voice:novelAutoVoiceAssets(project_.data)) file(root_,voice);
+        const auto cast=readProjectNovelCast(project_);
+        for (const auto& [id,character]:cast.characters) {
+            file(root_,character.avatar);
+            file(root_,character.portrait);
+            for (const auto& [sprite,portrait]:character.poses) {
+                file(root_,sprite);
+                file(root_,portrait);
+            }
+            for (const auto& [name,sprite]:character.expressions) file(root_,sprite);
+        }
+        if (const auto application=project_.data.find("application");application!=project_.data.end() && application->is_object())
+            file(root_,string(*application,"icon"));
         if (const auto dependencies=project_.data.find("includeAssets");dependencies!=project_.data.end()) {
             if (!dependencies->is_array())
                 issue("dependency.invalid",pathString(project_.manifest.filename()),"includeAssets must be an array of project files");

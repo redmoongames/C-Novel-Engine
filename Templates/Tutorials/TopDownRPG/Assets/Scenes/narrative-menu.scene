@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "id": "narrative_menu",
+  "name": "Moonleaf Valley · Dialogue Demo",
+  "objects": [
+    { "id": "tutorial-resume", "type": "Interface", "name": "Tutorial Menu", "asset": "Assets/UI/novel-resume.ui" }
+  ]
+}

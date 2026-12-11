@@ -22,6 +22,7 @@ public:
     bool playing() const;
     unsigned loops() const { return loops_.load(std::memory_order_relaxed); }
     void setGain(float gain);
+    void setPitch(float ratio);
     void setPaused(bool paused);
 
 private:

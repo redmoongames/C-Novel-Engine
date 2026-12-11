@@ -1,0 +1,11 @@
+character keeper "Trail Keeper"
+
+label start:
+    keeper "I need a moonleaf for the trail supplies. Will you look for one?"
+    menu id keeper_request:
+        "I'll help." id accept_request:
+            set game.errand_started = true
+            keeper "It grows along the eastern trail. Come back when you've found it."
+        "Maybe another time." id decline_request:
+            keeper "All right. I'll be here when you're ready."
+    return

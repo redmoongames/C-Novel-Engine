@@ -1,0 +1,13 @@
+<rml version="2" role="rpg" input="overlay">
+<head><style>
+  body { width: 100%; height: 100%; margin: 0; font-size: 15dp; color: #f0eadc; }
+  #workshop { position: absolute; left: 12dp; top: 12dp; padding: 8dp 12dp;
+              background: #242a24; border-radius: 4dp; pointer-events: none; }
+  p { margin: 3dp 0; }
+</style></head>
+<body data-model="ui"><div id="workshop">
+  <p>Hold Interact near the stone or workbench</p>
+  <p>Work steps: {{ scene_vars.steps }} · Bench: {{ scene_vars.assembled }}</p>
+  <p>{{ scene_vars.notice }}</p>
+</div></body>
+</rml>

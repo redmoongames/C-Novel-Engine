@@ -1,5 +1,6 @@
 """Exercise the public Agent CLI against separate Studio and Player processes."""
 
+import base64
 import contextlib
 import json
 import os
@@ -17,10 +18,10 @@ CLI, STUDIO, PLAYER, STARTER, TUTORIALS, DEMO = map(Path, sys.argv[1:])
 EXERCISED = set()
 
 
-def call(command, project, *arguments, code=None):
+def call(command, project, *arguments, code=None, env=None):
     process = subprocess.run(
         [sys.executable, CLI, command, project, *map(str, arguments)],
-        capture_output=True, text=True, timeout=16,
+        capture_output=True, text=True, timeout=16, env=env,
     )
     try:
         result = json.loads(process.stdout)
@@ -247,19 +248,39 @@ def assert_play_diagnostics(project):
 
 
 def assert_asset_store(project):
-    command = ("--studio", STUDIO)
-    listed = call("assets", project, *command, "list", "--search", "Locked-Sprites")
-    assert any(package["id"] == "Redmoon-Games/Locked-Sprites" for package in listed["packages"]), listed
-    name = "Redmoon-Games/Locked-Sprites"
-    details = call("assets", project, *command, "show", name, "--version", "1.0.0")["package"]
-    relative = next(file for file in details["files"] if file.endswith("Map-Sprites/Redmoon-Idle.png"))
-    assert call("assets", project, *command, "install", name)["changed"]
-    assert (project / relative).is_file()
-    contents = project / details["folder"] / "author-notes.txt"
-    contents.write_text("Keep these notes", encoding="utf-8")
-    assert not call("assets", project, *command, "install", name)["changed"]
-    assert contents.read_text(encoding="utf-8") == "Keep these notes"
-    call("assets", project, *command, "show", name, "--version", "0.0.0", code="package.not_found")
+    catalog = project.parent / "Catalog"
+    catalog.mkdir()
+    env = dict(os.environ, CNOVELS_ASSET_CATALOG=str(catalog))
+
+    def store(*arguments, code=None):
+        return call("assets", project, "--studio", STUDIO, *arguments, code=code, env=env)
+
+    empty = store("list")
+    assert empty["packages"] == [] and empty["catalogErrors"] == [], empty
+    name = "Fixture/Preview"
+    version = catalog / name / "1.0.0"
+    content = version / "Content"
+    content.mkdir(parents=True)
+    (content / "preview.png").write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="
+    ))
+    (version / "LICENSE.txt").write_text("Test fixture", encoding="utf-8")
+    (version / "package.json").write_text(json.dumps({
+        "schema": 1, "publisher": "Fixture", "id": "Preview", "version": "1.0.0",
+        "title": "Test Preview", "description": "Catalog test package", "license": "Test fixture",
+        "itemCount": 1, "preview": "preview.png",
+    }), encoding="utf-8")
+
+    listed = store("list", "--search", "Preview")
+    assert [package["id"] for package in listed["packages"]] == [name], listed
+    details = store("show", name, "--version", "1.0.0")["package"]
+    assert store("install", name)["changed"]
+    assert (project / details["folder"] / "preview.png").read_bytes() == (content / "preview.png").read_bytes()
+    notes = project / details["folder"] / "author-notes.txt"
+    notes.write_text("Keep these notes", encoding="utf-8")
+    assert not store("install", name)["changed"]
+    assert notes.read_text(encoding="utf-8") == "Keep these notes"
+    store("show", name, "--version", "0.0.0", code="package.not_found")
 
 
 def assert_novel(project):
@@ -461,7 +482,7 @@ def main():
         call("init", current, "--name", "Current model")
         assert_v2_editing(current)
         novel = root / "Novel"
-        shutil.copytree(TUTORIALS / "VisualNovelTest", novel)
+        shutil.copytree(TUTORIALS / "VisualNovel", novel)
         assert_novel(novel)
         demo = root / "Interactions"
         shutil.copytree(DEMO, demo)

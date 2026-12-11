@@ -39,12 +39,14 @@
 #include <QLocale>
 #include <QCloseEvent>
 #include <QColor>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QFileSystemModel>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QCheckBox>
 #include <QDir>
 #include <QUuid>
@@ -55,6 +57,7 @@
 #include <QLineEdit>
 #include <QLockFile>
 #include <QHeaderView>
+#include <QImage>
 #include <QRegularExpression>
 #include <QTableWidget>
 #include <QPushButton>
@@ -77,6 +80,8 @@
 #include <QMimeData>
 #include <QSignalBlocker>
 #include <QPlainTextEdit>
+#include <QTextBrowser>
+#include <QUrlQuery>
 #include <QSaveFile>
 #include <QShortcut>
 #include <QStatusBar>
@@ -245,7 +250,7 @@ UiBackground uiBackground(const Project& project,const Json& scene,const Json& b
 }
 
 StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(projectsRoot)) {
-    setWindowTitle(tr("C-Novel Studio"));
+    setWindowTitle(tr("C Novel"));
     resize(1180,720);
     screens_=new QStackedWidget(this);
     launcher_=new ProjectLauncher(screens_);
@@ -433,7 +438,7 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     assetLayout->addWidget(assetsHome_,0,Qt::AlignLeft);
     assetLayout->addWidget(assets_,1);
     workspace_->registerTab("assets",tr("Ассеты"),browser,Workspace::TabType::Panel);
-    assetStore_=new AssetStorePanel(resourceRoot()/"Asset-Store",localPackageRoot(),workspace_);
+    assetStore_=new AssetStorePanel(resourceRoot()/"AssetStore",localPackageRoot(),workspace_);
     assetStore_->revealInProject=[this](const std::string& folder){ run([&]{ revealAsset(folder); }); };
     assetStore_->onInstall=[this](const AssetPackage& package){
         const auto lock=lockSave();
@@ -564,6 +569,12 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     build->setObjectName("buildProject");
     build->setShortcut(QKeySequence(Qt::CTRL|Qt::Key_B));
     auto* projectMenu=menuBar()->addMenu(tr("Проект"));
+    projectStartup_=projectMenu->addAction(tr("Запуск игры…"),this,[this]{ run([this]{ editProjectStartup(); }); });
+    projectStartup_->setObjectName("projectStartup");
+    projectStartup_->setEnabled(false);
+    projectAppearance_=projectMenu->addAction(tr("Оформление игры…"),this,[this]{ run([this]{ editProjectAppearance(); }); });
+    projectAppearance_->setObjectName("projectAppearance");
+    projectAppearance_->setEnabled(false);
     projectAudio_=projectMenu->addAction(tr("Аудио…"),this,[this]{ run([this]{ editProjectAudio(); }); });
     projectAudio_->setObjectName("projectAudio");
     projectAudio_->setEnabled(false);
@@ -925,6 +936,133 @@ void StudioWindow::changeEvent(QEvent* event) {
         run([this]{ loadProjectList(); });
 }
 
+void StudioWindow::editProjectStartup() {
+    if (!project_) return;
+    const auto path=project_->manifest;
+    const auto original=project_->data;
+    const bool showLogo=project_->showEngineLogo();
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Запуск игры"));
+    QVBoxLayout layout(&dialog);
+    QCheckBox logo(tr("Показывать логотип C-Novel при запуске"),&dialog);
+    logo.setObjectName("showEngineLogo");
+    logo.setChecked(showLogo);
+    layout.addWidget(&logo);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    layout.addWidget(&buttons);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    if (dialog.exec()!=QDialog::Accepted || logo.isChecked()==showLogo) return;
+    auto updated=original;
+    updated["startup"]["showEngineLogo"]=logo.isChecked();
+    saveProjectSettings(path,original,std::move(updated));
+}
+
+void StudioWindow::editProjectAppearance() {
+    if (!project_) return;
+    const auto project=*project_;
+    const auto settings=project.applicationSettings();
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Оформление игры"));
+    QFormLayout form(&dialog);
+    QLineEdit displayName(string(settings.displayName),&dialog);
+    displayName.setObjectName("applicationDisplayName");
+    displayName.setPlaceholderText(string(project.name()));
+    form.addRow(tr("Отображаемое имя"),&displayName);
+    QLineEdit publisher(string(settings.publisher),&dialog);
+    publisher.setObjectName("applicationPublisher");
+    form.addRow(tr("Издатель"),&publisher);
+    QLineEdit description(string(settings.description),&dialog);
+    description.setObjectName("applicationDescription");
+    form.addRow(tr("Описание"),&description);
+    QSpinBox buildNumber(&dialog);
+    buildNumber.setObjectName("applicationBuildNumber");
+    buildNumber.setRange(0,65535);
+    buildNumber.setSpecialValueText(tr("По версии игры"));
+    buildNumber.setValue(settings.buildNumber);
+    form.addRow(tr("Номер сборки"),&buildNumber);
+
+    QWidget iconRow(&dialog);
+    QHBoxLayout iconLayout(&iconRow);
+    iconLayout.setContentsMargins(0,0,0,0);
+    QLineEdit iconPath(string(settings.icon),&iconRow);
+    iconPath.setObjectName("applicationIcon");
+    iconPath.setPlaceholderText("Assets/Art/icon.png");
+    QPushButton choose(tr("Выбрать…"),&iconRow);
+    QPushButton clear(tr("Очистить"),&iconRow);
+    iconLayout.addWidget(&iconPath,1);
+    iconLayout.addWidget(&choose);
+    iconLayout.addWidget(&clear);
+    form.addRow(tr("Иконка приложения"),&iconRow);
+
+    QWidget previewRow(&dialog);
+    QHBoxLayout previews(&previewRow);
+    previews.setContentsMargins(0,0,0,0);
+    QLabel large(&previewRow),small(&previewRow),error(&previewRow);
+    large.setObjectName("applicationIconPreview");
+    large.setFixedSize(64,64);
+    small.setFixedSize(24,24);
+    error.setWordWrap(true);
+    error.setTextFormat(Qt::PlainText);
+    previews.addWidget(&large);
+    previews.addWidget(&small);
+    previews.addWidget(&error,1);
+    form.addRow(tr("Предпросмотр"),&previewRow);
+    const auto updatePreview=[&] {
+        large.clear();
+        small.clear();
+        error.clear();
+        const auto asset=iconPath.text().trimmed();
+        if (asset.isEmpty()) return true;
+        try {
+            const auto icon=readApplicationIcon(project.applicationIconPath(asset.toStdString()));
+            const auto image=QImage(icon.rgba.data(),icon.size,icon.size,icon.size*4,QImage::Format_RGBA8888).copy();
+            for (auto* view:{&large,&small})
+                view->setPixmap(QPixmap::fromImage(image.scaled(view->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation)));
+            return true;
+        } catch (const std::exception& failure) {
+            error.setText(studioDiagnostic(failure.what()));
+            return false;
+        }
+    };
+    connect(&iconPath,&QLineEdit::textChanged,&dialog,[&]{ updatePreview(); });
+    connect(&clear,&QPushButton::clicked,&iconPath,&QLineEdit::clear);
+    connect(&choose,&QPushButton::clicked,&dialog,[&]{
+        const auto file=QFileDialog::getOpenFileName(&dialog,tr("Выберите иконку приложения"),
+            pathString(project.root()/"Assets"),tr("Изображения PNG (*.png)"));
+        if (file.isEmpty()) return;
+        const fs::path selected(file.toStdU16String());
+        if (!containsPath(project.root()/"Assets",selected)) {
+            error.setText(tr("Выберите файл из папки Assets проекта."));
+            return;
+        }
+        iconPath.setText(QDir::fromNativeSeparators(pathString(selected.lexically_relative(project.root()))));
+    });
+    updatePreview();
+
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&]{ if (updatePreview()) dialog.accept(); });
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    if (dialog.exec()!=QDialog::Accepted || !updatePreview()) return;
+    auto updated=project.data;
+    auto application=project.data.value("application",Json::object());
+    const auto save=[&](const char* key,const QLineEdit& field) {
+        const auto value=field.text().trimmed().toStdString();
+        if (value.empty()) application.erase(key);
+        else application[key]=value;
+    };
+    save("displayName",displayName);
+    save("publisher",publisher);
+    save("description",description);
+    save("icon",iconPath);
+    if (buildNumber.value()) application["buildNumber"]=buildNumber.value();
+    else application.erase("buildNumber");
+    if (application.empty()) updated.erase("application");
+    else updated["application"]=std::move(application);
+    saveProjectSettings(project.manifest,project.data,std::move(updated));
+}
+
 void StudioWindow::editProjectAudio() {
     if (!project_) return;
     const auto manifestPath=project_->manifest;
@@ -1179,7 +1317,7 @@ void StudioWindow::editProjectSteam() {
 }
 
 void StudioWindow::chooseProject() {
-    const auto path=QFileDialog::getOpenFileName(this,tr("Открыть проект"),pathString(projectsDirectory()),tr("Проект C-Novel-Studio (*.cnproj)"));
+    const auto path=QFileDialog::getOpenFileName(this,tr("Открыть проект"),pathString(projectsDirectory()),tr("Проект C Novel (*.cnproj)"));
     if (!path.isEmpty()) openProject(fs::path(path.toStdU16String()));
 }
 
@@ -1294,6 +1432,29 @@ void StudioWindow::loadAssetTab(const std::string& tab) {
     editor->openStyle=[this](const fs::path& path){ run([&]{ openAsset(path.lexically_relative(project_->root()).generic_string()); }); };
     editor->sourceOverrides=[this]{ return uiSourceOverrides(); };
     editor->playNovel=[this,editor]{ run([this,editor]{ playNovel(true,editor); }); };
+    editor->editNovelDelivery=[this,editor](int line) { run([&]{ editNovelDelivery(*editor,line); }); };
+    editor->chooseNovelAccent=[this] {
+        std::string chosen;
+        run([&] {
+            const auto styles=novelTextStyles(project_->data);
+            QStringList names;
+            for (const auto& [name,color]:styles) names << string(name);
+            bool accepted=false;
+            const auto id=QInputDialog::getItem(this,tr("Цвет фрагмента"),tr("Стиль — выберите или введите имя"),
+                                                names,0,true,&accepted).trimmed().toStdString();
+            if (!accepted || id.empty()) return;
+            if (!styles.contains(id)) {
+                const auto color=QColorDialog::getColor(QColor("#F2A4C5"),this,tr("Цвет фрагмента"));
+                if (!color.isValid()) return;
+                auto manifest=project_->data;
+                manifest["novelTextStyles"][id]=color.name().toStdString();
+                novelTextStyles(manifest);
+                saveNovelSettings(std::move(manifest));
+            }
+            chosen=id;
+        });
+        return chosen;
+    };
     editor->previewNovelLine=[this,editor](int line,bool still) {
         try { playNovel(false,editor,line,still); }
         catch (const std::exception& error) { editor->showNovelMessage(studioDiagnostic(error.what())); }
@@ -1763,7 +1924,7 @@ UiState StudioWindow::novelCanvasPreview(const Json& scene,const Json& novel) co
     const auto path=project_->asset(story);
     const auto draft=assetEditors_.find("asset:"+story);
     const auto program=compileProjectNovel(draft==assetEditors_.end()?readText(path):draft->second->source(),path,project_->data);
-    NovelCast cast;
+    auto cast=readProjectNovelCast(*project_);
     if (const auto* canvas=novelViewCanvas(scene.at("objects"),novel)) {
         const auto source=canvas->value("novelView",Json::object()).value("cast",std::string{});
         const auto editor=assetEditors_.find("asset:"+source);
@@ -1773,19 +1934,27 @@ UiState StudioWindow::novelCanvasPreview(const Json& scene,const Json& novel) co
     const auto mode=novelMode(novel.value("mode",std::string{"modal"}));
     const auto strings=uiTranslations(project_->root(),project_->language());
     const auto translate=[&strings](const std::string& value){ return strings.value(value,value); };
+    const auto textStyles=novelTextStyles(project_->data);
     auto game=variableDefaults(project_->data);
     auto local=variableDefaults(scene);
+    auto profile=novelProfileDefaults(project_->data);
+    const auto translateLine=[&](const std::string& value,const std::string& id) {
+        const auto text=id.empty()?translate(value):strings.value("novel."+id,translate(value));
+        return formatNovelMarkup(text,novelTextArguments(value,game,local),textStyles);
+    };
     NovelSession session(program,novel.value("entry",std::string{}));
     UiState sample;
     for (int i=0;i<2;++i) {
-        session.advance(program,game,local);
+        session.advance(program,game,local,&profile);
         const auto& frame=session.frame();
-        if (i==0 || frame.wait==NovelFrame::Wait::Line)
-            applyNovelFrame(sample,*project_,frame,mode,translate,cast);
+        if (i==0 || frame.wait==NovelFrame::Wait::Line || frame.wait==NovelFrame::Wait::Input)
+            applyNovelFrame(sample,*project_,frame,mode,translate,cast,translateLine);
         if (frame.wait!=NovelFrame::Wait::Line) break;
-        sample.novelMessages.push_back(novelMessage(*project_,cast,program,{frame.speaker,frame.text,false,frame.speakerId},translate));
+        sample.novelMessages.push_back(novelMessage(*project_,cast,program,{frame.speaker,frame.text,false,frame.speakerId},translate,
+            [&translateLine,&frame](const auto& entry){return translateLine(entry.text,frame.textKey);}));
     }
-    sample.novelPlaybackAvailable=mode!=NovelMode::Overlay && project_->data.contains("historyMenu");
+    sample.novelPlaybackAvailable=mode!=NovelMode::Overlay;
+    sample.hasHistoryMenu=project_->data.contains("historyMenu");
     sample.novelCanRollback=sample.novelMessages.size()>1;
     return sample;
 }
@@ -2514,7 +2683,7 @@ void StudioWindow::addVisualNovel(const NovelScreenPrefab& screen,bool fromPacka
     const auto editor=assetEditors_.find("asset:"+asset);
     const auto source=editor==assetEditors_.end()?readText(path):editor->second->source();
     if (fromPackage) requireAssetComponent(*project_,visualNovelPackage);
-    if (isTextNovel(source)) compileNovel(source,path);
+    if (isTextNovel(source)) compileProjectNovel(source,path,project_->data);
     else {
         if (!screen.layout.empty()) throw std::runtime_error("Visual Novel screen prefabs require a text .novel scenario");
         readLegacyNovel(source);
@@ -3347,10 +3516,12 @@ void StudioWindow::refreshInspector() {
     saveAll_->setEnabled(project_.has_value());
     scenes_->setEnabled(project_.has_value());
     projectAudio_->setEnabled(project_.has_value());
+    projectStartup_->setEnabled(project_.has_value());
+    projectAppearance_->setEnabled(project_.has_value());
     save_->setEnabled(activeAsset_?activeAsset_->dirty():dirty);
     refreshHistoryActions();
-    setWindowTitle(project_?tr("C-Novel Studio — %1%2").arg(string(project_->name()),dirty?" *":""):
-                            tr("C-Novel Studio"));
+    setWindowTitle(project_?tr("C Novel — %1%2").arg(string(project_->name()),dirty?" *":""):
+                            tr("C Novel"));
 }
 
 const Json* StudioWindow::selectedTileLayer() const {
@@ -3668,6 +3839,134 @@ void StudioWindow::saveScene() {
     statusBar()->showMessage(tr("Сцена сохранена"));
 }
 
+void StudioWindow::editNovelDelivery(AssetEditor& editor,int line) {
+    const auto program=compileProjectNovel(editor.source(),editor.path,project_->data);
+    const auto statement=std::ranges::find(program.instructions,line,&NovelInstruction::line);
+    QStringList scopes{tr("По умолчанию для проекта"),tr("Эта новелла")};
+    std::vector<std::pair<std::string,std::string>> keys{{"default",{}},
+        {"novels",editor.path.lexically_relative(project_->root()).generic_string()}};
+    if (statement!=program.instructions.end() && statement->kind==NovelInstruction::Kind::Say) {
+        if (!statement->name.empty()) {
+            scopes << tr("Персонаж %1").arg(string(statement->name));
+            keys.emplace_back("characters",statement->name);
+        }
+        if (!statement->textKey.empty()) {
+            scopes << tr("Реплика %1").arg(string(statement->textKey));
+            keys.emplace_back("lines",statement->textKey);
+        }
+    }
+    auto selected=0;
+    if (scopes.size()>1) {
+        bool confirmed=false;
+        const auto scope=QInputDialog::getItem(this,tr("Подача текста"),tr("Настройки для"),scopes,0,false,&confirmed);
+        if (!confirmed) return;
+        selected=scopes.indexOf(scope);
+    }
+    const auto& [group,key]=keys.at(static_cast<std::size_t>(selected));
+    auto manifest=project_->data;
+    auto& settings=manifest["novelDelivery"];
+    auto& preset=key.empty()?settings[group]:settings[group][key];
+    if (preset.is_null()) preset=Json::object();
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Подача текста"));
+    QFormLayout form(&dialog);
+    QDoubleSpinBox cps(&dialog),gain(&dialog);
+    cps.setRange(-1,240);
+    cps.setSpecialValueText(tr("По умолчанию"));
+    cps.setValue(preset.value("cps",-1.));
+    gain.setRange(-1,100);
+    gain.setSpecialValueText(tr("По умолчанию"));
+    gain.setValue(preset.contains("soundGain")?100.*preset.at("soundGain").get<double>():-1.);
+    QSpinBox frequency(&dialog);
+    frequency.setRange(0,64);
+    frequency.setSpecialValueText(tr("По умолчанию"));
+    frequency.setValue(preset.value("soundEvery",0));
+    QWidget soundPicker(&dialog);
+    QHBoxLayout soundLayout(&soundPicker);
+    soundLayout.setContentsMargins(0,0,0,0);
+    QLineEdit sound(string(preset.value("sound",std::string{})),&soundPicker);
+    sound.setPlaceholderText(tr("Путь к WAV, OGG или FLAC в проекте"));
+    QPushButton browseSound(tr("Выбрать…"),&soundPicker);
+    soundLayout.addWidget(&sound);
+    soundLayout.addWidget(&browseSound);
+    connect(&browseSound,&QPushButton::clicked,&dialog,[&] {
+        const auto file=QFileDialog::getOpenFileName(&dialog,tr("Короткий звук"),pathString(project_->root()),
+                                                     tr("Аудиофайл (*.wav *.ogg *.flac)"));
+        if (file.isEmpty()) return;
+        const auto relative=fs::path(file.toStdU16String()).lexically_relative(project_->root());
+        if (relative.empty() || *relative.begin()=="..") {
+            QMessageBox::information(&dialog,tr("Короткий звук"),tr("Выберите аудиофайл в папке проекта."));
+            return;
+        }
+        sound.setText(string(relative.generic_string()));
+    });
+    QCheckBox silence(tr("Явно отключить короткий звук"),&dialog);
+    silence.setChecked(preset.contains("sound") && sound.text().isEmpty());
+    QComboBox voice(&dialog);
+    voice.addItems({tr("По умолчанию"),tr("Ждать окончания"),tr("Разрешить продолжить")});
+    if (preset.contains("waitVoice")) voice.setCurrentIndex(preset.at("waitVoice").get<bool>()?1:2);
+    QComboBox effect(&dialog);
+    effect.addItem(tr("По умолчанию"),QString{});
+    effect.addItem(tr("Печать"),"type");
+    effect.addItem(tr("Плавное появление"),"fade");
+    effect.addItem(tr("Падение с отскоком"),"bounce");
+    effect.setCurrentIndex(std::max(0,effect.findData(string(preset.value("effect",std::string{})))));
+    const auto motionField=[&](QDoubleSpinBox& field,const char* key,double minimum,double maximum,double scale) {
+        field.setRange(minimum-1.,maximum);
+        field.setSpecialValueText(tr("По умолчанию"));
+        field.setValue(preset.contains(key)?preset.at(key).get<double>()*scale:minimum-1.);
+    };
+    QDoubleSpinBox animationDuration(&dialog),height(&dialog),flash(&dialog),pitch(&dialog);
+    motionField(animationDuration,"duration",50.,1000.,1000.);
+    motionField(height,"height",0.,40.,1.);
+    motionField(flash,"accentFlash",0.,100.,100.);
+    motionField(pitch,"pitchVariation",0.,25.,100.);
+    form.addRow(tr("Графем в секунду, 0 — мгновенно"),&cps);
+    form.addRow(tr("Эффект появления"),&effect);
+    form.addRow(tr("Длительность эффекта, мс"),&animationDuration);
+    form.addRow(tr("Высота падения, dp"),&height);
+    form.addRow(tr("Усиление акцента при появлении, %"),&flash);
+    form.addRow(tr("Короткий звук"),&soundPicker);
+    form.addRow(&silence);
+    form.addRow(tr("Громкость звука, %"),&gain);
+    form.addRow(tr("Звук на каждую N-ю букву"),&frequency);
+    form.addRow(tr("Разброс тона, %"),&pitch);
+    form.addRow(tr("Ручной переход при озвучке"),&voice);
+    QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    form.addRow(&buttons);
+    connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    if (dialog.exec()!=QDialog::Accepted) return;
+    for (const auto* field:{"cps","sound","soundGain","soundEvery","waitVoice","effect","duration","height","accentFlash","pitchVariation"})
+        preset.erase(field);
+    if (cps.value()>=0.) preset["cps"]=cps.value();
+    if (gain.value()>=0.) preset["soundGain"]=gain.value()/100.;
+    if (frequency.value()>0) preset["soundEvery"]=frequency.value();
+    if (voice.currentIndex()>0) preset["waitVoice"]=voice.currentIndex()==1;
+    if (effect.currentIndex()>0) preset["effect"]=effect.currentData().toString().toStdString();
+    if (animationDuration.value()>=50.) preset["duration"]=animationDuration.value()/1000.;
+    if (height.value()>=0.) preset["height"]=height.value();
+    if (flash.value()>=0.) preset["accentFlash"]=flash.value()/100.;
+    if (pitch.value()>=0.) preset["pitchVariation"]=pitch.value()/100.;
+    if (silence.isChecked() || !sound.text().trimmed().isEmpty())
+        preset["sound"]=silence.isChecked()?std::string{}:sound.text().trimmed().toStdString();
+    for (const auto& asset:novelDeliveryAssets(manifest))
+        if (!fs::is_regular_file(project_->asset(asset))) throw std::runtime_error("Missing novel delivery sound: "+asset);
+    saveNovelSettings(std::move(manifest));
+    statusBar()->showMessage(tr("Подача текста сохранена"));
+}
+
+void StudioWindow::saveNovelSettings(Json manifest) {
+    const auto before=readText(project_->manifest);
+    if (Json::parse(before)!=project_->data) throw std::runtime_error("The project manifest changed on disk");
+    ProjectSavePlan transaction;
+    transaction.revisions[project_->manifest]=before;
+    transaction.writes[project_->manifest]=manifest.dump(2)+'\n';
+    stageProjectSave(*project_,transaction);
+    replayProjectSaveJournal(*project_);
+    project_->data=std::move(manifest);
+}
+
 void StudioWindow::playNovel(bool chooseEntry,AssetEditor* editor,int novelLine,bool still) {
     if (!editor) editor=activeAsset_;
     if (!editor || editor->path.extension()!=".novel")
@@ -3675,7 +3974,7 @@ void StudioWindow::playNovel(bool chooseEntry,AssetEditor* editor,int novelLine,
     if (!still && player_.state()!=QProcess::NotRunning) throw std::runtime_error("Сначала остановите Player");
     const auto path=editor->path;
     const auto source=editor->source();
-    const auto program=isTextNovel(source)?std::optional{compileNovel(source,path)}:std::nullopt;
+    const auto program=isTextNovel(source)?std::optional{compileProjectNovel(source,path,project_->data)}:std::nullopt;
     struct Binding { std::string scene,id,name,entry; };
     std::vector<Binding> bindings;
     const auto findNovels=[&](auto& self,const std::string& scene,const Json& nodes)->void {
@@ -3770,6 +4069,58 @@ void StudioWindow::setupPreviewControls() {
     });
     playProject_->setObjectName("playProject");
     playProject_->setShortcut(QKeySequence(Qt::CTRL|Qt::Key_R));
+    menu->addAction(tr("Проиграть маршрут новеллы…"),this,[this] {
+        run([this] {
+            if (!project_ || player_.state()!=QProcess::NotRunning) return;
+            const auto selected=QFileDialog::getOpenFileName(this,tr("Маршрут новеллы"),pathString(project_->root()),
+                                                            tr("Маршрут новеллы (*.json)"));
+            if (selected.isEmpty()) return;
+            const fs::path route(selected.toStdU16String());
+            const auto specification=readJson(route);
+            launchPreview(specification.at("scene").get<std::string>(),{},false,{},{},0,nullptr,route);
+        });
+    });
+    menu->addAction(tr("Состояние новеллы…"),this,[this] {
+        if (!novelInspector_) {
+            auto* dialog=new QDialog(this);
+            dialog->setWindowTitle(tr("Состояние новеллы"));
+            auto* layout=new QVBoxLayout(dialog);
+            novelInspector_=new QTextBrowser(dialog);
+            novelInspector_->setOpenLinks(false);
+            novelInspector_->setPlainText(tr("Запустите новеллу в предпросмотре."));
+            connect(novelInspector_,&QTextBrowser::anchorClicked,this,[this](const QUrl& link) {
+                run([&] {
+                    const QUrlQuery destination(link);
+                    const auto source=destination.queryItemValue("file",QUrl::FullyDecoded).toStdString();
+                    auto line=destination.queryItemValue("line").toInt();
+                    if (!project_ || source.empty() || line<=0) return;
+                    openAsset(source);
+                    auto* editor=assetEditors_.at("asset:"+source);
+                    const auto menu=destination.queryItemValue("menu",QUrl::FullyDecoded).toStdString();
+                    if (!menu.empty()) {
+                        const auto script=compileProjectNovel(editor->source(),editor->path,project_->data);
+                        const auto found=std::ranges::find(script.instructions,menu,&NovelInstruction::resumeKey);
+                        if (found==script.instructions.end() || found->kind!=NovelInstruction::Kind::Menu) {
+                            statusBar()->showMessage(tr("Развилка «%1» отсутствует в текущем сценарии.").arg(string(menu)),5000);
+                            return;
+                        }
+                        const auto choice=destination.queryItemValue("choice",QUrl::FullyDecoded).toStdString();
+                        const auto option=std::ranges::find(found->options,choice,&NovelInstruction::Option::id);
+                        line=option==found->options.end()?found->line:option->line;
+                    }
+                    editor->goToLine(line);
+                    raise();
+                    activateWindow();
+                });
+            });
+            layout->addWidget(novelInspector_);
+            dialog->resize(580,460);
+        }
+        novelInspector_->window()->show();
+        novelInspector_->window()->raise();
+        previewStateStamp_={};
+        if (!previewStatePath_.empty()) readCombatPreview();
+    });
     menu->addSeparator();
     frameProfiler_=new FrameProfiler(*gameView_,this);
     auto* profiler=menu->addAction(tr("Профайлер кадров…"),this,[this]{
@@ -3846,7 +4197,10 @@ void StudioWindow::readCombatPreview() {
     try {
         const auto snapshot=readJson(previewStatePath_);
         const auto scene=snapshot.at("scene").get<std::string>();
-        if (agentPreview_.value("phase",std::string{})=="starting") agentPreview_["phase"]="ready";
+        if (agentPreview_.value("phase",std::string{})=="starting") {
+            agentPreview_["phase"]="ready";
+            statusBar()->showMessage(previewPaused_?tr("Предпросмотр на паузе"):tr("Предпросмотр запущен"));
+        }
         const auto combat=snapshot.at("combat");
         for (const auto& [id,tab] : documents_) {
             if (id==scene) tab.canvas->setCombatPreview(combat);
@@ -3854,6 +4208,63 @@ void StudioWindow::readCombatPreview() {
         }
         previewCombatScene_=scene;
         previewCombat_=combat;
+        if (novelInspector_ && novelInspector_->window()->isVisible()) {
+            QStringList lines;
+            const auto source=snapshot.value("novelSource",std::string{});
+            const auto openLine=[](const QString& label,const std::string& file,int line,
+                                   const std::string& menu={},const std::string& choice={}) {
+                QUrl link("novel-source:");
+                QUrlQuery query;
+                query.addQueryItem("file",string(file));
+                query.addQueryItem("line",QString::number(line));
+                query.addQueryItem("menu",string(menu));
+                query.addQueryItem("choice",string(choice));
+                link.setQuery(query);
+                return QStringLiteral("<a href=\"%1\">%2</a>").arg(link.toString(QUrl::FullyEncoded).toHtmlEscaped(),
+                                                                   label.toHtmlEscaped());
+            };
+            const auto sourceLine=snapshot.value("novelLine",0);
+            if (!source.empty() && sourceLine>0)
+                lines << openLine(string(source)+u':'+QString::number(sourceLine),source,sourceLine) << QString{};
+            const auto writes=snapshot.value("novelVariableWrites",Json::object());
+            for (const auto& [scope,key]:{std::pair{"game","gameVariables"},std::pair{"scene","sceneVariables"},std::pair{"profile","novelProfile"}}) {
+                const auto values=snapshot.value(key,Json::object());
+                for (const auto& [name,value]:values.items()) {
+                    const auto variable=std::string(scope)+"."+name;
+                    auto row=string(variable+" = "+value.dump()).toHtmlEscaped().replace(u' ',QStringLiteral("&nbsp;"));
+                    if (const auto written=writes.find(variable);written!=writes.end() && !source.empty()) {
+                        const auto line=written->get<int>();
+                        row+=openLine(tr(" · строка %1").arg(line),source,line);
+                    }
+                    lines << row;
+                }
+            }
+            const auto choices=snapshot.value("novelChoiceIds",std::vector<std::string>{});
+            const auto reasons=snapshot.value("novelChoiceReasons",std::vector<std::string>{});
+            const auto hidden=snapshot.value("novelHiddenChoices",Json::array());
+            if (!choices.empty() || !hidden.empty()) lines << QString{} << tr("Варианты");
+            for (std::size_t i=0;i<choices.size();++i)
+                lines << (i<reasons.size() && !reasons[i].empty()?string(choices[i])+tr(" · закрыт — %1").arg(string(reasons[i])):string(choices[i])).toHtmlEscaped();
+            for (const auto& choice:hidden)
+                lines << openLine(string(choice.at("id").get<std::string>()),source,choice.at("line").get<int>())
+                      +tr(" · скрыт, условие не выполнено");
+            const auto routes=snapshot.value("novelRoutes",Json::object());
+            if (!routes.empty()) lines << QString{} << tr("Открытые маршруты");
+            for (const auto& [key,edge]:routes.items()) {
+                const auto file=edge.value("file",std::string{});
+                const auto line=edge.value("line",0);
+                const auto menu=edge.value("menu",std::string{});
+                const auto choice=edge.value("choice",std::string{});
+                const auto target=edge.value("target",std::string{});
+                if (!file.empty() && line>0)
+                    lines << openLine(string(menu+" · "+choice+" → "+target),file,line,menu,choice);
+            }
+            const auto message=lines.join(QStringLiteral("<br/>"));
+            if (novelInspectorHtml_!=message) {
+                novelInspectorHtml_=message;
+                novelInspector_->setHtml(message);
+            }
+        }
         previewStateStamp_=modified;
     } catch (const std::exception&) {
         // The next Player snapshot can replace a missing or incomplete one.
@@ -3864,6 +4275,10 @@ void StudioWindow::clearPreview() {
     combatPreviewTimer_.stop();
     previewStatePath_.clear();
     previewStateStamp_={};
+    if (novelInspector_) {
+        novelInspectorHtml_.clear();
+        novelInspector_->setPlainText(tr("Запустите новеллу в предпросмотре."));
+    }
     if (const auto scene=documents_.find(previewCombatScene_);scene!=documents_.end())
         scene->second.canvas->setCombatPreview({});
     previewCombatScene_.clear();
@@ -3915,7 +4330,7 @@ std::string StudioWindow::playtestRevision(const Project& snapshot,const Json& p
 
 void StudioWindow::launchPreview(const std::string& scene,const std::string& novel,bool editing,
                                  const std::string& novelEntry,const std::string& detachedNovel,
-                                 int novelLine,AssetEditor* frameEditor) {
+                                 int novelLine,AssetEditor* frameEditor,const fs::path& novelRoute) {
     const auto directory=fs::path(QCoreApplication::applicationDirPath().toStdU16String());
 #ifdef Q_OS_WIN
     const auto executable=directory/"cnovels_player.exe";
@@ -3953,6 +4368,7 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
     if (!novel.empty()) args << "--novel" << string(novel);
     if (!novelEntry.empty()) args << "--novel-entry" << string(novelEntry);
     if (novelLine) args << "--novel-line" << QString::number(novelLine);
+    if (!novelRoute.empty()) args << "--novel-route" << pathString(novelRoute);
     const auto fallbackFont=resourceRoot()/"Fonts/Montserrat-Regular.ttf";
     if (!fs::is_regular_file(snapshot.root()/"Assets/Fonts/Montserrat-Regular.ttf") && fs::is_regular_file(fallbackFont))
         args << "--font" << pathString(fallbackFont);
@@ -4012,7 +4428,7 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
 void StudioWindow::reportError(const char* detail) {
     const auto message=studioDiagnostic(detail);
     statusBar()->showMessage(message);
-    if (!project_) QMessageBox::warning(this,tr("C-Novel-Studio"),message);
+    if (!project_) QMessageBox::warning(this,tr("C Novel"),message);
     console_->appendPlainText(message);
 }
 

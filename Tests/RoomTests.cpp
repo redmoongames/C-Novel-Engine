@@ -28,7 +28,7 @@
 
 namespace {
 using cn::Json;
-constexpr auto kitFolder="Assets/Asset-Store/Lazy-Bear-Games/Sweet-Home-Rooms/";
+constexpr auto kitFolder="Assets/Asset-Store/Fixture/Rooms/";
 
 void require(bool condition,const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -100,8 +100,8 @@ std::string writeKit(const cn::Project& project) {
             {"textureSheets",{{"north","frame.png"},{"south","frame.png"},{"east","frame.png"},{"west","frame.png"}}}}},
         {"shadows",shadow},{"furniture",Json::array({{{"id","bed"},{"name","Bed"},{"footprint",{2,2}},
             {"variants",Json::array({furnitureVariant,furnitureAlt})}}})}};
-    cn::writeJson(root/"sweet-home.room-kit.json",kit);
-    return std::string(prefix)+"sweet-home.room-kit.json";
+    cn::writeJson(root/"test.room-kit.json",kit);
+    return std::string(prefix)+"test.room-kit.json";
 }
 
 Json layout(int size) {

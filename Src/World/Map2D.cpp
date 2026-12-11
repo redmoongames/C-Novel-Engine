@@ -1247,7 +1247,12 @@ void MapRenderer::draw(SDL_Renderer* renderer, const Map2D& map, MapViewport vie
     const bool drawPlayer=map.drawPlayer && (view.showImplicitPlayer || !map.playerObjectId.empty());
     const auto hero=playerSprite(map,player,facing,walkTime);
     const auto renderSprite=[&](const MapSprite* sprite) {
-        const auto dst = projectRect(sprite->bounds);
+        auto dst = projectRect(sprite->bounds);
+        if (sprite==&hero || (!map.playerObjectId.empty() && sprite->objectId==map.playerObjectId)) {
+            // Snap the rendered player to the same grid as the floored camera offset.
+            dst.x=std::floor(dst.x);
+            dst.y=std::floor(dst.y);
+        }
         if (auto* tex = image(renderer, sprite->image)) {
             const auto& region = sprite->source;
             const auto* source = region ? &*region : nullptr;

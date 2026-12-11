@@ -80,20 +80,21 @@ Tools/cnovels play "$exported_game" --exported --input activate:start-playing --
 
 Для macOS передайте путь к `.app`. Для Windows и Linux используйте путь `launcher` из результата экспорта. После распаковки укажите тот же launcher внутри распакованного каталога. Player берёт манифест и ресурсы из экспорта.
 
-## Встроенные пакеты и примеры компонентов
+## Локальный каталог и примеры компонентов
 
-`assets` использует каталог и импортёр Studio без открытия окна. `list --search` ищет по ID, названию и описанию. `show` возвращает версию, лицензию, превью и будущие пути файлов относительно проекта. При необходимости передайте `--version` в `show` или `install`. Повторная установка той же версии сохраняет файлы автора. При сборке Studio в другой папке укажите бинарник через `--studio` перед подкомандой.
+`assets` использует локальный каталог и импортёр Studio без открытия окна. Укажите `CNOVELS_ASSET_CATALOG`, чтобы выбрать другой каталог пакетов. `list --search` ищет по ID, названию и описанию. `show` возвращает версию, лицензию, превью и будущие пути файлов относительно проекта. При необходимости передайте `--version` в `show` или `install`. Повторная установка той же версии сохраняет файлы автора. При сборке Studio в другой папке укажите бинарник через `--studio` перед подкомандой.
 
 ```sh
-Tools/cnovels assets "$project" list --search "Locked-Sprites"
-Tools/cnovels assets "$project" show Redmoon-Games/Locked-Sprites --version 1.0.0
-Tools/cnovels assets "$project" install Redmoon-Games/Locked-Sprites --version 1.0.0
+Tools/cnovels assets "$project" list
+# Возьмите ID издателя и пакета из списка.
+Tools/cnovels assets "$project" show "$package"
+Tools/cnovels assets "$project" install "$package"
 ```
 
-Ниже — аргументы для правки существующих объектов. Для `set-object-component` передавайте `--revision` из свежего `document`. Команды сами записывают поля сцены в нужном формате. При прямой правке файла сцены v2 поля `sprite` и `script` находятся внутри `components` объекта. Для примера Script создайте файл `Assets/Scripts/reward.lua` с текстом `return { on_event = function() return { scene = { reward = true } } end }` и объявите булеву переменную сцены `reward` через `set-variable`.
+Ниже — аргументы для правки существующих объектов. Для `set-object-component` передавайте `--revision` из свежего `document`. Команды сами записывают поля сцены в нужном формате. При прямой правке файла сцены v2 поля `sprite` и `script` находятся внутри `components` объекта. Для примера Sprite используйте существующий PNG в папке `Assets` проекта. Для примера Script создайте файл `Assets/Scripts/reward.lua` с текстом `return { on_event = function() return { scene = { reward = true } } end }` и объявите булеву переменную сцены `reward` через `set-variable`.
 
 | Компонент | Команда и данные |
 | --- | --- |
 | Script на объекте с ID `reward-controller` | `set-object-component --node reward-controller` с JSON `{"component":"script","value":{"mode":"gameplay","asset":"Assets/Scripts/reward.lua"}}`. |
-| Sprite на объекте мира | `set-object-component` с JSON `{"component":"sprite","value":{"asset":"Assets/Asset-Store/Redmoon-Games/Locked-Sprites/Map-Sprites/Redmoon-Idle.png","width":64,"height":64,"anchorX":32,"anchorY":48}}`. |
+| Sprite на объекте мира | `set-object-component` с JSON `{"component":"sprite","value":{"asset":"Assets/Art/example.png","width":64,"height":64,"anchorX":32,"anchorY":48}}`. |
 | Interaction на объекте рядом с игроком | `set-interaction` с JSON `{"field":"on_interaction","actions":[{"type":"script_event","target":"reward-controller","event":"grant"}]}`. Проверьте через `--input interact:<id>` и `--expect-state /sceneVariables/reward=true`. |

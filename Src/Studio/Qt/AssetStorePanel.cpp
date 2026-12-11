@@ -87,8 +87,8 @@ QJsonObject packageDetails(const AssetPackage& package) {
 #endif
 }
 
-AssetStorePanel::AssetStorePanel(fs::path bundled,fs::path local,QWidget* parent)
-    :QWidget(parent),bundled_(std::move(bundled)),local_(std::move(local)) {
+AssetStorePanel::AssetStorePanel(fs::path uiRoot,fs::path local,QWidget* parent)
+    :QWidget(parent),uiRoot_(std::move(uiRoot)),local_(std::move(local)) {
     setObjectName("assetStore");
     auto* container=new QVBoxLayout(this);
     container->setContentsMargins(0,0,0,0);
@@ -220,7 +220,7 @@ void AssetStorePanel::showEvent(QShowEvent* event) {
 void AssetStorePanel::refresh() {
     const int old=entries_->currentRow();
     const auto selected=old>=0?catalog_.packages.at(old).projectFolder():std::string{};
-    catalog_=assetCatalog(bundled_,local_);
+    catalog_=assetCatalog({},local_);
     bool nativeFilter=true;
 #ifdef Q_OS_MACOS
     nativeFilter=!webStore_ || webFailed_;
@@ -358,7 +358,7 @@ void AssetStorePanel::openPackageFolder() {
 
 #ifdef Q_OS_MACOS
 void AssetStorePanel::showWebStore() {
-    const auto entry=pathString(bundled_/"index.html");
+    const auto entry=pathString(uiRoot_/"index.html");
     if (webStore_ || QGuiApplication::platformName()!="cocoa" || !QFileInfo::exists(entry)) return;
     webStore_=new AssetStoreWebView(QUrl::fromLocalFile(entry),this);
     webStore_->onAction=[this](const QString& action,const QString& key){ handleWebAction(action,key); };

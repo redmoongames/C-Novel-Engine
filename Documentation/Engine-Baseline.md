@@ -51,7 +51,7 @@ cmake --build --preset release --target cnovels_player
 player=Output/Build/Release/Bin/cnovels_player
 font=Assets/Fonts/Montserrat-Regular.ttf
 export SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software SDL_AUDIODRIVER=dummy
-"$player" --project Templates/Tutorials/VisualNovelTest --font "$font" \
+"$player" --project Templates/Tutorials/VisualNovel --font "$font" \
   --activate new-game --input activate:next --frames 1 --expect-scene startup
 "$player" --project Templates/Tutorials/CratesAndBarricades --font "$font" \
   --frames 1 --expect-scene yard

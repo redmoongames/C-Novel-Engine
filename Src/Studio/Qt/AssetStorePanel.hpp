@@ -17,7 +17,7 @@ class AssetStoreWebView;
 
 class AssetStorePanel final : public QWidget {
 public:
-    AssetStorePanel(fs::path bundled, fs::path local, QWidget* parent=nullptr);
+    AssetStorePanel(fs::path uiRoot, fs::path local, QWidget* parent=nullptr);
 
     void setProject(const Project* project);
     void showTilesets();
@@ -50,7 +50,7 @@ private:
     bool webTiles_=false;
 #endif
 
-    fs::path bundled_, local_;
+    fs::path uiRoot_, local_;
     AssetCatalog catalog_;
     const Project* project_=nullptr;
     QListWidget* entries_;

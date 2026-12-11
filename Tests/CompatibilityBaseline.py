@@ -155,7 +155,7 @@ def check_release(player, scratch, version):
 
 def check_novel(player, scratch):
     project = scratch / "VisualNovelTest"
-    shutil.copytree(ROOT / "Templates/Tutorials/VisualNovelTest", project,
+    shutil.copytree(ROOT / "Templates/Tutorials/VisualNovel", project,
                     ignore=shutil.ignore_patterns(".cnovels", "Output"))
     fresh = play(player, project, scratch, "--lang", "ru", inputs=VISUAL_NOVEL_BRANCH)
     branch = {"scene": "startup", "novel": "story", "gameVariables": {"light_on": False},

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,8 @@ def main(cli, preparer, player, starter):
         shutil.copytree(starter, source)
         manifest = tools["read"](source / "project.cnproj")
         manifest["name"] = "Selected manifest"
+        manifest["application"] = {"displayName": "Release Name", "icon": "Assets/Badge.png", "buildNumber": 42}
+        shutil.copyfile(Path(cli).resolve().parent.parent/"Assets/Studio/AppIcon.png", source/"Assets/Badge.png")
         manifest["scenes"] = {"startup": "startup.scene", "chapter": "Chapter/chapter.scene"}
         project_file = source / "selected.cnproj"
         tools["write"](project_file, manifest)
@@ -73,7 +76,14 @@ def main(cli, preparer, player, starter):
         issues = tools["validate_for_tools"](project_file, root, selected, native_tool=preparer,
                                              dependencies=dependencies)
         assert not issues, issues
-        external = {"startup.scene", "Chapter/chapter.scene", "Presentation/start.ui", "Style/chapter.rcss"}
+        if tools["NATIVE"] == "macos":
+            icon = work/"Exported.icns"
+            tools["macos_application_icon"](source/"Assets/Badge.png", icon, work, work/"icon.log")
+            data = icon.read_bytes()
+            assert struct.unpack_from(">4sI", data) == (b"icns", len(data)), icon
+            output = subprocess.check_output(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", icon], text=True)
+            assert "pixelWidth: 1024" in output and "pixelHeight: 1024" in output, output
+        external = {"startup.scene", "Chapter/chapter.scene", "Presentation/start.ui", "Style/chapter.rcss", "Assets/Badge.png"}
         assert external <= dependencies, dependencies
         staged = work / "standalone"
         tools["stage_managed_project"](project_file, root, selected, dependencies, staged)
@@ -110,6 +120,10 @@ def main(cli, preparer, player, starter):
         issues = tools["validate_for_tools"](staged / "project.cnproj", staged, selected, native_tool=preparer)
         assert not issues, issues
 
+        (staged / "Assets/Badge.png").write_bytes(b"Invalid PNG")
+        issues = tools["validate_for_tools"](staged / "project.cnproj", staged, selected, native_tool=preparer)
+        assert any(issue.get("code") == "application.invalid" for issue in issues), issues
+        shutil.copyfile(source/"Assets/Badge.png", staged/"Assets/Badge.png")
         tools["package_legacy_font"](staged / "Assets/Fonts")
         tools["package_ui_fonts"](staged / "Resources")
         executable = staged / player.name

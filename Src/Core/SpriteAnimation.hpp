@@ -18,6 +18,7 @@ struct SpriteAnimationFrame {
     std::vector<SpriteFrameLayer> layers;
     std::string event;
     Json payload;
+    bool immediate=false;
 };
 
 struct SpriteAnimationClip {

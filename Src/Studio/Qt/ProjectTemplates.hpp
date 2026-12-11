@@ -23,7 +23,7 @@ struct ProjectTemplateInfo {
 inline constexpr std::array projectTemplates{
     ProjectTemplateInfo{ProjectTemplate::Starter,"Starter","Starter",
                         "Стартовая сцена и базовый интерфейс.",nullptr,nullptr},
-    ProjectTemplateInfo{ProjectTemplate::VisualNovel,"VisualNovelTest","Визуальная новелла",
+    ProjectTemplateInfo{ProjectTemplate::VisualNovel,"VisualNovel","Визуальная новелла",
                         "Диалоги, выборы и ветвление истории.","Visual Novel","launcherVisualNovelTutorial"},
     ProjectTemplateInfo{ProjectTemplate::TopDownRpg,"TopDownRPG","Top Down RPG",
                         "Карта, персонажи и короткий квест.","Top Down RPG","launcherTopDownRpgTutorial"},
