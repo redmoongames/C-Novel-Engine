@@ -1,4 +1,5 @@
 #include "UI/ResponsiveUi.hpp"
+#include "UI/NovelTextLayout.hpp"
 #include "Core/FrameProfile.hpp"
 #include "UI/ImageDecorator.hpp"
 #include "UI/SdlUiLayers.hpp"
@@ -86,6 +87,18 @@ class ProjectFontEngine final : public FontEngineInterfaceHarfBuzz {
 public:
     explicit ProjectFontEngine(ProjectFiles& files):files_(files) {}
 
+    int GetStringWidth(Rml::FontFaceHandle handle,Rml::StringView text,const Rml::TextShapingContext& context,
+                       Rml::Character prior) override {
+        return FontEngineInterfaceHarfBuzz::GetStringWidth(handle,text,shapingContext(text,context),prior);
+    }
+
+    int GenerateString(Rml::RenderManager& renderer,Rml::FontFaceHandle handle,Rml::FontEffectsHandle effects,
+                       Rml::StringView text,Rml::Vector2f position,Rml::ColourbPremultiplied color,float opacity,
+                       const Rml::TextShapingContext& context,Rml::TexturedMeshList& meshes) override {
+        return FontEngineInterfaceHarfBuzz::GenerateString(renderer,handle,effects,text,position,color,opacity,
+                                                        shapingContext(text,context),meshes);
+    }
+
     bool LoadFontFace(const Rml::String& source,int index,const Rml::String& family,Rml::Style::FontStyle style,
                       Rml::Style::FontWeight weight,bool fallback) override {
         if (!files_.root) return false;
@@ -110,6 +123,15 @@ public:
     }
 
 private:
+    static Rml::TextShapingContext shapingContext(Rml::StringView text,const Rml::TextShapingContext& context) {
+        // A missing translation can leave an English label under an RTL document language.
+        if (context.text_direction==Rml::Style::Direction::Auto && novelUsesRightToLeftLayout(context.language) &&
+            std::ranges::all_of(text,[](unsigned char value) { return value<0x80; }))
+            return {englishLanguage_,Rml::Style::Direction::Ltr,context.font_kerning,context.letter_spacing};
+        return context;
+    }
+    inline static const Rml::String englishLanguage_="en";
+
     using FontFile=std::pair<fs::path,Rml::String>;
     using FontFace=std::tuple<FontFile,int,Rml::String,Rml::Style::FontStyle,Rml::Style::FontWeight,bool>;
     ProjectFiles& files_;
@@ -233,8 +255,29 @@ public:
     void RenderGeometry(Rml::CompiledGeometryHandle handle,Rml::Vector2f offset,Rml::TextureHandle texture) override {
         if (!layers_.canDraw()) return;
         const auto& mesh=positionMesh(handle,offset);
-        SDL_RenderGeometry(renderer_,reinterpret_cast<SDL_Texture*>(texture),vertices_.data(),
+        auto* image=reinterpret_cast<SDL_Texture*>(texture);
+        // The SDL software triangle path can drop large textured quads.
+        if (image && vertices_.size()==4 && mesh.indices.size()==6 &&
+            std::ranges::equal(mesh.indices,std::array{0,3,1,1,3,2})) {
+            const auto& topLeft=vertices_[0];
+            const auto& topRight=vertices_[1];
+            const auto& bottomRight=vertices_[2];
+            const auto& bottomLeft=vertices_[3];
+            const auto opaque=[](const SDL_Vertex& vertex) {
+                return vertex.color.r==1.f && vertex.color.g==1.f && vertex.color.b==1.f && vertex.color.a==1.f;
+            };
+            const SDL_FRect bounds{topLeft.position.x,topLeft.position.y,
+                bottomRight.position.x-topLeft.position.x,bottomRight.position.y-topLeft.position.y};
+            if (bounds.w>0 && bounds.h>0 && topLeft.position.x==bottomLeft.position.x &&
+                topLeft.position.y==topRight.position.y && bottomRight.position.x==topRight.position.x &&
+                bottomRight.position.y==bottomLeft.position.y && topLeft.tex_coord.x==0.f && topLeft.tex_coord.y==0.f &&
+                topRight.tex_coord.x==1.f && topRight.tex_coord.y==0.f && bottomLeft.tex_coord.x==0.f &&
+                bottomLeft.tex_coord.y==1.f && bottomRight.tex_coord.x==1.f && bottomRight.tex_coord.y==1.f &&
+                std::ranges::all_of(vertices_,opaque) && SDL_RenderTexture(renderer_,image,nullptr,&bounds)) return;
+        }
+        const auto ok=SDL_RenderGeometry(renderer_,image,vertices_.data(),
                            static_cast<int>(vertices_.size()),mesh.indices.data(),static_cast<int>(mesh.indices.size()));
+        if (!ok) Rml::Log::Message(Rml::Log::LT_ERROR,"Cannot draw UI geometry: %s",SDL_GetError());
     }
 
     void EnableClipMask(bool enabled) override { layers_.maskEnabled(enabled); }
@@ -270,14 +313,22 @@ public:
         Rml::String bytes;
         const bool nearest=source.ends_with(nearestImageSuffix);
         const auto file=nearest?source.substr(0,source.size()-nearestImageSuffix.size()):source;
-        if (!session().files.LoadFile(file,bytes) || bytes.size()>std::numeric_limits<int>::max()) return {};
+        if (!session().files.LoadFile(file,bytes) || bytes.size()>std::numeric_limits<int>::max()) {
+            Rml::Log::Message(Rml::Log::LT_ERROR,"Cannot read UI texture: %s",file.c_str());
+            return {};
+        }
         int width=0,height=0,channels=0;
         const std::unique_ptr<stbi_uc,decltype(&stbi_image_free)> image(
             stbi_load_from_memory(reinterpret_cast<const stbi_uc*>(bytes.data()),static_cast<int>(bytes.size()),
                                   &width,&height,&channels,4),stbi_image_free);
-        if (!image) return {};
+        if (!image) {
+            Rml::Log::Message(Rml::Log::LT_ERROR,"Cannot decode UI texture %s: %s",file.c_str(),stbi_failure_reason());
+            return {};
+        }
         size={width,height};
         const auto handle=texture(image.get(),size);
+        if (!handle)
+            Rml::Log::Message(Rml::Log::LT_ERROR,"Cannot create UI texture %s (%d x %d): %s",file.c_str(),width,height,SDL_GetError());
         if (nearest && handle) SDL_SetTextureScaleMode(reinterpret_cast<SDL_Texture*>(handle),SDL_SCALEMODE_NEAREST);
         return handle;
     }
@@ -533,6 +584,12 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         auto choice=data.RegisterStruct<UiChoice>();
         choice.RegisterMember("index",&UiChoice::index);
         choice.RegisterMember("text",&UiChoice::text);
+        choice.RegisterMember("rml",&UiChoice::rml);
+        choice.RegisterMember("id",&UiChoice::id);
+        choice.RegisterMember("reason",&UiChoice::reason);
+        choice.RegisterMember("enabled",&UiChoice::enabled);
+        choice.RegisterMember("image",&UiChoice::image);
+        choice.RegisterMember("alt",&UiChoice::alt);
         data.RegisterArray<std::vector<UiChoice>>();
         auto row=data.RegisterStruct<UiListRow>();
         row.RegisterMember("id",&UiListRow::id);
@@ -554,17 +611,29 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         auto history=data.RegisterStruct<UiNovelHistoryEntry>();
         history.RegisterMember("speaker",&UiNovelHistoryEntry::speaker);
         history.RegisterMember("text",&UiNovelHistoryEntry::text);
+        history.RegisterMember("rml",&UiNovelHistoryEntry::rml);
         history.RegisterMember("choice",&UiNovelHistoryEntry::choice);
         data.RegisterArray<std::vector<UiNovelHistoryEntry>>();
         data.Bind("novel_history",&state.novelHistory);
         auto message=data.RegisterStruct<UiNovelMessage>();
         message.RegisterMember("speaker",&UiNovelMessage::speaker);
         message.RegisterMember("text",&UiNovelMessage::text);
+        message.RegisterMember("rml",&UiNovelMessage::rml);
         message.RegisterMember("avatar",&UiNovelMessage::avatar);
         message.RegisterMember("choice",&UiNovelMessage::choice);
         message.RegisterMember("outgoing",&UiNovelMessage::outgoing);
         data.RegisterArray<std::vector<UiNovelMessage>>();
         data.Bind("novel_messages",&state.novelMessages);
+        auto actor=data.RegisterStruct<UiNovelActor>();
+        actor.RegisterMember("id",&UiNovelActor::id);
+        actor.RegisterMember("image",&UiNovelActor::image);
+        actor.RegisterMember("portrait",&UiNovelActor::portrait);
+        actor.RegisterMember("x",&UiNovelActor::x);
+        actor.RegisterMember("y",&UiNovelActor::y);
+        actor.RegisterMember("opacity",&UiNovelActor::opacity);
+        actor.RegisterMember("lift",&UiNovelActor::lift);
+        data.RegisterArray<std::vector<UiNovelActor>>();
+        data.Bind("novel_actors",&state.novelActors);
         data.Bind("novel_playback_available",&state.novelPlaybackAvailable);
         data.Bind("novel_auto",&state.novelAuto);
         data.Bind("novel_skip",&state.novelSkip);
@@ -576,6 +645,13 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("has_save_menu",&state.hasSaveMenu);
         data.Bind("has_settings_menu",&state.hasSettingsMenu);
         data.Bind("has_history_menu",&state.hasHistoryMenu);
+        data.Bind("has_novel_endings",&state.hasNovelEndings);
+        data.Bind("has_novel_routes",&state.hasNovelRoutes);
+        data.Bind("novel_route_map",&state.novelRouteMap);
+        data.Bind("novel_instant_text",&state.novelInstantText);
+        data.Bind("novel_endings_seen",&state.novelEndingsSeen);
+        data.Bind("novel_endings_total",&state.novelEndingsTotal);
+        data.Bind("novel_completed_runs",&state.novelCompletedRuns);
         data.Bind("text_size",&state.textSize);
         data.Bind("master_volume",&state.masterVolume);
         auto slot=data.RegisterStruct<UiItemSlot>();
@@ -623,8 +699,12 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("title",&state.title);
         data.Bind("speaker",&state.speaker);
         data.Bind("text",&state.text);
+        data.Bind("novel_text_rml",&state.novelTextRml);
         data.Bind("portrait",&state.portrait);
         data.Bind("novel_background",&state.novelBackground);
+        data.Bind("novel_previous_background",&state.novelPreviousBackground);
+        data.Bind("novel_previous_background_opacity",&state.novelPreviousBackgroundOpacity);
+        data.Bind("novel_background_shade",&state.novelBackgroundShade);
         data.Bind("novel_left",&state.novelLeft);
         data.Bind("novel_center",&state.novelCenter);
         data.Bind("novel_right",&state.novelRight);
@@ -640,11 +720,21 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         data.Bind("novel_right_lift",&state.novelRightLift);
         data.Bind("novel_fullscreen",&state.novelFullscreen);
         data.Bind("novel_radio",&state.novelRadio);
+        data.Bind("novel_input",&state.novelInput);
+        data.Bind("novel_title_card",&state.novelTitleCard);
+        data.Bind("novel_choice_countdown",&state.novelChoiceCountdown);
+        data.Bind("novel_input_draft",&state.novelInputDraft);
         data.Bind("choices",&state.choices);
         data.Bind("can_continue",&state.canContinue);
         data.Bind("can_resume",&state.canResume);
         data.BindEventCallback("choose",[this](Rml::DataModelHandle,Rml::Event&,const Rml::VariantList& args) {
             if (args.size()==1) actions.push_back("ui.choose "+std::to_string(args.front().Get<int>()));
+        });
+        data.BindEventCallback("edit_novel_input",[this](Rml::DataModelHandle,Rml::Event& event,const Rml::VariantList&) {
+            actions.push_back("novel.edit "+event.GetParameter<Rml::String>("value",{}));
+        });
+        data.BindEventCallback("submit_novel_input",[this](Rml::DataModelHandle,Rml::Event&,const Rml::VariantList&) {
+            actions.push_back("novel.submit "+state.novelInputDraft);
         });
         data.BindEventCallback("inventory_slot",[this](Rml::DataModelHandle,Rml::Event&,const Rml::VariantList& args) {
             if (args.size()==1) actions.push_back("inventory.slot "+std::to_string(args.front().Get<int>()));
@@ -894,6 +984,16 @@ void ResponsiveUi::focusHighestModal() {
     if (document && (!focus || focus->GetOwnerDocument()!=document)) document->GetFocusLeafNode()->Focus();
 }
 
+void ResponsiveUi::focusNovelInput() {
+    auto& ui=*impl_;
+    for (auto* document:ui.layers()) {
+        if (auto* input=document->GetElementById("novel-answer");input && input->IsVisible(true)) {
+            input->Focus();
+            return;
+        }
+    }
+}
+
 void ResponsiveUi::clear() {
     auto& ui=*impl_;
     ui.context->UnloadAllDocuments();
@@ -944,8 +1044,12 @@ void ResponsiveUi::setState(const UiState& state) {
     set("title",ui.state.title,state.title);
     set("speaker",ui.state.speaker,state.speaker);
     set("text",ui.state.text,state.text);
+    set("novel_text_rml",ui.state.novelTextRml,state.novelTextRml);
     set("portrait",ui.state.portrait,state.portrait);
     set("novel_background",ui.state.novelBackground,state.novelBackground);
+    set("novel_previous_background",ui.state.novelPreviousBackground,state.novelPreviousBackground);
+    set("novel_previous_background_opacity",ui.state.novelPreviousBackgroundOpacity,state.novelPreviousBackgroundOpacity);
+    set("novel_background_shade",ui.state.novelBackgroundShade,state.novelBackgroundShade);
     set("novel_left",ui.state.novelLeft,state.novelLeft);
     set("novel_center",ui.state.novelCenter,state.novelCenter);
     set("novel_right",ui.state.novelRight,state.novelRight);
@@ -961,6 +1065,10 @@ void ResponsiveUi::setState(const UiState& state) {
     set("novel_right_lift",ui.state.novelRightLift,state.novelRightLift);
     set("novel_fullscreen",ui.state.novelFullscreen,state.novelFullscreen);
     set("novel_radio",ui.state.novelRadio,state.novelRadio);
+    set("novel_input",ui.state.novelInput,state.novelInput);
+    set("novel_title_card",ui.state.novelTitleCard,state.novelTitleCard);
+    set("novel_choice_countdown",ui.state.novelChoiceCountdown,state.novelChoiceCountdown);
+    set("novel_input_draft",ui.state.novelInputDraft,state.novelInputDraft);
     set("choices",ui.state.choices,state.choices);
     set("rows",ui.state.rows,state.rows);
     set("save_slots",ui.state.saveSlots,state.saveSlots);
@@ -975,6 +1083,7 @@ void ResponsiveUi::setState(const UiState& state) {
     set("day_seconds",ui.state.daySeconds,state.daySeconds);
     set("novel_history",ui.state.novelHistory,state.novelHistory);
     set("novel_messages",ui.state.novelMessages,state.novelMessages);
+    set("novel_actors",ui.state.novelActors,state.novelActors);
     set("novel_playback_available",ui.state.novelPlaybackAvailable,state.novelPlaybackAvailable);
     set("novel_auto",ui.state.novelAuto,state.novelAuto);
     set("novel_skip",ui.state.novelSkip,state.novelSkip);
@@ -986,6 +1095,13 @@ void ResponsiveUi::setState(const UiState& state) {
     set("has_save_menu",ui.state.hasSaveMenu,state.hasSaveMenu);
     set("has_settings_menu",ui.state.hasSettingsMenu,state.hasSettingsMenu);
     set("has_history_menu",ui.state.hasHistoryMenu,state.hasHistoryMenu);
+    set("has_novel_endings",ui.state.hasNovelEndings,state.hasNovelEndings);
+    set("has_novel_routes",ui.state.hasNovelRoutes,state.hasNovelRoutes);
+    set("novel_route_map",ui.state.novelRouteMap,state.novelRouteMap);
+    set("novel_instant_text",ui.state.novelInstantText,state.novelInstantText);
+    set("novel_endings_seen",ui.state.novelEndingsSeen,state.novelEndingsSeen);
+    set("novel_endings_total",ui.state.novelEndingsTotal,state.novelEndingsTotal);
+    set("novel_completed_runs",ui.state.novelCompletedRuns,state.novelCompletedRuns);
     set("text_size",ui.state.textSize,state.textSize);
     set("master_volume",ui.state.masterVolume,state.masterVolume);
     set("can_continue",ui.state.canContinue,state.canContinue);
@@ -1011,53 +1127,78 @@ void ResponsiveUi::setVariables(const Json& game,const Json& scene) {
     }
 }
 
-namespace {
 std::string novelImage(const Project& project,const std::string& path) {
     return path.empty()?std::string{}:"/"+project.asset(path).lexically_normal().lexically_relative(project.root()).generic_string();
 }
+
+static std::string novelPortrait(const Project& project,const NovelCast& cast,const std::string& id,const std::string& sprite) {
+    if (sprite.empty()) return {};
+    if (const auto actor=cast.characters.find(id);actor!=cast.characters.end()) {
+        const auto pose=actor->second.poses.find(fs::path(sprite).lexically_normal().generic_string());
+        if (pose!=actor->second.poses.end()) return novelImage(project,pose->second);
+        if (!actor->second.portrait.empty()) return novelImage(project,actor->second.portrait);
+    }
+    return novelImage(project,sprite);
+}
+
+UiNovelActor novelActor(const Project& project,const NovelPlacedActor& actor,const NovelCast& cast) {
+    return {actor.id,novelImage(project,actor.image),actor.position.x,actor.position.y,1.f,0.f,actor.position.layer,
+            novelPortrait(project,cast,actor.id,actor.image)};
 }
 
 void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& frame,NovelMode mode,
-                     const std::function<std::string(const std::string&)>& translate,const NovelCast& cast) {
-    const auto portrait=[&](std::size_t slot) {
-        const auto& sprite=frame.sprites[slot];
-        if (sprite.empty()) return std::string{};
-        if (const auto actor=cast.characters.find(frame.actors[slot]);actor!=cast.characters.end()) {
-            const auto pose=actor->second.poses.find(fs::path(sprite).lexically_normal().generic_string());
-            if (pose!=actor->second.poses.end()) return novelImage(project,pose->second);
-            if (!actor->second.portrait.empty()) return novelImage(project,actor->second.portrait);
-        }
-        return novelImage(project,sprite);
-    };
+                     const std::function<std::string(const std::string&)>& translate,const NovelCast& cast,
+                     const std::function<NovelText(const std::string&,const std::string&)>& translateLine) {
     const auto speaking=[&](std::size_t slot) {
         return !frame.speakerId.empty() && frame.speakerId==frame.actors[slot];
     };
     state.inNovel=true;
     state.speaker=translate(frame.speaker);
-    state.text=translate(frame.text);
+    auto text=translateLine?translateLine(frame.text,frame.textKey):formatNovelLiteral(translate(frame.text));
+    state.text=std::move(text.plain);
+    state.novelTextRml=std::move(text.rml);
     state.portrait=novelImage(project,frame.portrait);
     state.novelBackground=novelImage(project,frame.background);
     state.novelLeft=novelImage(project,frame.sprites[0]);
     state.novelCenter=novelImage(project,frame.sprites[1]);
     state.novelRight=novelImage(project,frame.sprites[2]);
+    state.novelActors.clear();
+    for (const auto& actor:frame.placedActors) state.novelActors.push_back(novelActor(project,actor,cast));
+    std::ranges::stable_sort(state.novelActors,{},&UiNovelActor::layer);
     state.novelChatTitle=cast.chatTitle.empty()?std::string{}:translate(cast.chatTitle);
-    state.novelLeftPortrait=portrait(0);
-    state.novelCenterPortrait=portrait(1);
-    state.novelRightPortrait=portrait(2);
+    state.novelLeftPortrait=novelPortrait(project,cast,frame.actors[0],frame.sprites[0]);
+    state.novelCenterPortrait=novelPortrait(project,cast,frame.actors[1],frame.sprites[1]);
+    state.novelRightPortrait=novelPortrait(project,cast,frame.actors[2],frame.sprites[2]);
     state.novelLeftSpeaking=speaking(0);
     state.novelCenterSpeaking=speaking(1);
     state.novelRightSpeaking=speaking(2);
     state.novelFullscreen=mode==NovelMode::Fullscreen;
     state.novelRadio=mode==NovelMode::Overlay;
     state.canContinue=!state.novelRadio && frame.wait==NovelFrame::Wait::Line;
+    state.novelInput=frame.wait==NovelFrame::Wait::Input;
+    state.novelTitleCard=frame.titleCard;
+    state.novelInputDraft=frame.inputDraft;
     state.choices.clear();
-    for (std::size_t i=0;i<frame.choices.size();++i)
-        state.choices.push_back({int(i),translate(frame.choices[i])});
+    for (std::size_t i=0;i<frame.choices.size();++i) {
+        auto choice=translateLine?translateLine(frame.choices[i],frame.choiceKeys.at(i)):
+            formatNovelLiteral(translate(frame.choices[i]));
+        const auto& reason=frame.choiceReasons.at(i);
+        auto displayReason=!reason.empty() && translateLine?
+            translateLine(reason,frame.choiceIds.at(i)+".locked").plain:translate(reason);
+        const auto& alt=frame.choiceAlts.at(i);
+        auto description=alt.empty()?choice.plain:
+            translateLine?translateLine(alt,frame.choiceKeys.at(i).empty()?std::string{}:frame.choiceIds.at(i)+".alt").plain:translate(alt);
+        state.choices.push_back({int(i),std::move(choice.plain),std::move(choice.rml),frame.choiceIds.at(i),
+                                 std::move(displayReason),frame.choiceEnabled.at(i),novelImage(project,frame.choiceImages.at(i)),
+                                 std::move(description)});
+    }
 }
 
 UiNovelMessage novelMessage(const Project& project,const NovelCast& cast,const NovelProgram& program,
-                            const UiNovelHistoryEntry& entry,const std::function<std::string(const std::string&)>& translate) {
-    UiNovelMessage message{translate(entry.speaker),translate(entry.text),{},entry.choice,entry.choice};
+                            const UiNovelHistoryEntry& entry,const std::function<std::string(const std::string&)>& translate,
+                            const std::function<NovelText(const UiNovelHistoryEntry&)>& translateLine) {
+    auto text=translateLine?translateLine(entry):formatNovelLiteral(translate(entry.text));
+    UiNovelMessage message{translate(entry.speaker),std::move(text.plain),{},entry.choice,entry.choice,std::move(text.rml)};
     auto key=std::string_view(entry.speakerId);
     if (key.empty() && !entry.speaker.empty()) {
         // History written before speaker IDs can recover an unambiguous original name.
@@ -1097,6 +1238,63 @@ void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory&
         } else view.name=translate("Empty");
         (i<Inventory::carried?state.carriedItems:state.equipment).push_back(std::move(view));
     }
+}
+
+std::vector<std::size_t> ResponsiveUi::novelPageBoundaries(const NovelText& text,int width,int height,float density) {
+    auto& ui=*impl_;
+    const auto document=ui.documents.find("novel");
+    auto* line=document==ui.documents.end()?nullptr:document->second->GetElementById("line");
+    if (!line || !line->HasAttribute("novel-pages") || text.plain.empty()) return {};
+
+    const FileScope files(ui.root,ui.sources,ui.diagnostics);
+    if (ui.context->GetDimensions()!=Rml::Vector2i(width,height)) {
+        ui.context->SetDimensions({width,height});
+        for (const auto& [id,frame]:ui.frames) ui.layoutFrame(id,frame,width,height);
+    }
+    if (density>0.f && ui.context->GetDensityIndependentPixelRatio()!=density)
+        ui.context->SetDensityIndependentPixelRatio(density);
+    ui.context->Update();
+    auto* panel=line->GetParentNode();
+    const auto clusters=novelTextBoundaries(text,0,text.plain.size());
+    std::vector<std::size_t> pages{0};
+    const auto fits=[&](std::size_t start,std::size_t finish) {
+        line->SetInnerRML(text.slice(clusters[start],clusters[finish]).rml);
+        ui.context->Update();
+        return panel->GetBox().GetSize(Rml::BoxArea::Border).y<=float(height)*.5f+.1f;
+    };
+    const auto whitespace=[&](std::size_t index) {
+        return Rml::StringUtilities::IsWhitespace(text.plain[clusters[index]]);
+    };
+    const auto end=clusters.size()-1;
+    auto manual=text.pageBreaks.begin();
+    for (std::size_t start=0;start<end;) {
+        while (manual!=text.pageBreaks.end() && *manual<=clusters[start]) ++manual;
+        const auto limit=manual==text.pageBreaks.end()?end:
+            static_cast<std::size_t>(std::ranges::lower_bound(clusters,*manual)-clusters.begin());
+        std::size_t first=start+1,last=first;
+        while (last<limit && fits(start,last)) {
+            first=last;
+            last=first+std::min(first-start,limit-first);
+        }
+        while (first<last) {
+            const auto middle=first+(last-first+1)/2;
+            if (fits(start,middle)) first=middle;
+            else last=middle-1;
+        }
+        std::size_t cut=first;
+        if (cut<limit) {
+            auto word=cut;
+            while (word>start && !whitespace(word-1)) --word;
+            if (word>start && text.plain.find_first_not_of(" \t\r\n",clusters[start])<clusters[word])
+                cut=word;
+        }
+        while (cut<limit && whitespace(cut)) ++cut;
+        const bool hasText=text.plain.find_first_not_of(" \t\r\n",clusters[start])<clusters[cut];
+        if (hasText || cut==end) pages.push_back(clusters[cut]);
+        start=cut;
+    }
+    line->SetInnerRML(ui.state.novelTextRml);
+    return pages;
 }
 
 void ResponsiveUi::render(int width,int height,float density,FrameProfile* profile) {
@@ -1163,12 +1361,19 @@ bool ResponsiveUi::key(const SDL_Event& event) {
     if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         (event.key.scancode==SDL_SCANCODE_APPLICATION || (event.key.scancode==SDL_SCANCODE_F10 && (event.key.mod & SDL_KMOD_SHIFT))) &&
         ui.context->GetFocusElement() && ui.itemContext(ui.context->GetFocusElement())) return true;
+    const auto id=keyId(event.key.scancode);
+    auto* modal=ui.modalLayer();
+    auto* focus=ui.context->GetFocusElement();
+    const bool confirmFocusedButton=id==Rml::Input::KI_RETURN && modal && focus &&
+        focus->GetOwnerDocument()==modal && focus->GetTagName()=="button" &&
+        focus->IsVisible(true) && !disabledAction(focus);
     if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        !confirmFocusedButton &&
         !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
         const auto shortcut=SDL_GetScancodeName(event.key.scancode);
         Rml::Element* target=nullptr;
         auto layers=ui.layers();
-        if (auto* modal=ui.modalLayer()) layers={modal};
+        if (modal) layers={modal};
         for (auto* document : layers) {
             if (target) break;
             visitElements(document,[&](Rml::Element* element) {
@@ -1179,11 +1384,30 @@ bool ResponsiveUi::key(const SDL_Event& event) {
         }
         if (target) { target->DispatchEvent(Rml::EventId::Click,{}); return true; }
     }
-    const auto id=keyId(event.key.scancode);
+    if (event.type==SDL_EVENT_KEY_DOWN && focus && focus->GetAttribute<bool>("data-keyboard-scroll",false)) {
+        const auto top=focus->GetScrollTop();
+        const auto page=focus->GetClientHeight();
+        switch (event.key.scancode) {
+            case SDL_SCANCODE_UP: focus->SetScrollTop(top-24.f); return true;
+            case SDL_SCANCODE_DOWN: focus->SetScrollTop(top+24.f); return true;
+            case SDL_SCANCODE_PAGEUP: focus->SetScrollTop(top-page); return true;
+            case SDL_SCANCODE_PAGEDOWN: focus->SetScrollTop(top+page); return true;
+            case SDL_SCANCODE_HOME: focus->SetScrollTop(0.f); return true;
+            case SDL_SCANCODE_END: focus->SetScrollTop(focus->GetScrollHeight()); return true;
+            default: break;
+        }
+    }
     if (id==Rml::Input::KI_UNKNOWN) return false;
     const auto flags=modifiers(event.key.mod);
     const auto consumed=event.type==SDL_EVENT_KEY_DOWN?!ui.context->ProcessKeyDown(id,flags):!ui.context->ProcessKeyUp(id,flags);
-    const auto* focused=ui.context->GetFocusElement();
+    auto* focused=ui.context->GetFocusElement();
+    if (event.type==SDL_EVENT_KEY_DOWN && id==Rml::Input::KI_TAB && focused) {
+        for (auto* parent=focused->GetParentNode();parent;parent=parent->GetParentNode()) {
+            if (parent->GetId()!="novel-choice-list") continue;
+            focused->ScrollIntoView({Rml::ScrollAlignment::Nearest,Rml::ScrollAlignment::Nearest});
+            break;
+        }
+    }
     const auto tag=focused?focused->GetTagName():Rml::String{};
     return (event.type==SDL_EVENT_KEY_DOWN && id==Rml::Input::KI_TAB) || consumed ||
         tag=="input" || tag=="textarea" || tag=="select";

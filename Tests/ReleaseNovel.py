@@ -12,7 +12,7 @@ import tempfile
 import wave
 
 
-STARTER = Path(__file__).resolve().parents[1] / "Templates/Tutorials/VisualNovelTest"
+STARTER = Path(__file__).resolve().parents[1] / "Templates/Tutorials/VisualNovel"
 BRANCH_LINE = "Пойдём. Расскажешь мне по дороге."
 CHOICE = "Погасим лампу. Уже пора."
 LAST_LINE = "На лестнице мы услышали, как за дверью впервые за вечер стих дождь."

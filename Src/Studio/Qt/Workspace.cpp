@@ -547,7 +547,7 @@ void Workspace::dropTab(const std::string& id,const QPoint& global) {
 void Workspace::updateWindowTitle(int id) {
     const auto& pane=layout_.floating.at(id).root;
     const auto tab=tabs_.find(pane.selected);
-    floating_.at(id).window->setWindowTitle(tab==tabs_.end()?tr("C-Novel Studio"):tab->second.title);
+    floating_.at(id).window->setWindowTitle(tab==tabs_.end()?tr("C Novel"):tab->second.title);
 }
 
 void Workspace::rebuild() {

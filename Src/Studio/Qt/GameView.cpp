@@ -10,6 +10,8 @@
 #include <QWheelEvent>
 #include <QtEndian>
 
+#include <algorithm>
+
 namespace cn::studio::qt {
 namespace {
 
@@ -75,9 +77,16 @@ void GameView::finish() {
     update();
 }
 
-QRect GameView::frameRect() const {
-    const auto size=image_.size().scaled(this->size(),Qt::KeepAspectRatio);
-    return {{(width()-size.width())/2,(height()-size.height())/2},size};
+QRectF GameView::frameRect() const {
+    if (image_.isNull() || size().isEmpty()) return {};
+    const auto dpr=devicePixelRatioF();
+    const QSize viewport{int(width()*dpr),int(height()*dpr)};
+    const auto scale=std::min(viewport.width()/image_.width(),viewport.height()/image_.height());
+    const auto drawn=scale>0?image_.size()*scale:image_.size().scaled(viewport,Qt::KeepAspectRatio);
+    // Center on a physical pixel so Retina preview does not split source pixels.
+    const auto x=(viewport.width()-drawn.width())/2;
+    const auto y=(viewport.height()-drawn.height())/2;
+    return QRectF(x/dpr,y/dpr,drawn.width()/dpr,drawn.height()/dpr);
 }
 
 void GameView::paintEvent(QPaintEvent*) {
@@ -87,6 +96,7 @@ void GameView::paintEvent(QPaintEvent*) {
         auto entry=presentation_.find(imageFrame_);
         auto* time=entry!=presentation_.end() && !entry->paintMs?&entry->paintMs.emplace(0.):nullptr;
         ProfileTimer paint(time);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform,false);
         painter.drawImage(frameRect(),image_);
     }
     else {
@@ -208,7 +218,7 @@ void GameView::sendButton(QMouseEvent* event,bool down) {
     if (session_.empty() || image_.isNull()) return;
     const auto box=frameRect();
     const auto point=event->position();
-    if (down && !box.contains(point.toPoint())) return;
+    if (box.isEmpty() || (down && !box.contains(point))) return;
     const auto button=event->button()==Qt::LeftButton?SDL_BUTTON_LEFT:
         event->button()==Qt::RightButton?SDL_BUTTON_RIGHT:SDL_BUTTON_MIDDLE;
     send({{"kind",down?"press":"release"},{"button",button},
@@ -226,6 +236,7 @@ void GameView::mouseReleaseEvent(QMouseEvent* event) { sendButton(event,false); 
 void GameView::mouseMoveEvent(QMouseEvent* event) {
     if (session_.empty() || image_.isNull()) return;
     const auto box=frameRect();
+    if (box.isEmpty()) return;
     motion_=Json{{"kind","motion"},{"x",(event->position().x()-box.x())*image_.width()/box.width()},
                    {"y",(event->position().y()-box.y())*image_.height()/box.height()}};
 }
@@ -233,6 +244,7 @@ void GameView::mouseMoveEvent(QMouseEvent* event) {
 void GameView::wheelEvent(QWheelEvent* event) {
     if (session_.empty() || image_.isNull()) return;
     const auto box=frameRect();
+    if (box.isEmpty()) return;
     send({{"kind","wheel"},{"x",(event->position().x()-box.x())*image_.width()/box.width()},
           {"y",(event->position().y()-box.y())*image_.height()/box.height()},
           {"dx",event->angleDelta().x()/120.f},{"dy",event->angleDelta().y()/120.f}});

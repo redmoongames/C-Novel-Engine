@@ -50,6 +50,19 @@ bool clearRoute(const Map2D& map,SDL_FPoint from,SDL_FPoint to,float footprint) 
     return true;
 }
 
+bool clearPlayerRoute(const Map2D& map,SDL_FPoint from,SDL_FPoint to) {
+    const auto length=std::hypot(to.x-from.x,to.y-from.y);
+    const auto count=std::max(1,int(std::ceil(length/2.f)));
+    auto previous=from;
+    for (int step=1;step<=count;++step) {
+        const auto t=float(step)/float(count);
+        const SDL_FPoint point{std::lerp(from.x,to.x,t),std::lerp(from.y,to.y,t)};
+        if (!canWalk(map,playerBody(map,{point.x,previous.y})) || !canWalk(map,playerBody(map,point))) return false;
+        previous=point;
+    }
+    return true;
+}
+
 std::vector<SDL_FPoint> findRoute(const Map2D& map,SDL_FPoint from,SDL_FPoint goal,float footprint,
                                  std::span<const SDL_FRect> blockers) {
     const auto clearBody=[&](SDL_FPoint a,SDL_FPoint b) {
@@ -60,8 +73,13 @@ std::vector<SDL_FPoint> findRoute(const Map2D& map,SDL_FPoint from,SDL_FPoint go
     const auto reachable=[&](SDL_FPoint a,SDL_FPoint b) {
         return clearBody(a,b) && clearRoute(map,a,b,footprint);
     };
-    if (!clearBody(goal,goal)) return {};
-    if (!canStand(map,goal,footprint)) return {};
+    return findRoute(map,from,goal,reachable);
+}
+
+std::vector<SDL_FPoint> findRoute(const Map2D& map,SDL_FPoint from,SDL_FPoint goal,
+                                 const std::function<bool(SDL_FPoint,SDL_FPoint)>& reachable) {
+    if (!std::isfinite(from.x) || !std::isfinite(from.y) || !std::isfinite(goal.x) || !std::isfinite(goal.y) ||
+        !reachable(goal,goal)) return {};
     if (reachable(from,goal)) return {goal};
     const auto width=map.columns*2,height=map.rows*2;
     if (width<=0 || height<=0) return {};

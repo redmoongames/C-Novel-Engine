@@ -27,6 +27,8 @@ fs::path resourceRoot() {
 }
 
 fs::path localPackageRoot() {
+    const auto catalog=qEnvironmentVariable("CNOVELS_ASSET_CATALOG");
+    if (!catalog.isEmpty()) return fs::path(catalog.toStdU16String());
     const auto data=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     if (data.isEmpty()) return {};
     return fs::path(data.toStdU16String())/"C-Novel-Studio"/"Asset-Store"/"Packages";
@@ -64,7 +66,7 @@ Json assetCommand(const QStringList& arguments) {
     const auto id=arguments[4].toStdString();
     const auto version=arguments[5].toStdString();
     const auto query=arguments[6];
-    const auto catalog=assetCatalog(resourceRoot()/"Asset-Store",localPackageRoot(),version);
+    const auto catalog=assetCatalog({},localPackageRoot(),version);
     if (action=="list") {
         auto packages=Json::array();
         for (const auto& package:catalog.packages) {

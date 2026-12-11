@@ -2,10 +2,10 @@
   "schema": 1,
   "publisher": "C-Novel",
   "id": "Top-Down-RPG",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "title": "Top Down RPG",
-  "description": "Карта долины, игровые спрайты и Canvas для учебного квеста с видом сверху.",
+  "description": "Карта, спрайты, Canvas и компонент Script для автоподхода и работы по удержанию.",
   "license": "Unlicense",
-  "itemCount": 6,
+  "itemCount": 7,
   "preview": "Art/keeper.png"
 }

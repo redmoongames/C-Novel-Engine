@@ -35,9 +35,12 @@ public:
     UiEditor* createUiView(const Project& project,const fs::path& fallbackFont,QWidget* parent);
     void showNovelFrame(const fs::path& image);
     void showNovelMessage(const QString& message);
+    void goToLine(int line);
     std::function<void()> changed;
     std::function<void()> playNovel;
     std::function<void(int,bool)> previewNovelLine;
+    std::function<void(int)> editNovelDelivery;
+    std::function<std::string()> chooseNovelAccent;
     std::function<UiSources()> sourceOverrides;
     std::function<void(const fs::path&)> openStyle;
 
@@ -45,7 +48,7 @@ private:
     void preview();
     void drawNovel();
 
-    fs::path root_;
+    fs::path root_, manifest_;
     std::string saved_;
     QPlainTextEdit* source_;
     QGraphicsScene* preview_=nullptr;

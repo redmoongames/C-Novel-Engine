@@ -42,7 +42,8 @@ SpriteAnimation readSpriteAnimation(const Project& project,const Json& node) {
             if (!(duration>=1./simulationTicksPerSecond && duration<=60.))
                 throw std::runtime_error("Animation frame seconds must be between one tick and 60");
             SpriteAnimationFrame parsed{static_cast<unsigned>(std::lround(duration*simulationTicksPerSecond)),{},
-                                       frame.value("event",std::string{}),frame.value("payload",Json(nullptr))};
+                                       frame.value("event",std::string{}),frame.value("payload",Json(nullptr)),
+                                       frame.value("immediate",false)};
             const auto& layers=frame.at("layers");
             if (!layers.is_array() || layers.size()>16)
                 throw std::runtime_error("Animation frame supports up to 16 layers");

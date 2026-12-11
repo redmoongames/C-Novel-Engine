@@ -1,7 +1,0 @@
-{
-  "schema": 1,
-  "kind": "novel-menu",
-  "role": "main",
-  "layout": "../UI/main-menu.ui",
-  "style": "../UI/menus.rcss"
-}

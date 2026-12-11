@@ -12,7 +12,7 @@ enum class ScriptMode { Behavior, Gameplay };
 ScriptMode scriptMode(const Json& component);
 
 struct VariableRef {
-    enum class Scope { Game, Scene };
+    enum class Scope { Game, Scene, Profile };
     Scope scope;
     std::string name;
 };

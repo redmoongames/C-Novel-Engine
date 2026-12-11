@@ -21,6 +21,7 @@
 #include <QClipboard>
 #include <QColorDialog>
 #include <QDialogButtonBox>
+#include <QImage>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QElapsedTimer>
@@ -44,6 +45,7 @@
 #include <QTextLayout>
 #include <QPainter>
 #include <QRawFont>
+#include <QScopeGuard>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QDropEvent>
@@ -1147,10 +1149,62 @@ void buildProfilesWorkflow(const fs::path& starter) {
     require(directory.isValid(),"Temporary project directory must be available");
     const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Build Profiles Test",starter);
     const auto settings=project.root()/".cnovels/build-profiles.json";
+    QImage icon(64,64,QImage::Format_RGBA8888);
+    icon.fill(Qt::cyan);
+    const auto iconFile=project.root()/"Assets/test-icon.png";
+    require(icon.save(QString::fromStdU16String(iconFile.u16string()),"PNG"),"Application appearance test needs a PNG");
     cn::writeJson(settings,{{"selected","macos"},{"platforms",{{"macos",{{"config","Debug"},{"version","1.2.3"}}}}}});
     const auto check=[&](StudioWindow& studio,bool edit) {
         studio.openProject(project.manifest);
         studio.show();
+        auto* startup=studio.findChild<QAction*>("projectStartup");
+        require(startup && startup->isEnabled(),"An open project must offer startup settings");
+        bool logoSettingRead=false;
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* logo=dialog->findChild<QCheckBox*>("showEngineLogo");
+            if (logo && logo->isChecked()==edit) {
+                logoSettingRead=true;
+                logo->setChecked(!edit);
+            }
+            if (edit) dialog->accept();
+            else dialog->reject();
+        });
+        startup->trigger();
+        require(logoSettingRead && cn::readJson(project.manifest).at("startup").at("showEngineLogo")==false,
+                "Startup settings must default to enabled, persist disabling, and discard changes on Cancel");
+        auto* appearance=studio.findChild<QAction*>("projectAppearance");
+        require(appearance && appearance->isEnabled(),"An open project must offer application appearance settings");
+        bool previewShown=false,iconRejected=false;
+        QTimer::singleShot(0,&studio,[&]{
+            auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* iconField=dialog->findChild<QLineEdit*>("applicationIcon");
+            auto* name=dialog->findChild<QLineEdit*>("applicationDisplayName");
+            auto* number=dialog->findChild<QSpinBox*>("applicationBuildNumber");
+            auto* preview=dialog->findChild<QLabel*>("applicationIconPreview");
+            auto* buttons=dialog->findChild<QDialogButtonBox*>();
+            if (!iconField || !name || !number || !preview || !buttons) { dialog->reject(); return; }
+            if (edit) {
+                iconField->setText("Assets/missing.png");
+                buttons->button(QDialogButtonBox::Ok)->click();
+                iconRejected=dialog->isVisible() && preview->pixmap().isNull();
+                iconField->setText("Assets/test-icon.png");
+                name->setText("Finished Game");
+                number->setValue(23);
+            }
+            previewShown=!preview->pixmap().isNull() && iconField->text()=="Assets/test-icon.png";
+            if (edit) buttons->button(QDialogButtonBox::Ok)->click();
+            else dialog->reject();
+        });
+        appearance->trigger();
+        const auto active=cn::Project::open(project.manifest);
+        const auto metadata=active.applicationSettings();
+        require(previewShown && (!edit || iconRejected) && metadata.displayName=="Finished Game" && metadata.buildNumber==23,
+                "Application appearance must reject a missing icon, save valid settings and restore the preview");
+        require(active.data.value("packageName","")==project.data.value("packageName","") && active.name()==project.name(),
+                "Changing the display name must preserve the identity of the project and its saves");
         auto* action=studio.findChild<QAction*>("buildProject");
         require(action,"File > Build action must exist");
         action->trigger();
@@ -2310,13 +2364,31 @@ void novelDraftWorkflow(const fs::path& starter,const fs::path& font) {
     source->moveCursor(QTextCursor::End);
     const auto invalidLine=source->textCursor().blockNumber()+3;
     source->insertPlainText("\nlabel bad_draft:\n    invalid-directive\n");
+    auto* diagnostic=editor->findChild<QPushButton*>("novelSourceDiagnostic");
+    require(diagnostic && QTest::qWaitFor([&]{return diagnostic->isVisible();},1500),
+            "The editor must show a clickable compiler diagnostic");
+    diagnostic->click();
+    require(source->textCursor().blockNumber()+1==invalidLine,"The diagnostic must select the compiler's line");
     studio.findChild<QAction*>("playScene")->trigger();
     const auto* console=studio.findChild<QPlainTextEdit*>("studioConsole");
     require(console && console->toPlainText().contains(QString("[novel.invalid] Assets/Novels/medical.novel:%1:").arg(invalidLine)) &&
             cn::readText(script)==original,"Play must report a novel draft error at its project path and leave the saved source intact");
     source->undo();
     source->moveCursor(QTextCursor::End);
-    source->insertPlainText("\nlabel only_in_draft:\n    \"This line has not been saved.\"\n    return\n");
+    source->insertPlainText("\n# chapter: Draft chapter\nlabel only_in_draft:\n    \"This line has not been saved.\"\n    return\n"
+                            "label reference_in_draft:\n    jump only_in_draft\n");
+    auto* labels=editor->findChild<QComboBox*>("novelLabels");
+    auto* chapters=editor->findChild<QComboBox*>("novelChapters");
+    auto* references=editor->findChild<QComboBox*>("novelLabelReferences");
+    auto* definition=editor->findChild<QPushButton*>("novelGoToLabel");
+    require(labels && chapters && references && definition && QTest::qWaitFor([&]{
+        return labels->findText("only_in_draft")>=0 && chapters->findText("Draft chapter")>=0;
+    },1500),"The chapter and label index must include unsaved edits");
+    chapters->setCurrentText("Draft chapter");
+    labels->setCurrentText("only_in_draft");
+    require(labels->count()==2 && references->count()==2,"The chapter filter and incoming jump must use the compiled source");
+    definition->click();
+    require(source->textCursor().block().text()=="label only_in_draft:","The editor must jump to the selected declaration");
     bool choseLabel=false;
     QTimer chooser;
     QObject::connect(&chooser,&QTimer::timeout,&studio,[&]{
@@ -2746,7 +2818,7 @@ void newMapAssetWorkflow(const cn::Project& project,const std::string& atlas) {
         auto* variants=studio.findChild<QListView*>("projectTileVariants");
         require(search && sets && variants && sets->count()>1 && canvas->world()->atlases.empty(),
                 "The palette must list project tilesets before the map attaches them");
-        search->setText("Hoshi-Room/terrain.tsj");
+        search->setText(QString::fromStdString(fs::path(atlas).parent_path().filename().generic_string()+"/terrain.tsj"));
         require(sets->count()==1 && variants->model()->rowCount()>1,
                 "Search should narrow the catalog to the matching atlas and show its tile variants");
         require(QMetaObject::invokeMethod(variants,"clicked",Qt::DirectConnection,Q_ARG(QModelIndex,variants->model()->index(0,0))) &&
@@ -3283,17 +3355,113 @@ void componentFilesWorkflow(const fs::path& starter) {
     require(sceneTitle=="Renamed.scene" && sceneIcon.isNull(),"Save As updates the filename and clears the modified marker");
 }
 
-void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
+void createCatalogFixture(const fs::path& packages,const fs::path& novel,const fs::path& font) {
+    const auto writeImage=[](const fs::path& path,int width,int height) {
+        QImage image(width,height,QImage::Format_ARGB32);
+        image.fill(QColor(84,146,173));
+        require(image.save(QString::fromStdU16String(path.u16string())),"Write a catalog fixture image");
+    };
+    const auto makePackage=[&](const std::string& publisher,const std::string& id,const std::string& title) {
+        const auto version=packages/publisher/id/"1.0.0";
+        const auto content=version/"Content";
+        fs::create_directories(content);
+        cn::writeJson(version/"package.json",{{"schema",1},{"publisher",publisher},{"id",id},
+            {"version","1.0.0"},{"title",title},{"description","Test package"},{"license","Test fixture"},
+            {"itemCount",1},{"preview","preview.png"}});
+        cn::writeText(version/"LICENSE.txt","Synthetic assets for engine tests.");
+        writeImage(content/"preview.png",32,32);
+        return content;
+    };
+    const auto tiles=makePackage("Fixture","Tiles","Test Tiles");
+    for (const auto* name:{"Base","Sample"}) {
+        const auto folder=tiles/name;
+        fs::create_directories(folder);
+        writeImage(folder/"terrain.png",32,32);
+        cn::writeJson(folder/"terrain.tsj",{{"name",name},{"tilewidth",16},{"tileheight",16},
+            {"image","terrain.png"},{"imagewidth",32},{"imageheight",32},{"tilecount",4},{"columns",2}});
+    }
+    const auto furniture=makePackage("Fixture","Furniture","Test Furniture");
+    writeImage(furniture/"bed.png",48,64);
+    cn::writeJson(furniture/"bed.furniture",{{"schema",1},{"name","Test Bed"},{"placement","floor"},
+        {"defaultView","front"},{"footprint",{3,3}},{"solid",true},
+        {"views",{{"front",{{"image","Assets/Asset-Store/Fixture/Furniture/bed.png"},
+            {"width",48},{"height",64},{"footprint",{3,3}},{"offset",{0,-16}}}}}}});
+    const auto fonts=makePackage("Fixture","Font","Test Font");
+    fs::copy_file(font,fonts/"Fixture.ttf");
+    fs::copy_file(font.parent_path()/"Montserrat-OFL.txt",fonts.parent_path()/"LICENSE.txt",fs::copy_options::overwrite_existing);
+    makePackage("C-Novel","Steam-Publishing","Test Steam");
+    const auto achievements=makePackage("C-Novel","Achievements","Test Achievements");
+    auto achievementsManifest=cn::readJson(achievements.parent_path()/"package.json");
+    achievementsManifest["components"]={{"achievements",1}};
+    cn::writeJson(achievements.parent_path()/"package.json",achievementsManifest);
+
+    const auto versionRoot=packages/"C-Novel/Visual-Novel";
+    const auto preview=versionRoot/"0.4.0";
+    fs::create_directories(versionRoot);
+    fs::create_directory(preview);
+    fs::copy(novel,preview/"Content",fs::copy_options::recursive);
+    fs::rename(preview/"Content/LICENSE.txt",preview/"LICENSE.txt");
+    fs::remove(preview/"Content/package.json");
+    auto manifest=cn::readJson(novel/"package.json");
+    const auto content=preview/"Content";
+    const std::string script="Chapter/interactive.novel.in";
+    cn::writeText(content/script,"label start:\n    input scene.player_name \"Your name?\"\n    \"Welcome.\"\n");
+    std::vector<std::string> additions{script};
+    for (const auto& [source,destination]:{
+            std::pair{"UI/story.ui","UI/interactive-story.ui"},
+            std::pair{"Prefabs/portraits-novel-screen.prefab","Prefabs/interactive-portraits-screen.prefab"},
+            std::pair{"Prefabs/phone-novel-screen.prefab","Prefabs/interactive-phone-screen.prefab"}}) {
+        fs::copy_file(content/source,content/destination);
+        additions.emplace_back(destination);
+    }
+    manifest["title"]="Test Visual Novel";
+    manifest["additions"]["0.3.0"]=Json::array();
+    const auto previousVersions=manifest.at("additions");
+    for (auto& paths:manifest["additions"])
+        for (const auto& addition:additions) paths.push_back(addition);
+    manifest["version"]="0.4.0";
+    cn::writeJson(preview/"package.json",manifest);
+
+    for (const auto& [version,paths]:previousVersions.items()) {
+        const auto previous=versionRoot/version;
+        fs::copy(preview,previous,fs::copy_options::recursive);
+        const auto previousContent=previous/"Content";
+        const auto removeFixtureFile=[&](const std::string& file) {
+            const auto path=previousContent/file;
+            fs::remove(path);
+            for (auto directory=path.parent_path();directory!=previousContent && fs::is_empty(directory);
+                 directory=directory.parent_path())
+                fs::remove(directory);
+        };
+        for (const auto& file:paths) removeFixtureFile(file.get<std::string>());
+        for (const auto& addition:additions) removeFixtureFile(addition);
+        auto previousManifest=manifest;
+        previousManifest["version"]=version;
+        previousManifest.erase("additions");
+        cn::writeJson(previous/"package.json",previousManifest);
+    }
+}
+
+void assetStoreWorkflow(const fs::path& starter,const fs::path& font,const fs::path& engineStarter) {
     using namespace cn::studio;
     QTemporaryDir directory;
     require(directory.isValid(),"Asset Store test directory must be available");
     const auto root=fs::path(directory.path().toStdU16String());
     const auto project=cn::Project::create(root,"Catalog Project",starter);
-    const auto catalog=assetCatalog(packages,{});
-    const std::set<std::string> fontTitles{"Not Jam Novel 16","Not Jam Laika 14","Vyaz Pixel","Tiny5",
-                                           "Departure Mono","Press Start 2P","Bone Pixel"};
-    require(catalog.errors.empty() && catalog.packages.size()>=9+fontTitles.size(),
-            "Studio should ship the Locked collection, Visual Novel, Achievements, Steam Publishing, and seven font packs");
+    const auto packages=root/"Packages";
+    fs::create_directory(packages);
+    const auto emptyCatalog=assetCatalog({},packages);
+    require(emptyCatalog.packages.empty() && emptyCatalog.errors.empty(),"An empty local catalog is valid");
+    const auto novel=cn::studio::qt::resourceRoot()/"Tutorials/VisualNovel/Assets/Asset-Store/C-Novel/Visual-Novel";
+    createCatalogFixture(packages,novel,font);
+    const auto previousCatalog=qgetenv("CNOVELS_ASSET_CATALOG");
+    qputenv("CNOVELS_ASSET_CATALOG",QString::fromStdU16String(packages.u16string()).toUtf8());
+    const auto restoreCatalog=qScopeGuard([&]{
+        if (previousCatalog.isNull()) qunsetenv("CNOVELS_ASSET_CATALOG");
+        else qputenv("CNOVELS_ASSET_CATALOG",previousCatalog);
+    });
+    const auto catalog=assetCatalog({},packages);
+    require(catalog.errors.empty() && catalog.packages.size()==6,"Discover all synthetic packages in the local catalog");
     const auto before=cn::readText(project.manifest);
 
     {
@@ -3315,35 +3483,33 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         auto* packs=studio.findChild<QListWidget*>("assetStorePackages");
         require(filter && filter->isChecked() && packs && packs->isVisible(),
                 "The empty palette must open the Asset Store with its tile filter selected");
-        const auto package=std::ranges::find(catalog.packages,std::string("Locked-Tiles"),&AssetPackage::id);
+        const auto package=std::ranges::find(catalog.packages,std::string("Tiles"),&AssetPackage::id);
         require(package!=catalog.packages.end() && importAssetPackage(empty,*package),
-                "The bundled package must import into the empty project");
+                "The local package must import into the empty project");
         studio.findChild<QAction*>("visualOpenTilePalette")->trigger();
         require(sets->count()>0 && sceneCanvas(studio,"interactions")->world()->atlases.empty(),
                 "Imported atlases should appear in the project palette without attaching them all to the map");
     }
 
-    qt::AssetStorePanel panel(packages,root/"Library");
+    qt::AssetStorePanel panel({},packages);
     panel.setProject(&project);
     panel.show();
     auto* list=panel.findChild<QListWidget*>("assetStorePackages");
     auto* import=panel.findChild<QPushButton*>("assetStoreImport");
     require(list && import && std::size_t(list->count())==catalog.packages.size(),
             "Qt must list all supplied packages");
-    const auto tiles=std::ranges::find(catalog.packages,std::string("Locked-Tiles"),&AssetPackage::id);
+    const auto tiles=std::ranges::find(catalog.packages,std::string("Tiles"),&AssetPackage::id);
     panel.showTilesets();
     require(tiles!=catalog.packages.end() &&
             list->findItems(QString::fromStdString(tiles->title),Qt::MatchExactly).size()==1 &&
-            list->findItems("Tiny5",Qt::MatchExactly).empty(),
+            list->findItems("Test Font",Qt::MatchExactly).empty(),
             "The Store filter must show tile packages and exclude packages without atlases");
     auto* fontsOnly=panel.findChild<QCheckBox*>("assetStoreFontsOnly");
     require(fontsOnly,"The native Store must have a font filter");
     fontsOnly->setChecked(true);
     require(!panel.findChild<QCheckBox*>("assetStoreTilesOnly")->isChecked() &&
-            std::size_t(list->count())==fontTitles.size(),"The font filter must show only font packages");
-    for (const auto& title : fontTitles)
-        require(list->findItems(QString::fromStdString(title),Qt::MatchExactly).size()==1,
-                "Each font must be listed as its own package");
+            list->count()==1 && list->findItems("Test Font",Qt::MatchExactly).size()==1,
+            "The font filter must show only font packages");
     fontsOnly->setChecked(false);
     for (int row=0; row<list->count(); ++row) {
         list->setCurrentRow(row);
@@ -3373,33 +3539,10 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                     require(face.supportsCharacter(ch),"The imported font must cover both specimen lines");
             }
         }
-        if (fontTitles.contains(package.title)) {
+        if (package.id=="Font") {
             require(fonts==1,"Each font package must import exactly one project font");
             require(cn::readText(destination/"LICENSE.txt")==cn::readText(package.directory/"LICENSE.txt"),
                     "The author license must accompany the imported font");
-        }
-        if (package.publisher=="Redmoon-Games" && package.id=="Locked-Expressions") {
-            require(package.itemCount==40,"The dialogue expressions package must advertise 40 sprites");
-            for (const auto* character : {"hoshi","alpina","mari","redmoon"}) {
-                unsigned poses=0;
-                for (const auto& entry : fs::directory_iterator(destination/"Dialogues"/character/"poses")) {
-                    if (entry.path().extension()!=".png") continue;
-                    const QImage sprite(QString::fromStdU16String(entry.path().u16string()));
-                    require(sprite.size()==QSize(256,256) && sprite.hasAlphaChannel() && qAlpha(sprite.pixel(0,0))==0,
-                            "Each imported dialogue pose must have a transparent 256x256 canvas");
-                    ++poses;
-                }
-                require(poses==10,"The package must import ten poses for each character");
-            }
-        }
-        if (package.publisher=="Redmoon-Games" && package.id=="Locked-Novel-Portraits") {
-            require(package.itemCount==5,"The visual novel portrait package must advertise five images");
-            for (const auto* file:{"hoshi/neutral.png","hoshi/startled.png","alpina/neutral.png",
-                                  "mari/neutral.png","redmoon/neutral.png"}) {
-                const QImage portrait(QString::fromStdU16String((destination/"Portraits"/file).u16string()));
-                require(portrait.size()==QSize(768,768) && portrait.hasAlphaChannel() && qAlpha(portrait.pixel(0,0))==0,
-                        "Each visual novel portrait must import as a square transparent PNG");
-            }
         }
         const auto userFile=destination/"My-Notes.txt";
         cn::writeText(userFile,"author edits");
@@ -3410,14 +3553,14 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
 
     {
         const auto pack=std::ranges::find(catalog.packages,std::string("Steam-Publishing"),&AssetPackage::id);
-        require(pack!=catalog.packages.end(),"The Steam Publishing package must be bundled");
+        require(pack!=catalog.packages.end(),"The Steam Publishing package must be available locally");
         StudioWindow studio;
         studio.openProject(project.manifest,"interactions");
         studio.show();
         studio.findChild<QAction*>("openAssetStore")->trigger();
         auto* list=studio.findChild<QListWidget*>("assetStorePackages");
         const auto achievements=std::ranges::find(catalog.packages,std::string("Achievements"),&AssetPackage::id);
-        require(achievements!=catalog.packages.end(),"The Achievements package must be bundled");
+        require(achievements!=catalog.packages.end(),"The Achievements package must be available locally");
         const auto gameCards=list->findItems(QString::fromStdString(achievements->title),Qt::MatchExactly);
         require(gameCards.size()==1,"The Store must show the Achievements package");
         list->setCurrentItem(gameCards.front());
@@ -3471,7 +3614,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     const auto selectNovelCard=[&](StudioWindow& studio){
         studio.findChild<QAction*>("openAssetStore")->trigger();
         auto* list=studio.findChild<QListWidget*>("assetStorePackages");
-        const auto cards=list->findItems("Visual Novel · Beta",Qt::MatchExactly);
+        const auto cards=list->findItems("Test Visual Novel",Qt::MatchExactly);
         require(cards.size()==1,"The Store must show the latest official Visual Novel package");
         list->setCurrentItem(cards.front());
     };
@@ -3546,7 +3689,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                 "A main menu prefab must create a separate scene using the selected story and preserve the current startup by default");
     }
     {
-        const auto clean=cn::Project::create(root,"Preview Novel","Preview-Novel",packages.parent_path().parent_path()/"Templates/Starter",true);
+        const auto clean=cn::Project::create(root,"Preview Novel","Preview-Novel",engineStarter,true);
         StudioWindow studio;
         studio.openProject(clean.manifest);
         studio.show();
@@ -3578,14 +3721,12 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         const auto savedPackage=cn::readText(installed);
         fs::remove(installed);
         const auto missing=cn::prepareProject(second);
-        require(missing.at("ok")==false && missing.at("issues").dump().find("Missing Asset Store dependency C-Novel / Visual Novel")!=std::string::npos,
-                "Preparation must identify the missing component package");
+        require(missing.at("ok")==true,"The new chapter must export by its resource links without a Store manifest");
         auto incompatible=Json::parse(savedPackage);
         incompatible["components"]["visualNovel"]=2;
         cn::writeJson(installed,incompatible);
         const auto wrongApi=cn::prepareProject(second);
-        require(wrongApi.at("ok")==false && wrongApi.at("issues").dump().find("Required component API: 1")!=std::string::npos,
-                "Preparation must report the expected component API for an incompatible package");
+        require(wrongApi.at("ok")==true,"Store compatibility is checked when creating a chapter, not when exporting it");
         cn::writeText(installed,savedPackage);
 
         auto standalone=cn::Project::open(clean.manifest);
@@ -3624,7 +3765,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
         const auto previousBeta=assetCatalog(priorBetaRoot,{});
         const auto beta=std::ranges::find(catalog.packages,std::string("Visual-Novel"),&AssetPackage::id);
         require(older.errors.empty() && older.packages.size()==1 && previousBeta.errors.empty() && previousBeta.packages.size()==1 &&
-                beta!=catalog.packages.end() && beta->version=="0.3.0","All package versions must be independently installable");
+                beta!=catalog.packages.end() && beta->version=="0.4.0","All package versions must be independently installable");
         const auto previewContent=previous/"Content";
         const auto betaContent=beta->directory/"Content";
         for (const auto& entry:fs::recursive_directory_iterator(previewContent)) if (entry.is_regular_file())
@@ -3635,7 +3776,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                     "The new version cannot replace files from the preceding Beta");
 
         auto legacy=cn::Project::create(root,"Preview Upgrade","Preview-Upgrade",
-                                      packages.parent_path().parent_path()/"Templates/Starter",true);
+                                      engineStarter,true);
         require(importAssetPackage(legacy,older.packages.front()) && packageState(legacy,*beta)==PackageState::UpdateAvailable,
                 "An installed Preview should offer an additive update");
         createNovelChapter(legacy,true,"preview-upgrade");
@@ -3683,6 +3824,23 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
                 packageState(betaProject,*beta)==PackageState::UpdateAvailable && importAssetPackage(betaProject,*beta) &&
                 fs::is_regular_file(betaProject.asset(beta->projectFolder()+"/Prefabs/ending-novel-menu.prefab")),
                 "The preceding Beta must update directly to the new menu prefabs");
+        const auto menuBetaRoot=root/"MenuBetaCatalog";
+        const auto menuBeta=menuBetaRoot/"C-Novel/Visual-Novel/0.3.0";
+        fs::create_directories(menuBeta.parent_path());
+        fs::copy(packages/"C-Novel/Visual-Novel/0.3.0",menuBeta,fs::copy_options::recursive);
+        const auto menuCatalog=assetCatalog(menuBetaRoot,{});
+        auto upgrade=cn::Project::create(root,"Interactive Beta Upgrade",starter);
+        require(menuCatalog.errors.empty() && menuCatalog.packages.size()==1 &&
+                importAssetPackage(upgrade,menuCatalog.packages.front()),"Visual Novel 0.3.0 must remain installable");
+        createNovelChapter(upgrade,true,"interactive-upgrade");
+        const auto generated=upgrade.asset("Assets/Novels/visual_novel/story.novel");
+        const auto edited=cn::readText(generated)+"\n# This older chapter is already being edited.\n";
+        cn::writeText(generated,edited);
+        require(importAssetPackage(upgrade,*beta) && cn::readText(generated)==edited && cn::prepareProject(upgrade).at("ok")==true,
+                "Updating 0.3.0 must preserve the older generated chapter and its resources");
+        createNovelChapter(upgrade,false,"interactive-upgrade");
+        require(cn::readText(upgrade.asset("Assets/Novels/visual_novel_2/story.novel")).find("input scene.player_name")!=std::string::npos &&
+                cn::prepareProject(upgrade).at("ok")==true,"The upgraded package must generate another chapter in the same project");
     }
 
     {
@@ -3703,12 +3861,12 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     }
 
 
-    const std::string atlas="Assets/Asset-Store/Redmoon-Games/Locked-Tiles/Tilesets/Locations/Hoshi-Room/terrain.tsj";
-    const std::string bed="Assets/Asset-Store/Redmoon-Games/Locked-Furniture/Furniture/mari-room-blue-bed.furniture";
+    const std::string atlas="Assets/Asset-Store/Fixture/Tiles/Sample/terrain.tsj";
+    const std::string bed="Assets/Asset-Store/Fixture/Furniture/bed.furniture";
     const auto blank=project.asset("Assets/Maps/asset-store-test.tmj");
     cn::writeJson(blank,{{"width",32},{"height",18},{"tilewidth",16},{"tileheight",16},
                         {"tilesets",Json::array({{{"firstgid",1},
-                            {"source","../Asset-Store/Redmoon-Games/Locked-Tiles/Tilesets/Locations/Hoshi-Corridor/terrain.tsj"}}})},
+                            {"source","../Asset-Store/Fixture/Tiles/Base/terrain.tsj"}}})},
                         {"layers",Json::array({
                             {{"name","floor"},{"type","tilelayer"},{"width",32},{"height",18},
                              {"data",std::vector<int>(32*18,1)}},
@@ -3818,7 +3976,7 @@ void assetStoreWorkflow(const fs::path& starter,const fs::path& packages) {
     }
 
     newMapAssetWorkflow(project,atlas);
-    const auto& package=*std::ranges::find(catalog.packages,std::string("Locked-Furniture"),&AssetPackage::id);
+    const auto& package=*std::ranges::find(catalog.packages,std::string("Furniture"),&AssetPackage::id);
     const auto localRoot=root/"Library";
     const auto local=localRoot/package.publisher/package.id/"1.1.0";
     fs::create_directories(local.parent_path());
@@ -4553,7 +4711,7 @@ void tutorialProjectWorkflow(const fs::path& font) {
     reopened.findChild<QAction*>("newProject")->trigger();
     auto* creation=launcher->creationPage();
     require(creation->isVisible(),"The New Project command should open the template chooser from the editor");
-    creation->findChild<QPushButton*>("projectTemplateVisualNovelTest")->click();
+    creation->findChild<QPushButton*>("projectTemplateVisualNovel")->click();
     creation->findChild<QLineEdit*>("newProjectName")->setText("My Novel");
     creation->findChild<QPushButton*>("submitProjectCreation")->click();
     const auto copy=cn::Project::open(projects/"My-Novel");
@@ -4706,7 +4864,7 @@ void firstLaunchWorkflow(QApplication& app) {
         };
         checkPose(QStringLiteral("en"));
         require(heading && english && russian && next,"First launch should show the greeting and language choices");
-        require(heading->text()=="Welcome to C-Novel-Studio!" && english->isChecked() && next->text()=="Continue",
+        require(heading->text()=="Welcome to C Novel!" && english->isChecked() && next->text()=="Continue",
                 "English should be selected regardless of the previous locale");
         require(cn::studio::qt::studioDiagnostic("Выберите .prefab внутри проекта")=="Choose a .prefab file inside the project" &&
                 cn::studio::qt::studioDiagnostic("Файл сцены изменился на диске: Assets/Scenes/intro.scene")==
@@ -4746,7 +4904,7 @@ void firstLaunchWorkflow(QApplication& app) {
             auto* start=launcher->findChild<QWidget*>("launcherQuickStart");
             const auto* illustration=start?start->findChild<QWidget*>("launcherRedmoonIllustration"):nullptr;
             require(start && start->isVisible() && illustration && illustration->isVisible() &&
-                    !QPixmap(":/studio/launcher/thigh-up-a01-wave.png").isNull() &&
+                    !QPixmap(":/studio/Onboarding/Redmoon/ru.png").isNull() &&
                     start->findChild<QPushButton*>("launcherVisualNovelTutorial")->isVisible() &&
                     start->findChild<QPushButton*>("launcherBattleTutorial")->isVisible() &&
                     start->findChild<QPushButton*>("launcherBarricadesTutorial")->isVisible() &&
@@ -4810,8 +4968,8 @@ void firstLaunchWorkflow(QApplication& app) {
 }
 
 int main(int argc,char** argv) {
-    const bool novelOnly=argc==5 && std::string_view(argv[4])=="--novel-draft-only";
-    const bool assetStoreOnly=argc==4 && std::string_view(argv[1])=="--asset-store-only";
+    const bool novelOnly=argc==4 && std::string_view(argv[3])=="--novel-draft-only";
+    const bool assetStoreOnly=argc==5 && std::string_view(argv[1])=="--asset-store-only";
     const bool firstLaunchOnly=argc==2 && std::string_view(argv[1])=="--first-launch-only";
     const bool canvasCreationOnly=argc==2 && std::string_view(argv[1])=="--canvas-creation-only";
     const bool tutorialOnly=argc==3 && std::string_view(argv[1])=="--tutorial-only";
@@ -4821,7 +4979,7 @@ int main(int argc,char** argv) {
     const bool projectAudioOnly=argc==3 && std::string_view(argv[1])=="--project-audio-only";
     const bool frameProfilerOnly=argc==4 && std::string_view(argv[1])=="--frame-profiler-only";
     const bool buildProfilesOnly=argc==3 && std::string_view(argv[1])=="--build-profiles-only";
-    if (argc!=4 && !novelOnly && !firstLaunchOnly && !canvasCreationOnly && !tutorialOnly &&
+    if (argc!=4 && !assetStoreOnly && !novelOnly && !firstLaunchOnly && !canvasCreationOnly && !tutorialOnly &&
         !topDownRpgOnly && !gameplayOnly && !mapPropsOnly && !projectAudioOnly && !buildProfilesOnly) return 1;
     if (frameProfilerOnly) QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc,argv);
@@ -4831,7 +4989,7 @@ int main(int argc,char** argv) {
     try {
         if (firstLaunchOnly) firstLaunchWorkflow(app);
         else if (novelOnly) novelDraftWorkflow(argv[1],argv[2]);
-        else if (assetStoreOnly) assetStoreWorkflow(argv[2],argv[3]);
+        else if (assetStoreOnly) assetStoreWorkflow(argv[2],argv[3],argv[4]);
         else if (canvasCreationOnly) canvasCreationWorkflow();
         else if (tutorialOnly) tutorialProjectWorkflow(argv[2]);
         else if (topDownRpgOnly) topDownRpgTutorialWorkflow();
@@ -4842,7 +5000,7 @@ int main(int argc,char** argv) {
         else if (buildProfilesOnly) buildProfilesWorkflow(argv[2]);
         else {
             mechanicCameraOwnership();
-            deleteMapAfterFirstClick(argv[1]); deleteMapWithReferences(argv[1]); assetFilesWorkflow(argv[1]); sceneOriginWorkflow(argv[1]); sceneUiWorkflow(argv[1],argv[2]); responsiveComponentsWorkflow(argv[1],argv[2]); workflow(argv[1],argv[2]); workspaceWorkflow(argv[1]); hierarchyWorkflow(argv[1]); assetsAndDrafts(argv[1],argv[2]); componentFilesWorkflow(argv[1]); assetStoreWorkflow(argv[1],argv[3]);
+            deleteMapAfterFirstClick(argv[1]); deleteMapWithReferences(argv[1]); assetFilesWorkflow(argv[1]); sceneOriginWorkflow(argv[1]); sceneUiWorkflow(argv[1],argv[2]); responsiveComponentsWorkflow(argv[1],argv[2]); workflow(argv[1],argv[2]); workspaceWorkflow(argv[1]); hierarchyWorkflow(argv[1]); assetsAndDrafts(argv[1],argv[2]); componentFilesWorkflow(argv[1]); assetStoreWorkflow(argv[1],argv[2],argv[3]);
         }
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; result=1; }

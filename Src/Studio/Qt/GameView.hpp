@@ -31,7 +31,7 @@ protected:
     void focusOutEvent(QFocusEvent*) override;
 
 private:
-    QRect frameRect() const;
+    QRectF frameRect() const;
     void poll();
     void send(Json event);
     bool sendKey(QKeyEvent*,bool down);
