@@ -82,12 +82,15 @@ SDL_FPoint movementOffset(const std::string& input) {
 
 InputArgs options(int argc, char** argv) {
     InputArgs result;
+    const auto pathArgument=[](std::string_view input) {
+        return fs::path(std::u8string(input.begin(),input.end()));
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg=="--debug-console") { result.debugConsole=true; continue; }
         if (++i == argc) throw std::runtime_error(std::string(arg) + " requires a value");
-        if (arg == "--project") result.project = argv[i];
-        else if (arg == "--font") result.font = argv[i];
+        if (arg == "--project") result.project = pathArgument(argv[i]);
+        else if (arg == "--font") result.font = pathArgument(argv[i]);
         else if (arg == "--frames") result.frames = std::stoi(argv[i]);
         else if (arg=="--ticks" || arg=="--seed") {
             const std::string_view input(argv[i]);
@@ -125,8 +128,7 @@ InputArgs options(int argc, char** argv) {
         else if (arg == "--canvas") result.canvas = argv[i];
         else if (arg == "--novel") result.novel = argv[i];
         else if (arg == "--novel-route") {
-            const std::string_view input(argv[i]);
-            result.novelRoute=cn::readJson(fs::path(std::u8string(input.begin(),input.end())));
+            result.novelRoute=cn::readJson(pathArgument(argv[i]));
         }
         else if (arg == "--novel-entry") result.novelEntry = argv[i];
         else if (arg == "--novel-line") {
@@ -139,21 +141,20 @@ InputArgs options(int argc, char** argv) {
         else if (arg == "--spawn") result.spawn = argv[i];
         else if (arg == "--advance") result.advance = std::stoi(argv[i]);
         else if (arg == "--move") result.movement.push_back(movementOffset(argv[i]));
-        else if (arg == "--state") result.stateFile = argv[i];
-        else if (arg == "--shot") result.screenshot = argv[i];
-        else if (arg == "--profile-output") result.profileOutput = argv[i];
-        else if (arg == "--diagnostics-output") result.diagnosticsOutput = argv[i];
-        else if (arg == "--playtest-profile") result.playtestProfile = argv[i];
-        else if (arg == "--save") result.saveFile = argv[i];
-        else if (arg == "--preview") result.preview = argv[i];
+        else if (arg == "--state") result.stateFile = pathArgument(argv[i]);
+        else if (arg == "--shot") result.screenshot = pathArgument(argv[i]);
+        else if (arg == "--profile-output") result.profileOutput = pathArgument(argv[i]);
+        else if (arg == "--diagnostics-output") result.diagnosticsOutput = pathArgument(argv[i]);
+        else if (arg == "--playtest-profile") result.playtestProfile = pathArgument(argv[i]);
+        else if (arg == "--save") result.saveFile = pathArgument(argv[i]);
+        else if (arg == "--preview") result.preview = pathArgument(argv[i]);
         else if (arg == "--embedded-preview") result.embeddedPreview=std::string_view(argv[i])=="1";
         else if (arg == "--lang") result.language = argv[i];
         else throw std::runtime_error("Unknown option " + std::string(arg));
     }
     if (result.diagnosticsOutput.empty()) {
         if (const auto* value=SDL_getenv("CNOVELS_DIAGNOSTICS_OUTPUT");value && *value) {
-            const std::string_view output(value);
-            result.diagnosticsOutput=fs::path(std::u8string(output.begin(),output.end()));
+            result.diagnosticsOutput=pathArgument(value);
         }
     }
     if (result.ticks && result.frames<=0) result.frames=1;
@@ -177,7 +178,7 @@ InputArgs options(int argc, char** argv) {
         throw std::runtime_error("--playtest-profile requires a Studio preview session");
     if (result.project.empty()) {
         const char* path = SDL_GetBasePath();
-        const fs::path base = path ? path : ".";
+        const auto base=pathArgument(path?path:".");
         for (const auto& path : {base, base / "../Resources", fs::current_path()}) {
             if (fs::exists(path / "project.cnproj")) { result.project = path; break; }
         }

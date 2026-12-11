@@ -26,11 +26,26 @@ jobs:
         with:
           version: '6.8.3'
           arch: win64_msvc2022_64
+      - name: Restore Windows dependency cache
+        uses: actions/cache/restore@v4
+        id: windows-dependency-cache
+        with:
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: windows-2022-x64-vcpkg-visual-novel-v1
       - name: Install dependencies
         shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-binary-cache
         run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --triplet x64-windows "--x-install-root=$PWD/vcpkg_installed" sdl3 sdl3-ttf libxml2 freetype harfbuzz
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save Windows dependency cache
+        if: steps.windows-dependency-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: ${{ steps.windows-dependency-cache.outputs.cache-primary-key }}
       - name: Build Studio and acceptance tests
         shell: pwsh
         run: |
