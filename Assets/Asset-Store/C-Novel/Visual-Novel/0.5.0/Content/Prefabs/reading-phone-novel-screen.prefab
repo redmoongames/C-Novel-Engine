@@ -1,6 +1,0 @@
-{
-  "schema": 1,
-  "kind": "novel-screen",
-  "layout": "../UI/reading-phone.ui",
-  "cast": "../Casts/window.novel-cast.json"
-}

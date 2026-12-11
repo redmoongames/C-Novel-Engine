@@ -48,7 +48,7 @@ int main(int argc, char** argv) {
     cn::studio::qt::applyStudioTheme(application);
     application.setOrganizationName("C-Novel-Studio");
     application.setApplicationName("C-Novel-Studio");
-    application.setApplicationDisplayName("C-Novel Studio");
+    application.setApplicationDisplayName("C Novel");
     application.setApplicationVersion(CNE_STUDIO_VERSION);
     QSettings settings;
     if (!settings.value("renamedStudioSettings",false).toBool()) {
@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     QCommandLineParser parser;
     parser.addHelpOption();
     parser.addVersionOption();
-    parser.addOption({"project","Open a C-Novel-Studio project.","path"});
+    parser.addOption({"project","Open a C Novel project.","path"});
     parser.addOption({"scene","Open a scene from the project.","id"});
     parser.process(application);
     if (!SDL_Init(0)) {
@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
         result=cn::studio::qt::runStudio(application,settings,project,parser.value("scene"));
     } catch (const std::exception& error) {
         if (parser.isSet("project")) std::fprintf(stderr,"C-Novel-Studio: %s\n",error.what());
-        else QMessageBox::critical(nullptr,QObject::tr("C-Novel-Studio"),cn::studio::qt::studioDiagnostic(error.what()));
+        else QMessageBox::critical(nullptr,QObject::tr("C Novel"),cn::studio::qt::studioDiagnostic(error.what()));
     }
     SDL_Quit();
     return result;

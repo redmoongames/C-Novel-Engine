@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>C-Novel UI Export</title>
+<style>
+  body { margin: 16px; font: 13px/1.5 system-ui, sans-serif; color: var(--figma-color-text, #222); background: var(--figma-color-bg, #fff); }
+  label, textarea { display: block; }
+  textarea { box-sizing: border-box; width: 100%; margin: 6px 0 12px; padding: 8px; resize: vertical; font: inherit; }
+  button { border: 0; border-radius: 6px; padding: 8px 14px; color: white; background: #186bc5; font: inherit; }
+  button:disabled { opacity: .6; }
+  #status { white-space: pre-wrap; }
+</style>
+<p>Select a frame with Auto Layout. Map components by name and mark decorative layers with <code>@raster</code> or <code>@9slice(4,4,4,4)</code>.</p>
+<label for="components">Component mapping</label>
+<textarea id="components" rows="3" spellcheck="false">{"Button":"button"}</textarea>
+<button id="export" type="button">Download UI package</button>
+<p id="status" role="status"></p>
+<script>
+  const button = document.querySelector('#export');
+  const status = document.querySelector('#status');
+  button.addEventListener('click', () => {
+    try {
+      const components = JSON.parse(document.querySelector('#components').value);
+      button.disabled = true;
+      status.textContent = 'Exporting…';
+      parent.postMessage({ pluginMessage: { components } }, '*');
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  });
+  addEventListener('message', ({ data: { pluginMessage: message } }) => {
+    if (!message) return;
+    button.disabled = false;
+    if (message.error) {
+      status.textContent = message.error;
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(message.data, null, 2)], { type: 'application/json' }));
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = message.filename;
+    download.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const warnings = message.data.issues.length;
+    status.textContent = `Package ready. ${warnings ? `Studio will report ${warnings} layout or artwork notes.` : 'Open it in C-Novel Studio.'}`;
+  });
+</script>
+</html>

@@ -13,7 +13,7 @@
 namespace cn::studio {
 namespace {
 
-Json add(const Project& project,Document& document,const Json& command) {
+Json add(const Project& project,Document& document,const Json& command,const std::string* canvasSource=nullptr) {
     const auto id=command.at("id").get<std::string>();
     auto options=command.value("value",Json::object());
     const auto type=options.value("type",std::string{"Object"});
@@ -72,7 +72,8 @@ Json add(const Project& project,Document& document,const Json& command) {
             else readLegacyNovel(story);
             for (const auto* key:{"entry","mode","autoplay","viewCanvas"})
                 if (options.contains(key)) node[key]=options.at(key);
-        } else uiDocument(path);
+        } else if (canvasSource) uiDocument(path,*canvasSource);
+        else uiDocument(path);
         node["asset"]=asset;
     } else if (node.value("kind",std::string{})!=sceneObjectKindName(SceneObjectKind::SceneObject)) {
         node["x"]=0.;
@@ -99,6 +100,11 @@ Json add(const Project& project,Document& document,const Json& command) {
     return {{"node",id}};
 }
 
+}
+
+void ProjectEditSession::addCanvas(const Project& project,Document& document,const std::string& id,
+                                  const std::string& name,const std::string& asset,const std::string& source) {
+    add(project,document,{{"id",id},{"value",{{"type","Interface"},{"name",name},{"asset",asset}}}},&source);
 }
 
 Document& ProjectEditSession::attach(const std::string& id,Document document) {

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -8,9 +10,15 @@ namespace cn::studio::qt {
 
 class AssetFileHistory {
 public:
+    struct StagedFolder { std::filesystem::path archive,visible; };
     explicit AssetFileHistory(std::filesystem::path projectRoot);
 
     void createFolder(const std::filesystem::path& directory,const std::filesystem::path& name);
+    void createFolder(const std::filesystem::path& directory,const std::filesystem::path& name,
+                      const std::map<std::filesystem::path,std::string>& files);
+    StagedFolder stageFolder(const std::filesystem::path& directory,const std::filesystem::path& name,
+                            const std::map<std::filesystem::path,std::string>& files) const;
+    void showFolder(const StagedFolder& folder,bool visible) const;
     void createFile(const std::filesystem::path& directory,const std::filesystem::path& name,std::string_view contents);
     bool rename(const std::filesystem::path& path,const std::filesystem::path& name);
     bool move(const std::filesystem::path& path,const std::filesystem::path& destination);

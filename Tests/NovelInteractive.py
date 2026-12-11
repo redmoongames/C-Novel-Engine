@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import wave
 import zlib
 
 
@@ -35,7 +36,7 @@ def bitmap_pixel(bitmap, x, y):
     return bitmap[offset:offset + 3]
 
 
-player, prepare, tutorial, package, font = map(Path, sys.argv[1:])
+player, prepare, tutorial, font = map(Path, sys.argv[1:])
 with tempfile.TemporaryDirectory(prefix="cne-novel-interactive-") as directory:
     root = Path(directory)
     project = root / "Project"
@@ -55,7 +56,12 @@ with tempfile.TemporaryDirectory(prefix="cne-novel-interactive-") as directory:
     background = assets / "Art/test-background.png"
     background.parent.mkdir(exist_ok=True)
     write_test_background(background)
-    shutil.copytree(package / "Audio", assets / "PilotAudio")
+    audio = assets / "PilotAudio"
+    audio.mkdir()
+    for name in ("window", "depart", "knock", "voice-ah"):
+        with wave.open(str(audio / f"{name}.wav"), "wb") as clip:
+            clip.setparams((1, 2, 22050, 0, "NONE", "not compressed"))
+            clip.writeframes(b"\x00\x00" * 22050)
     story = assets / "Novels/story.novel"
     story.write_text('''image room "Assets/Art/test-background.png"
 label start:
@@ -79,7 +85,15 @@ label start:
     bgm stop
     load_scene "ending"
 ''', encoding="utf-8")
-    shutil.copy2(package / "UI/reading-story.ui", assets / "UI/story.ui")
+    layout = assets / "UI/story.ui"
+    input_form = """<div data-if="novel_input">
+      <input id="novel-answer" type="text" maxlength="256" data-value="novel_input_draft"
+             data-event-change="edit_novel_input()" />
+      <button id="novel-submit" data-key="Return" data-event-click="submit_novel_input()">Confirm</button>
+      <button id="novel-cancel" data-action="novel.cancel_input">Cancel</button>
+    </div>"""
+    layout.write_text(layout.read_text(encoding="utf-8").replace(
+        '<button id="next"', input_form + '\n      <button id="next"', 1), encoding="utf-8")
     locale = assets / "Locales/ru.json"
     translations = json.loads(locale.read_text(encoding="utf-8"))
     translations.update({"novel.pilot_hello": "{scene.player_name}, [style=wine]привет[/style]!",

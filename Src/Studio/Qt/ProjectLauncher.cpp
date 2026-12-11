@@ -175,12 +175,12 @@ class RedmoonBanner final : public QWidget {
 public:
     explicit RedmoonBanner(QWidget* parent,bool languagePicker=false):QWidget(parent),languagePicker_(languagePicker) {
         setObjectName("launcherRedmoonIllustration");
-        setAccessibleName(languagePicker_?tr("Рэдмун-тян"):tr("Рэдмун-тян машет рукой"));
+        setAccessibleName(tr("Рэдмун-тян"));
         setMinimumSize(languagePicker_?QSize(256,264):QSize(125,170));
         setMaximumWidth(260);
         setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
         if (languagePicker_) setLanguageSkin(QString::fromLatin1(studioLanguages.front().code));
-        else sprite_.load(":/studio/launcher/thigh-up-a01-wave.png");
+        else setLanguageSkin(QLocale().name().section('_',0,0));
     }
 
     void setLanguageSkin(const QString& language) {
@@ -387,7 +387,7 @@ ProjectLauncher::ProjectLauncher(QWidget* parent,bool firstLaunch):QWidget(paren
     auto* logo=label({},"launcherLogo",content);
     logo->setPixmap(launcherLogo());
     masthead->addWidget(logo);
-    masthead->addWidget(label(tr("C-Novel-Studio"),"launcherTitle",content));
+    masthead->addWidget(label(tr("C Novel"),"launcherTitle",content));
     masthead->addStretch();
     const auto version=QApplication::applicationVersion();
     auto* versionLabel=label(version.isEmpty()?QString{}:tr("Версия %1").arg(version),"launcherVersion",content);
@@ -414,7 +414,7 @@ void ProjectLauncher::buildNavigation() {
     logo->setFixedSize(30,30);
     logo->setPixmap(launcherLogo().scaled(60,60,Qt::KeepAspectRatio,Qt::SmoothTransformation));
     brand->addWidget(logo);
-    brand->addWidget(label(tr("C-Novel Studio"),"launcherBrand",rail));
+    brand->addWidget(label(tr("C Novel"),"launcherBrand",rail));
     brand->addStretch();
     nav->addLayout(brand);
     nav->addSpacing(20);

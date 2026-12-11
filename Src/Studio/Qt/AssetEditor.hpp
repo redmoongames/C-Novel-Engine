@@ -43,6 +43,7 @@ public:
     std::function<std::string()> chooseNovelAccent;
     std::function<UiSources()> sourceOverrides;
     std::function<void(const fs::path&)> openStyle;
+    std::function<void(const fs::path&,const std::string&,const std::string&)> editStyle;
 
 private:
     void preview();

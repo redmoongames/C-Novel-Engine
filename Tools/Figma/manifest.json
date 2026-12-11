@@ -1,0 +1,10 @@
+{
+  "name": "C-Novel UI Export",
+  "id": "cnovel-ui-export",
+  "api": "1.0.0",
+  "main": "export.js",
+  "ui": "export.html",
+  "editorType": ["figma"],
+  "documentAccess": "dynamic-page",
+  "networkAccess": { "allowedDomains": ["none"] }
+}

@@ -137,7 +137,7 @@ def world_storage_workflow(preparer, player, font, project):
 
     rejected = subprocess.run([preparer, project], capture_output=True, encoding="utf-8", timeout=15)
     assert rejected.returncode == 1 and "Missing Asset Store dependency C-Novel / Container World" in rejected.stdout
-    source = Path(__file__).resolve().parents[1] / "Assets/Asset-Store/C-Novel/Container-World/0.1.0"
+    source = Path(__file__).resolve().parent / "Fixtures/Gameplay-Packages/Container-World/0.1.0"
     package = project / "Assets/Asset-Store/C-Novel/Container-World"
     shutil.copytree(source / "Content", package)
     shutil.copyfile(source / "package.json", package / "package.json")
@@ -200,7 +200,7 @@ def ground_inventory_workflow(preparer, player, font, project):
     names = ("menu", "ground", "magnets", "separate", "hands", "salvage")
     scenes = {name: f"Assets/{name}.scene" for name in names}
     (project / "Assets").mkdir(parents=True)
-    pack = Path(__file__).resolve().parents[1] / "Assets/Asset-Store/C-Novel/Container-World/0.1.0"
+    pack = Path(__file__).resolve().parent / "Fixtures/Gameplay-Packages/Container-World/0.1.0"
     package = project / "Assets/Asset-Store/C-Novel/Container-World"
     shutil.copytree(pack / "Content", package)
     shutil.copyfile(pack / "package.json", package / "package.json")
@@ -315,7 +315,7 @@ def ground_inventory_workflow(preparer, player, font, project):
 def production_workflow(preparer, player, font, project):
     scenes = {name: f"Assets/{name}.scene" for name in ("menu", "workshop")}
     (project / "Assets").mkdir(parents=True)
-    pack = Path(__file__).resolve().parents[1] / "Assets/Asset-Store/C-Novel/Container-World/0.1.0"
+    pack = Path(__file__).resolve().parent / "Fixtures/Gameplay-Packages/Container-World/0.1.0"
     package = project / "Assets/Asset-Store/C-Novel/Container-World"
     shutil.copytree(pack / "Content", package)
     shutil.copyfile(pack / "package.json", package / "package.json")
@@ -428,7 +428,7 @@ def production_workflow(preparer, player, font, project):
 def construction_workflow(preparer, player, font, project):
     scenes = {"menu": "Assets/menu.scene", "yard": "Assets/yard.scene"}
     (project / "Assets").mkdir(parents=True)
-    pack = Path(__file__).resolve().parents[1] / "Assets/Asset-Store/C-Novel/Container-World/0.1.0"
+    pack = Path(__file__).resolve().parent / "Fixtures/Gameplay-Packages/Container-World/0.1.0"
     shutil.copyfile(pack / "Content/token.png", project / "Assets/trestle.png")
     write(project / "project.cnproj", {"schema": 1, "name": "Construction", "startup": {"scene": "menu"}, "scenes": scenes,
         "items": {"stick": {"stackLimit": 64}, "wood": {}, "board": {"stackLimit": 64}},

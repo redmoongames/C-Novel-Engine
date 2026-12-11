@@ -1,0 +1,16 @@
+<rml version="2" role="rpg" input="modal" focus="play">
+  <head>
+    <title>UI Skin Preview</title>
+    <link type="text/rcss" href="skins.rcss" />
+    <link type="text/template" href="panel.rml" />
+  </head>
+  <body class="pixel">
+    <template src="skin-panel" id="screen-preview">
+      <p class="heading">Night Orchard</p>
+      <div class="skin-dialogue">The last lantern still burns. Someone has been here.</div>
+      <div class="skin-items"><span class="skin-slot">1</span><span class="skin-slot">2</span><span class="skin-slot">3</span></div>
+      <button id="play" class="skin-button" data-action="dismiss_ui self">Continue</button>
+      <button class="skin-button" disabled="disabled">Empty slot</button>
+    </template>
+  </body>
+</rml>

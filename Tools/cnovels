@@ -1357,7 +1357,7 @@ def make_player_kit(args):
         staging.mkdir()
         player = staging/("cnovels_player.exe" if NATIVE == "windows" else "cnovels_player")
         shutil.copy2(binary, player)
-        shutil.copy2(ENGINE/"UNLICENSE", staging/"C-Novel-LICENSE.txt")
+        shutil.copy2(ENGINE/"LICENSE", staging/"C-Novel-LICENSE.txt")
         shutil.copy2(args.license, staging/"RmlUi-LICENSE.txt")
         unicode_license = binary.parent/"Resources/Unicode-LICENSE.txt"
         if unicode_license.is_file():
@@ -1662,7 +1662,7 @@ def export_project(args, project_file, root, manifest):
                     write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch))
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
-                engine_license = ENGINE/"UNLICENSE"
+                engine_license = ENGINE/"LICENSE"
                 if kit and (kit/"C-Novel-LICENSE.txt").is_file():
                     engine_license = kit/"C-Novel-LICENSE.txt"
                 shutil.copy2(engine_license, resources/"C-Novel-LICENSE.txt")
@@ -1887,7 +1887,7 @@ def studio(args):
             kit_player.parent.mkdir(parents=True)
             kit_resources = kit/"Contents"/"Resources"
             kit_resources.mkdir()
-            shutil.copy2(resources/"UNLICENSE", kit_resources/"C-Novel-LICENSE.txt")
+            shutil.copy2(resources/"LICENSE", kit_resources/"C-Novel-LICENSE.txt")
             source_player = build_dir/"Bin"/"cnovels_player"
             shutil.copy2(source_player, kit_player)
             mac_libraries(kit, [(source_player, kit_player)], log, sign=False)
@@ -1913,9 +1913,11 @@ def studio(args):
         if args.config=="Release":
             run([sys.executable,tools/"cnovels","play",starter,"--strict","--input","activate:start-playing",
                  "--expect-scene","startup"],log,env=env,timeout=30)
-            run([sys.executable,tools/"cnovels","assets",starter,"show","Redmoon-Games/Locked-Sprites"],
-                log,env=env,timeout=30)
-        tutorial=resources/"Tutorials"/"VisualNovelTest"
+            empty_catalog=Path(folder)/"empty-catalog"
+            empty_catalog.mkdir()
+            run([sys.executable,tools/"cnovels","assets",starter,"list"],
+                log,env=dict(env,CNOVELS_ASSET_CATALOG=str(empty_catalog)),timeout=30)
+        tutorial=resources/"Tutorials"/"VisualNovel"
         run([player,"--project",tutorial,"--activate","new-game","--input","activate:next","--expect-scene","startup","--frames","1"],
             log,env=env)
         run([prepare,tutorial/"project.cnproj"],log)

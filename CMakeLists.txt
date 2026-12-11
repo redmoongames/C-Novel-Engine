@@ -197,7 +197,7 @@ if(CNE_STEAM_SDK)
 endif()
 set(cne_ui_fonts "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/UI")
 file(GLOB cne_ui_font_files CONFIGURE_DEPENDS "${cne_ui_fonts}/*")
-set(cne_license "${CMAKE_CURRENT_SOURCE_DIR}/UNLICENSE")
+set(cne_license "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set_property(TARGET cnovels_player APPEND PROPERTY LINK_DEPENDS ${cne_ui_font_files} "${cne_license}")
 add_custom_command(TARGET cnovels_player POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${cne_ui_fonts}" "$<TARGET_FILE_DIR:cnovels_player>/Resources/Fonts/UI"
@@ -326,7 +326,7 @@ if(BUILD_TESTING)
     set_tests_properties(cne_unity_sprite_import PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 25)
     add_test(NAME cne_release_novel COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReleaseNovel.py" verify "$<TARGET_FILE:cnovels_player>"
-      --template "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"
+      --template "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovel"
       --font "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_release_novel PROPERTIES TIMEOUT 30)
     add_test(NAME cne_release_hybrid COMMAND "${Python3_EXECUTABLE}"
@@ -354,7 +354,7 @@ if(BUILD_TESTING)
     add_test(NAME cne_steam_publishing COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SteamPublishing.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
       "$<TARGET_FILE:cnovels_prepare>" "$<TARGET_FILE:cnovels_player>"
-      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovel"
       "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_steam_publishing PROPERTIES
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 35)
@@ -365,15 +365,14 @@ if(BUILD_TESTING)
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 25)
     add_test(NAME cne_novel_save_slots COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/NovelSaveSlots.py" "$<TARGET_FILE:cnovels_player>"
-      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovel"
       "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_novel_save_slots PROPERTIES
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 40)
     add_test(NAME cne_novel_interactive COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/NovelInteractive.py"
       "$<TARGET_FILE:cnovels_player>" "$<TARGET_FILE:cnovels_prepare>"
-      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovelTest"
-      "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Asset-Store/C-Novel/Visual-Novel/0.5.0/Content"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/VisualNovel"
       "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
     set_tests_properties(cne_novel_interactive PROPERTIES
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software;SDL_AUDIODRIVER=dummy" TIMEOUT 45)

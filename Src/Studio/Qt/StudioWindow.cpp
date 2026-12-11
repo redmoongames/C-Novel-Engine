@@ -440,7 +440,7 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     assetLayout->addWidget(assetsHome_,0,Qt::AlignLeft);
     assetLayout->addWidget(assets_,1);
     workspace_->registerTab("assets",tr("Ассеты"),browser,Workspace::TabType::Panel);
-    assetStore_=new AssetStorePanel(resourceRoot()/"Asset-Store",localPackageRoot(),workspace_);
+    assetStore_=new AssetStorePanel(resourceRoot()/"AssetStore",localPackageRoot(),workspace_);
     assetStore_->revealInProject=[this](const std::string& folder){ run([&]{ revealAsset(folder); }); };
     assetStore_->onInstall=[this](const AssetPackage& package){
         const auto lock=lockSave();
@@ -556,6 +556,8 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     closeTab_->setShortcut(QKeySequence::Close);
     file->addAction(tr("Создать скрипт Lua…"),this,[this]{ run([this]{ createLuaScript(); }); });
     file->addAction(tr("Создать документ UI…"),this,[this]{ run([this]{ createUiAsset(); }); });
+    file->addAction(tr("Импортировать UI из Figma…"),this,[this]{ run([this]{ importUiAsset(); }); });
+    file->addAction(tr("Повторно импортировать UI из Figma…"),this,[this]{ run([this]{ importUiAsset(true); }); });
     file->addAction(tr("Создать сценарий новеллы…"),this,[this]{ run([this]{ createNovelAsset(); }); });
     file->addAction(tr("Учебный проект «Visual Novel»…"),this,
                     [this]{ run([this]{ showProjectCreation(ProjectTemplate::VisualNovel); }); });
@@ -581,6 +583,7 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     projectAudio_->setObjectName("projectAudio");
     projectAudio_->setEnabled(false);
     auto* edit=menuBar()->addMenu(tr("Правка"));
+    edit->addAction(tr("Инспектор игрового UI…"),this,[this]{ openPanel("game"); gameView_->openUiInspector(); });
     auto* settingsAction=edit->addAction(tr("Настройки…"),this,[this]{ editSettings(); });
     settingsAction->setMenuRole(QAction::PreferencesRole);
     settingsAction->setShortcut(QKeySequence(Qt::CTRL|Qt::Key_Comma));
@@ -647,6 +650,9 @@ StudioWindow::StudioWindow(fs::path projectsRoot):projectsDirectory_(std::move(p
     });
     combatPreviewTimer_.setInterval(90);
     connect(&combatPreviewTimer_,&QTimer::timeout,this,[this]{ readCombatPreview(); });
+    previewStyleTimer_.setSingleShot(true);
+    previewStyleTimer_.setInterval(180);
+    connect(&previewStyleTimer_,&QTimer::timeout,this,[this]{ run([this]{ sendPreviewStyles(); }); });
     auto* frame=view->addAction(tr("Выделение в кадр"),this,[this]{ if (canvas_) canvas_->frameSelection(); });
     frame->setObjectName("frameSelection");
 
@@ -896,6 +902,7 @@ void StudioWindow::unloadProject() {
     editSession_.clear();
     pendingProjectSave_.reset();
     unsavedSceneGroups_.clear();
+    uiImportHistory_.clear();
     assetEditors_.clear();
     objectBrush_=nullptr;
     objectZone_=nullptr;
@@ -1437,11 +1444,26 @@ void StudioWindow::loadAssetTab(const std::string& tab) {
             if (id!=sceneId_ && std::ranges::find(entry.uiAssets,tab)!=entry.uiAssets.end())
                 refreshSceneTabTitle(id);
         refreshInspector();
-        if (editor->path.extension()==".rcss") refreshUiEditors();
+        if (editor->path.extension()==".rcss") {
+            refreshUiEditors();
+            if (preview_) previewStyleTimer_.start();
+        }
         if (document_ && editor->path.filename().string().ends_with(novelCastSuffix) && !editor->dirty())
             refreshSceneUi(documents_.at(sceneId_),true);
     };
     editor->openStyle=[this](const fs::path& path){ run([&]{ openAsset(path.lexically_relative(project_->root()).generic_string()); }); };
+    editor->editStyle=[this](const fs::path& path,const std::string& before,const std::string& after){
+        run([&]{
+            if (path.extension()!=".rcss" || !containsPath(project_->root()/"Assets",path))
+                throw std::runtime_error("Choose a shared RCSS file in Assets");
+            const auto tab="asset:"+path.lexically_relative(project_->root()).generic_string();
+            loadAssetTab(tab);
+            auto* style=assetEditors_.at(tab);
+            if (style->source()!=before || style->baseSource()!=readText(path))
+                throw std::runtime_error("The style changed. Review the current rule before applying the edit.");
+            style->replaceSource(after);
+        });
+    };
     editor->sourceOverrides=[this]{ return uiSourceOverrides(); };
     editor->playNovel=[this,editor]{ run([this,editor]{ playNovel(true,editor); }); };
     editor->editNovelDelivery=[this,editor](int line) { run([&]{ editNovelDelivery(*editor,line); }); };
@@ -1487,6 +1509,18 @@ void StudioWindow::refreshUiEditors() {
     for (const auto& [id,editor] : assetEditors_) editor->refreshUi();
     for (const auto& [id,entry] : documents_) if (entry.uiPage)
         for (int i=0;i<entry.uiPage->count();++i) static_cast<UiEditor*>(entry.uiPage->widget(i))->refresh();
+}
+
+void StudioWindow::sendPreviewStyles() {
+    if (!preview_ || !project_ || previewStopping_ || player_.state()==QProcess::NotRunning) return;
+    auto styles=Json::object();
+    for (const auto& [id,editor]:assetEditors_) {
+        if (editor->path.extension()!=".rcss") continue;
+        const auto path=editor->path.lexically_relative(project_->root());
+        styles[path.generic_string()]=editor->source();
+    }
+    const auto session=fs::path(preview_->path().toStdU16String());
+    writeJson(session/"ui-style-request.json",{{"id",++previewStyleRevision_},{"styles",styles}});
 }
 
 void StudioWindow::createUiAsset() {
@@ -3058,7 +3092,10 @@ void StudioWindow::closeTabs(const std::vector<std::string>& tabs) {
     const auto kept=std::erase_if(discardTabs,[&](const std::string& tab){
         const auto id=sceneOf(tab);
         const auto found=documents_.find(id);
-        return found!=documents_.end() && (found->second.document.hasGroupedHistory() || scenesToSave({id}).size()>1);
+        return found!=documents_.end() && (found->second.document.hasGroupedHistory() || scenesToSave({id}).size()>1 ||
+            std::ranges::any_of(uiImportHistory_,[&](const auto& entry){
+                return entry.first->origin==id && (entry.first->retained || entry.first->applied!=entry.first->saved);
+            }));
     });
     const auto closing=tabsClosingWithUiAssets(discardTabs);
     if (!confirmClose(closing)) return;
@@ -3748,7 +3785,7 @@ void StudioWindow::editHistory(bool redo) {
 }
 
 void StudioWindow::trackLinkedHistory(const Document::HistoryGroup& group) {
-    if (group->ids.size()<2) return;
+    if (group->ids.size()<2 && !uiImportHistory_.contains(group)) return;
     if (group->applied!=group->saved) unsavedSceneGroups_.insert(group);
     else unsavedSceneGroups_.erase(group);
 }
@@ -3758,7 +3795,8 @@ void StudioWindow::editSceneHistory(bool redo,const std::string& id) {
     if (found==documents_.end()) return;
     auto& document=found->second.document;
     const auto group=document.historyGroup(redo);
-    if (!group || group->ids.size()<2) {
+    const auto import=uiImportHistory_.find(group);
+    if (!group || (group->ids.size()<2 && import==uiImportHistory_.end())) {
         if (redo?document.redo():document.undo()) {
             if (found->first==sceneId_) refreshMap();
             else refreshLinkedScenes({found->first},found->first);
@@ -3777,11 +3815,21 @@ void StudioWindow::editSceneHistory(bool redo,const std::string& id) {
         related.reserveHistoryStep(!redo);
         changes.emplace_back(&related,std::move(*updated));
     }
+    if (import!=uiImportHistory_.end()) {
+        const auto lock=lockSave();
+        finishPendingProjectSave();
+        const auto& folder=import->second;
+        if (!redo) checkUiImportUndo(folder,group->origin,changes.front().second,group->saved);
+        // A saved scene keeps its on-disk assets until its undone binding is saved.
+        if (!group->saved) assetHistory_->showFolder(folder,redo);
+        if (!redo) closeUiImportTabs(folder.visible);
+    }
     if (group->ids.size()>1 && redo!=group->saved) unsavedSceneGroups_.insert(group);
     for (auto& [related,updated]:changes) related->applyHistoryStep(redo,std::move(updated));
     group->applied=redo;
     trackLinkedHistory(group);
     refreshLinkedScenes(group->ids,group->origin);
+    if (import!=uiImportHistory_.end()) assetFilesChanged();
 }
 
 std::set<std::string,std::less<>> StudioWindow::scenesToSave(std::set<std::string,std::less<>> scenes) const {
@@ -3838,8 +3886,17 @@ void StudioWindow::saveProjectDocuments(std::set<std::string,std::less<>> scenes
         }
         pending.scenes.emplace(scene,PendingProjectSave::Revision{std::move(revision),document.data});
     }
-    for (const auto& group:unsavedSceneGroups_)
-        if (scenes.contains(group->ids.front())) pending.groups.emplace_back(group,group->applied);
+    for (const auto& group:unsavedSceneGroups_) {
+        if (!scenes.contains(group->ids.front())) continue;
+        pending.groups.emplace_back(group,group->applied);
+        const auto imported=uiImportHistory_.find(group);
+        if (imported==uiImportHistory_.end() || group->applied || !group->saved) continue;
+        const auto& folder=imported->second;
+        checkUiImportUndo(folder,group->origin,documents_.at(group->origin).document.data,true);
+        fs::create_directory(folder.archive);
+        for (const auto& entry:fs::directory_iterator(folder.visible))
+            transaction.moves.push_back({entry.path(),folder.archive/entry.path().filename()});
+    }
 
     if (transaction.writes.empty() && transaction.drafts.empty()) return;
     pendingProjectSave_=std::move(pending);
@@ -3879,6 +3936,12 @@ void StudioWindow::finishPendingProjectSave() {
         refreshSceneTabTitle(id);
     }
     for (const auto& [group,saved]:pending.groups) {
+        const auto imported=uiImportHistory_.find(group);
+        if (imported!=uiImportHistory_.end() && !saved && group->saved) {
+            std::error_code cleanup;
+            fs::remove(imported->second.visible,cleanup);
+            closeUiImportTabs(imported->second.visible);
+        }
         group->saved=saved;
         trackLinkedHistory(group);
     }
@@ -4308,6 +4371,19 @@ void StudioWindow::readCombatPreview() {
     const auto modified=fs::last_write_time(previewStatePath_,error);
     if (error || modified==previewStateStamp_) return;
     try {
+        if (preview_ && previewStyleRevision_>previewStyleReported_) {
+            const auto path=fs::path(preview_->filePath("ui-style-result.json").toStdU16String());
+            if (fs::is_regular_file(path)) {
+                const auto reload=readJson(path);
+                const auto revision=reload.at("id").get<std::uint64_t>();
+                if (revision>previewStyleReported_) {
+                    previewStyleReported_=revision;
+                    if (!reload.at("ok").get<bool>()) {
+                        for (const auto& issue:reload.at("issues")) reportError(issue.get_ref<const std::string&>().c_str());
+                    }
+                }
+            }
+        }
         const auto snapshot=readJson(previewStatePath_);
         const auto scene=snapshot.at("scene").get<std::string>();
         if (agentPreview_.value("phase",std::string{})=="starting") {
@@ -4386,6 +4462,9 @@ void StudioWindow::readCombatPreview() {
 
 void StudioWindow::clearPreview() {
     combatPreviewTimer_.stop();
+    previewStyleTimer_.stop();
+    previewStyleRevision_=0;
+    previewStyleReported_=0;
     previewStatePath_.clear();
     previewStateStamp_={};
     if (novelInspector_) {

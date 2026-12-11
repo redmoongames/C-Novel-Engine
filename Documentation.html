@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>C-Novel-Studio 0.2.4 — быстрый старт</title>
+  <title>C-Novel-Studio — быстрый старт</title>
   <style>
     :root { color-scheme: dark; --bg:#11141b; --panel:#191e28; --line:#363d4d; --text:#f2f4f9; --muted:#b7c0d0; --accent:#ffac94; }
     *, *::before, *::after { box-sizing:border-box; }
@@ -33,7 +33,7 @@
 <body>
   <main>
     <header>
-      <h1>C-Novel-Studio 0.2.4</h1>
+      <h1>C-Novel-Studio</h1>
       <p>Редактор визуальных новелл и 2D RPG с видом сверху.</p>
       <p class="platform">macOS 27.2+ на Apple Silicon. Сборки Windows x64 и Linux x64 и ARM64 распространяются как превью. Версия для Linux рассчитана на Ubuntu 26.04.</p>
       <nav aria-label="Разделы инструкции">
@@ -46,7 +46,7 @@
         <h2>Откройте проект</h2>
         <p>Распакуйте архив. Запустите <code>C-Novel-Studio.app</code> на macOS, <code>C-Novel-Studio.exe</code> на Windows или <code>./C-Novel-Studio</code> из папки архива на Linux.</p>
         <p>На экране приветствия выберите язык и нажмите <strong>Продолжить</strong>. Создайте проект из шаблона или откройте существующий <code>project.cnproj</code>. В новом проекте запустите <strong>Играть проект</strong> и нажмите <strong>Начать играть</strong>, чтобы пройтись по комнате.</p>
-        <p><a href="https://github.com/redmoongames/C-Novel-Engine/releases/tag/v0.2.4">Архивы 0.2.4</a></p>
+        <p><a href="https://github.com/redmoongames/C-Novel-Engine/releases/latest">Последний выпуск</a></p>
         <figure>
           <a href="Documentation/Images/launcher.webp"><img src="Documentation/Images/launcher.webp" width="1300" height="820" alt="Стартовый экран с командами «Создать проект» и «Открыть проект»"></a>
           <figcaption>Стартовый экран Studio.</figcaption>
@@ -57,25 +57,17 @@
         <h2>Измените сцену и проверьте</h2>
         <p>Дважды щёлкните по сцене в «Ассетах». Выберите объект в «Иерархии» и измените его в «Инспекторе». <strong>Играть сцену</strong> запускает текущую сцену с черновиками. <strong>Сохранить всё</strong> записывает правки на диск.</p>
         <p>Чтобы рисовать тайлами, выберите Map 2D и нажмите <strong>Визуальный редактор</strong>. Выберите объект с компонентом Tile Map 2D в иерархии, затем тайл в «Палитре тайлов».</p>
-        <figure>
-          <a href="Documentation/Images/workspace.webp"><img src="Documentation/Images/workspace.webp" width="1300" height="820" alt="Карта особняка с выбранной кроватью и её компонентами в инспекторе"></a>
-          <figcaption>Объект и его компоненты во «Взаперти».</figcaption>
-        </figure>
       </section>
 
       <section id="novel">
         <h2>Проверьте ветку новеллы</h2>
-        <p>В стартовом окне откройте <strong>Учебные проекты → Visual Novel Test</strong>. Запустите игру, чтобы пройти историю с выбором, затем откройте <code>Assets/Novels/story.novel</code> и измените реплику. Нажмите <strong>Играть с курсора</strong>, чтобы проверить черновик с выбранной строки.</p>
-        <p><a href="https://github.com/redmoongames/C-Novel-Engine/blob/v0.2.4/Templates/Tutorials/VisualNovelTest/Assets/Novels/story.novel">Сценарий учебной новеллы</a></p>
+        <p>В стартовом окне откройте <strong>Учебные проекты → Visual Novel</strong>. Запустите игру, чтобы пройти историю с выбором, затем откройте <code>Assets/Novels/story.novel</code> и измените реплику. Нажмите <strong>Играть с курсора</strong>, чтобы проверить черновик с выбранной строки.</p>
+        <p><a href="Templates/Tutorials/VisualNovel/Assets/Novels/story.novel">Сценарий учебной новеллы</a></p>
       </section>
 
       <section id="assets">
         <h2>Добавьте ресурсы</h2>
-        <p>Откройте <strong>Окно → Asset Store</strong>. Выберите пакет и нажмите <strong>Импортировать в проект</strong>. Двойной щелчок по <code>.furniture</code> в «Ассетах» добавляет предмет на карту.</p>
-        <figure>
-          <a href="Documentation/Images/asset-store.webp"><img src="Documentation/Images/asset-store.webp" width="950" height="410" alt="Четыре встроенных пакета в Asset Store и кнопка импорта"></a>
-          <figcaption>Тайлы, мебель, спрайты и фоны.</figcaption>
-        </figure>
+        <p>Откройте <strong>Окно → Asset Store</strong>. Выберите пакет из локального каталога и нажмите <strong>Импортировать в проект</strong>. Двойной щелчок по <code>.furniture</code> в «Ассетах» добавляет предмет на карту.</p>
       </section>
 
       <section id="ui">
@@ -90,12 +82,12 @@
       <section id="build">
         <h2>Соберите игру</h2>
         <p>На macOS сохраните проект, затем откройте <strong>Файл → Собрать игру…</strong> и задайте версию игры. Стандартный проект экспортируется встроенным Player. Для этого нужен <code>python3</code> версии 3.9 или новее.</p>
-        <p>Готовая игра появится в <code>Output/Dist/macos</code> внутри проекта. Для Locked или проекта с <code>startup.source</code> укажите <code>Tools/cnovels</code> из репозитория движка.</p>
-        <p><a href="https://github.com/redmoongames/C-Novel-Engine/tree/v0.2.4#запуск-и-сборка-игры">Команды сборки на GitHub</a></p>
+        <p>Готовая игра появится в <code>Output/Dist/macos</code> внутри проекта. Для проекта с <code>startup.source</code> укажите <code>Tools/cnovels</code> из репозитория движка.</p>
+        <p><a href="Documentation/Studio-Guide.md#запуск-и-сборка-игры">Команды сборки</a></p>
       </section>
     </div>
 
-    <footer>Redmoon Games · <a href="Documentation/Studio-Guide.md">Полное руководство</a> · <a href="Documentation/Release-0.2.4.md">Заметки к выпуску</a></footer>
+    <footer>Redmoon Games · <a href="Documentation/Studio-Guide.md">Полное руководство</a></footer>
   </main>
 </body>
 </html>

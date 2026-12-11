@@ -14,15 +14,15 @@ from ReleaseNovel import STARTER, prepare
 VOICE = "Listen while the full recording plays."
 FIRST_PAGE = "Café. The pink word lands first."
 SECOND_PAGE = "Second page. Tokyo stays together."
-PACKAGE = STARTER.parents[2] / "Assets/Asset-Store/C-Novel/Visual-Novel/0.5.0/Content"
+FIXTURES = Path(__file__).resolve().parent / "Fixtures/Novel-Windows-Acceptance"
 
 
 def materialize(output):
     prepare(STARTER, output)
     assets = output / "Assets"
-    shutil.copyfile(PACKAGE / "Audio/voice-ah.wav", assets / "Audio/typing.wav")
-    shutil.copyfile(PACKAGE / "Audio/LICENSE.txt", assets / "Audio/LICENSE.txt")
-    shutil.copyfile(PACKAGE / "UI/reading-story.ui", assets / "UI/story.ui")
+    shutil.copyfile(FIXTURES / "Audio/voice-ah.wav", assets / "Audio/typing.wav")
+    shutil.copyfile(FIXTURES / "Audio/LICENSE.txt", assets / "Audio/LICENSE.txt")
+    shutil.copyfile(FIXTURES / "UI/reading-story.ui", assets / "UI/story.ui")
     script = assets / "Novels/story.novel"
     declarations = script.read_text(encoding="utf-8").split("label start:", 1)[0]
     script.write_text(declarations + '''label start:

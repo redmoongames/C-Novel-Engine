@@ -1,0 +1,6 @@
+<template name="skin-panel" content="skin-panel-content">
+  <head />
+  <body>
+    <div class="skin-panel"><div id="skin-panel-content" /></div>
+  </body>
+</template>

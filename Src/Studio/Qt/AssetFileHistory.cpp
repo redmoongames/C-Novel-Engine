@@ -115,9 +115,37 @@ AssetFileHistory::Move AssetFileHistory::stageCreation(const fs::path& directory
 }
 
 void AssetFileHistory::createFolder(const fs::path& directory,const fs::path& name) {
+    createFolder(directory,name,{});
+}
+
+void AssetFileHistory::createFolder(const fs::path& directory,const fs::path& name,
+                                   const std::map<fs::path,std::string>& files) {
+    const auto folder=stageFolder(directory,name,files);
+    try { commit({{folder.archive,folder.visible}}); }
+    catch (...) {
+        std::error_code cleanup;
+        fs::remove_all(folder.archive.parent_path(),cleanup);
+        throw;
+    }
+}
+
+AssetFileHistory::StagedFolder AssetFileHistory::stageFolder(const fs::path& directory,const fs::path& name,
+                                                            const std::map<fs::path,std::string>& files) const {
+    for (const auto& [file,contents]:files) checkName(file);
     const auto move=stageCreation(directory,name);
-    fs::create_directory(move.from);
-    commit({move});
+    try {
+        fs::create_directory(move.from);
+        for (const auto& [file,contents]:files) writeText(move.from/file,contents);
+    } catch (...) {
+        std::error_code cleanup;
+        fs::remove_all(move.from.parent_path(),cleanup);
+        throw;
+    }
+    return {move.from,move.to};
+}
+
+void AssetFileHistory::showFolder(const StagedFolder& folder,bool visible) const {
+    apply({{folder.archive,folder.visible}},!visible);
 }
 
 void AssetFileHistory::createFile(const fs::path& directory,const fs::path& name,std::string_view contents) {

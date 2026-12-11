@@ -2,7 +2,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent Xml)
 
 add_library(cne_qt_studio_ui STATIC
   AssetEditor.cpp AssetFileHistory.cpp AssetStorePanel.cpp AssetTree.cpp BuildPanel.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp NovelTextEditor.cpp ProjectCreationPage.cpp ProjectLauncher.cpp
-  FrameProfiler.cpp GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioStartup.cpp StudioTheme.cpp StudioTilePalette.cpp StudioTranslator.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp)
+  FrameProfiler.cpp GameUiInspector.cpp GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioStartup.cpp StudioTheme.cpp StudioTilePalette.cpp StudioTranslator.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp UiImport.cpp Workspace.cpp)
 target_link_libraries(cne_qt_studio_ui PUBLIC cne_studio_core cne_ui SDL3_ttf::SDL3_ttf Qt6::Widgets Qt6::Concurrent Qt6::Xml PRIVATE cne_project_preparation cne_scripting)
 if(APPLE)
   target_sources(cne_qt_studio_ui PRIVATE AssetStoreWebView.mm)
@@ -32,19 +32,13 @@ qt_add_resources(cne_qt_studio_ui "studio_launcher"
     "${PROJECT_SOURCE_DIR}/Assets/Studio/Translations/de.json"
     ${default_room_kit})
 
-set(launcher_sprite_dir "${PROJECT_SOURCE_DIR}/Assets/Asset-Store/Redmoon-Games/Locked-Sprites/1.0.0/Content/Dialogues/redmoon/poses")
-qt_add_resources(cne_qt_studio_ui "studio_launcher_mascot"
-  PREFIX "/studio/launcher"
-  BASE "${launcher_sprite_dir}"
-  FILES "${launcher_sprite_dir}/thigh-up-a01-wave.png")
-
 qt_add_executable(cnovels_studio WIN32 MACOSX_BUNDLE Main.cpp)
 target_link_libraries(cnovels_studio PRIVATE cne_qt_studio_ui)
 target_compile_definitions(cnovels_studio PRIVATE CNE_STUDIO_VERSION="${PROJECT_VERSION}")
 set_target_properties(cnovels_studio PROPERTIES
   OUTPUT_NAME C-Novel-Studio
-  MACOSX_BUNDLE_GUI_IDENTIFIER com.cnovels.studio.qt
-  MACOSX_BUNDLE_BUNDLE_NAME "C-Novel Studio"
+  MACOSX_BUNDLE_GUI_IDENTIFIER com.redmoon.cnovel
+  MACOSX_BUNDLE_BUNDLE_NAME "C Novel"
   MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
   MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}")
 add_dependencies(cnovels_studio cnovels_player)
@@ -68,10 +62,13 @@ if(APPLE)
 else()
   set(studio_resources "$<TARGET_FILE_DIR:cnovels_studio>/Resources")
 endif()
-set(asset_store "${PROJECT_SOURCE_DIR}/Assets/Asset-Store")
-file(GLOB_RECURSE asset_packages CONFIGURE_DEPENDS LIST_DIRECTORIES false "${asset_store}/*")
+set(asset_store_ui "${PROJECT_SOURCE_DIR}/Assets/Studio/AssetStore")
+set(asset_store_files
+  "${asset_store_ui}/index.html" "${asset_store_ui}/store.js"
+  "${asset_store_ui}/store-locales.js" "${asset_store_ui}/store.css")
 set(tutorials "${PROJECT_SOURCE_DIR}/Templates/Tutorials")
 file(GLOB_RECURSE tutorial_files CONFIGURE_DEPENDS LIST_DIRECTORIES false "${tutorials}/*")
+set(copy_template_resources "${PROJECT_SOURCE_DIR}/CMake/CopyTemplateResources.cmake")
 set(studio_ui_templates "${PROJECT_SOURCE_DIR}/Assets/Studio/Ui-Templates")
 set(ui_templates
   "${cne_starter_project}/Assets/UI/start-menu.ui"
@@ -80,18 +77,27 @@ set(ui_templates
   "${studio_ui_templates}/radio.ui"
   "${studio_ui_templates}/game-ui.rcss")
 set(studio_notices "${cne_license}" "${PROJECT_SOURCE_DIR}/NOTICE.md")
+set(figma_exporter "${PROJECT_SOURCE_DIR}/Tools/Figma")
+set(figma_files "${figma_exporter}/manifest.json" "${figma_exporter}/export.html" "${figma_exporter}/export.js")
 set_property(TARGET cnovels_studio APPEND PROPERTY LINK_DEPENDS
-  ${asset_packages} ${cne_ui_font_files} ${cne_starter_files} ${tutorial_files} ${ui_templates} ${studio_notices})
+  ${asset_store_files} ${cne_ui_font_files} ${cne_starter_files} ${tutorial_files} ${ui_templates} ${studio_notices}
+  ${figma_files} "${copy_template_resources}")
 add_custom_command(TARGET cnovels_studio POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${studio_resources}/Asset-Store"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "${asset_store}" "${studio_resources}/Asset-Store"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${studio_resources}/AssetStore"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${asset_store_files} "${studio_resources}/AssetStore"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${PROJECT_SOURCE_DIR}/Assets/Fonts" "${studio_resources}/Fonts"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${studio_resources}/Starter"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "${cne_starter_project}" "${studio_resources}/Starter"
+  COMMAND ${CMAKE_COMMAND} "-Dsource=${cne_starter_project}" "-Ddestination=${studio_resources}/Starter"
+    -P "${copy_template_resources}"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${studio_resources}/Tutorials"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "${tutorials}" "${studio_resources}/Tutorials"
+  COMMAND ${CMAKE_COMMAND} "-Dsource=${tutorials}" "-Ddestination=${studio_resources}/Tutorials"
+    -P "${copy_template_resources}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${studio_resources}/Ui-Templates"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ui_templates} "${studio_resources}/Ui-Templates"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${studio_resources}/Tools/Figma"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${figma_files} "${studio_resources}/Tools/Figma"
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${studio_resources}/UNLICENSE"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${studio_notices} "${studio_resources}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${studio_resources}/Starter/Assets/Fonts"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -105,16 +111,17 @@ if(BUILD_TESTING)
   add_executable(cne_qt_studio_tests "${PROJECT_SOURCE_DIR}/Tests/QtStudioTests.cpp")
   target_link_libraries(cne_qt_studio_tests PRIVATE cne_qt_studio_ui Qt6::Test)
   add_dependencies(cne_qt_studio_tests cnovels_player)
-  set_property(TARGET cne_qt_studio_tests APPEND PROPERTY LINK_DEPENDS ${tutorial_files} ${asset_packages})
+  set_property(TARGET cne_qt_studio_tests APPEND PROPERTY LINK_DEPENDS
+    ${tutorial_files} ${asset_store_files} "${copy_template_resources}")
   add_custom_command(TARGET cne_qt_studio_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E rm -rf "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Tutorials"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${tutorials}" "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Tutorials"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${asset_store}" "$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Asset-Store"
+    COMMAND ${CMAKE_COMMAND} "-Dsource=${tutorials}"
+      "-Ddestination=$<TARGET_FILE_DIR:cne_qt_studio_tests>/Resources/Tutorials" -P "${copy_template_resources}"
     VERBATIM)
   add_test(NAME cne_qt_studio_workflow COMMAND cne_qt_studio_tests
-    "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${asset_store}")
+    "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${cne_starter_project}")
   add_test(NAME cne_qt_novel_draft COMMAND cne_qt_studio_tests
-    "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" "${asset_store}" --novel-draft-only)
+    "${cne_interaction_demo}" "${PROJECT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf" --novel-draft-only)
   add_test(NAME cne_qt_first_launch COMMAND cne_qt_studio_tests --first-launch-only)
   add_test(NAME cne_qt_canvas_creation COMMAND cne_qt_studio_tests --canvas-creation-only)
   add_test(NAME cne_qt_tutorial_project COMMAND cne_qt_studio_tests

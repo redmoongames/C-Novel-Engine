@@ -50,17 +50,19 @@ public:
 
     std::function<UiSources()> sourceOverrides;
     std::function<void(const std::filesystem::path&)> openStyle;
+    std::function<void(const fs::path&,const std::string&,const std::string&)> editStyle;
 
 private:
     struct Preview;
     void reload();
     bool syncDocument();
-    void render();
-    void paintPreview(Preview& preview,bool replace);
+    void render(QStringList* diagnostics=nullptr);
+    void paintPreview(Preview& preview,bool replace,QStringList* diagnostics=nullptr);
     void drawLegacy(Preview& preview);
     void selectPath(const QString& path);
     void previewInput(const SDL_Event& event,QPointF position,SDL_Keymod modifiers);
     void canvasSettings();
+    void reviewCanvasSizes();
     void showSelection();
     void saveCanvasSettings() const;
     void selectProjectFont(const QString& elementPath);
@@ -70,6 +72,8 @@ private:
     void inspect();
     void setElementEnabled(const QString& path,bool active);
     void inspectComponents(const QDomElement& element);
+    void editNineSlice(const QString& path,const QDomElement& element);
+    void editSharedStyle(const QString& name,const UiProperty& property);
     QFormLayout* componentForm(const QString& name,const QString& id,std::function<void()> remove={});
     void editComponent(const QString& path,const std::function<void(QDomElement&)>& edit);
     void inspectFlex(const QDomElement& element);

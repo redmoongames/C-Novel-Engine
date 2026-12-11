@@ -23,12 +23,15 @@
 #include <QGraphicsRectItem>
 #include <QGraphicsScene>
 #include <QGraphicsView>
+#include <QGridLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -344,6 +347,98 @@ void setXmlAttribute(QDomElement& element,const QString& key,const QString& valu
     if (value.isEmpty()) element.removeAttribute(key);
     else element.setAttribute(key,value);
 }
+
+using Slices=std::array<int,4>;
+
+Slices pixelValues(const QString& value) {
+    Slices result{};
+    const auto parts=value.simplified().split(' ');
+    for (int i=0;i<4;++i) result[i]=std::clamp(parts.value(i).toInt(),0,16384);
+    return result;
+}
+
+QString pixelText(const Slices& values) {
+    QStringList parts;
+    for (const auto value:values) parts.append(QString::number(value));
+    return parts.join(' ');
+}
+
+bool validSlices(const QSize& image,const Slices& values) {
+    return values[1]+values[3]<image.width() && values[0]+values[2]<image.height();
+}
+
+class SliceGuides final : public QWidget {
+public:
+    SliceGuides(QImage image,Slices values,QWidget* parent)
+        :QWidget(parent),image_(std::move(image)),values_(values) {
+        setMinimumSize(260,240);
+        setObjectName("ui.nineSlice.guides");
+    }
+    std::function<void(int,int)> moved;
+
+    void setSlices(const Slices& values) { values_=values; update(); }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter paint(this);
+        const auto box=imageBox();
+        paint.setClipRect(box);
+        for (int y=0;y<box.height();y+=10)
+            for (int x=0;x<box.width();x+=10)
+                paint.fillRect(QRectF(box.left()+x,box.top()+y,10,10),
+                               (x/10+y/10)%2?QColor(72,77,85):QColor(45,50,59));
+        paint.drawImage(box,image_);
+        paint.setPen(QPen(validSlices(image_.size(),values_)?QColor(100,224,255):QColor(255,117,105),2));
+        const auto edges=positions(box);
+        paint.drawLine(QPointF(box.left(),edges[0]),QPointF(box.right(),edges[0]));
+        paint.drawLine(QPointF(edges[1],box.top()),QPointF(edges[1],box.bottom()));
+        paint.drawLine(QPointF(box.left(),edges[2]),QPointF(box.right(),edges[2]));
+        paint.drawLine(QPointF(edges[3],box.top()),QPointF(edges[3],box.bottom()));
+    }
+
+    void mousePressEvent(QMouseEvent* event) override {
+        if (event->button()!=Qt::LeftButton || !imageBox().adjusted(-8,-8,8,8).contains(event->position())) return;
+        const auto edges=positions(imageBox());
+        double closest=9;
+        for (int i=0;i<4;++i) {
+            const auto coordinate=i%2?event->position().x():event->position().y();
+            if (const auto distance=std::abs(coordinate-edges[i]);distance<closest) {
+                closest=distance;
+                active_=i;
+            }
+        }
+        if (active_>=0) setCursor(active_%2?Qt::SplitHCursor:Qt::SplitVCursor);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override {
+        if (active_<0 || !moved) return;
+        const auto box=imageBox();
+        const auto point=event->position()-box.topLeft();
+        const auto ratio=active_%2?point.x()/box.width():point.y()/box.height();
+        const int extent=active_%2?image_.width():image_.height();
+        const auto fromStart=std::clamp(qRound(ratio*extent),0,extent-1);
+        const auto requested=active_==1 || active_==2?extent-fromStart:fromStart;
+        moved(active_,std::clamp(requested,0,std::max(0,extent-1-values_[(active_+2)%4])));
+    }
+
+    void mouseReleaseEvent(QMouseEvent*) override { active_=-1; unsetCursor(); }
+
+private:
+    QRectF imageBox() const {
+        const auto size=image_.size().scaled(this->size()-QSize(20,20),Qt::KeepAspectRatio);
+        return {(width()-size.width())*.5,(height()-size.height())*.5,qreal(size.width()),qreal(size.height())};
+    }
+
+    std::array<qreal,4> positions(const QRectF& box) const {
+        const auto x=box.width()/image_.width(),y=box.height()/image_.height();
+        return {box.top()+values_[0]*y,box.right()-values_[1]*x,
+                box.bottom()-values_[2]*y,box.left()+values_[3]*x};
+    }
+
+    QImage image_;
+    Slices values_;
+    int active_=-1;
+};
 }
 
 struct UiEditor::Preview {
@@ -471,6 +566,11 @@ UiEditor::UiEditor(const fs::path& file,const Project& project,const fs::path& f
     options->setVisible(!legacy_);
     options->setObjectName("uiCanvasSettings");
     viewportTools->addWidget(options);
+    auto* sizes=new QPushButton(tr("Проверить размеры…"),canvas);
+    sizes->setVisible(!legacy_);
+    sizes->setObjectName("uiCanvasReviewSizes");
+    connect(sizes,&QPushButton::clicked,this,[this]{ reviewCanvasSizes(); });
+    viewportTools->addWidget(sizes);
     viewportTools->addStretch();
     canvasLayout->addLayout(viewportTools);
     interactive_->setObjectName("uiInteractivePreview");
@@ -719,7 +819,7 @@ void UiEditor::showError(const QString& message) {
     source_->setExtraSelections(marks);
 }
 
-void UiEditor::render() {
+void UiEditor::render(QStringList* diagnostics) {
     if (legacy_) {
         const auto resolution=sceneResolution_.isValid()?sceneResolution_:QSize(480,270);
         auto next=std::make_unique<Preview>(resolution,root_,font_);
@@ -729,7 +829,7 @@ void UiEditor::render() {
             if (element!=elements.end() && node.tagName()==string(element->tag))
                 next->elements.push_back({std::move(*element++),nodePath(node)});
         });
-        paintPreview(*next,true);
+        paintPreview(*next,true,diagnostics);
         preview_=std::move(next);
         return;
     }
@@ -812,11 +912,11 @@ void UiEditor::render() {
     next->ui.open("document",doc);
     if (!interactive_->isChecked())
         next->ui.setPreviewState(selected().attribute("id").toStdString(),state_->currentData().toString().toStdString(),true);
-    paintPreview(*next,true);
+    paintPreview(*next,true,diagnostics);
     preview_=std::move(next);
 }
 
-void UiEditor::paintPreview(Preview& preview,bool replace) {
+void UiEditor::paintPreview(Preview& preview,bool replace,QStringList* messages) {
     auto* renderer=preview.renderer.get();
     SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
     const auto color=sceneBackground_ && backgroundImage_.isEmpty()?QColor(32,25,32):background_;
@@ -842,7 +942,9 @@ void UiEditor::paintPreview(Preview& preview,bool replace) {
     }
     SDL_RenderPresent(renderer);
     const auto diagnostics=preview.ui.takeDiagnostics();
-    if (!diagnostics.empty()) throw std::runtime_error(diagnostics.front());
+    if (messages) {
+        for (const auto& issue:diagnostics) messages->push_back(studioDiagnostic(issue.c_str()));
+    } else if (!diagnostics.empty()) throw std::runtime_error(diagnostics.front());
     const QImage view(static_cast<const uchar*>(pixels.pixels),pixels.w,pixels.h,pixels.pitch,QImage::Format_RGBA8888);
     const auto pixmap=QPixmap::fromImage(view);
     if (replace || !pixmap_) {
@@ -909,6 +1011,61 @@ void UiEditor::previewInput(const SDL_Event& event,QPointF point,SDL_Keymod modi
             status_->show();
         }
     } catch (const std::exception& error) { showError(studioDiagnostic(error.what())); }
+}
+
+void UiEditor::reviewCanvasSizes() {
+    if (!syncDocument()) return;
+    QDialog dialog(this);
+    dialog.setObjectName("uiCanvasSizeReview");
+    dialog.setWindowTitle(tr("Проверка размеров интерфейса"));
+    auto* layout=new QVBoxLayout(&dialog);
+    const auto displayedState=interactive_->isChecked()?tr("Проверка ввода"):state_->currentText();
+    layout->addWidget(new QLabel(tr("Локаль: %1 · Состояние: %2").arg(string(language_),displayedState),&dialog));
+    auto* grid=new QGridLayout;
+    layout->addLayout(grid);
+    const QSignalBlocker blockSize(size_);
+    const auto original=size_->currentIndex();
+    const std::array<QSize,4> presets{{{960,540},{640,480},{390,640},{1920,1080}}};
+    for (int i=0;i<4;++i) {
+        auto* panel=new QVBoxLayout;
+        grid->addLayout(panel,i/2,i%2);
+        const auto label=i==3?QStringLiteral("960 × 540 @2x"):
+            QString("%1 × %2").arg(presets[i].width()).arg(presets[i].height());
+        panel->addWidget(new QLabel(label,&dialog),0,Qt::AlignCenter);
+        const int offset=sceneResolution_.isValid()?1:0;
+        size_->setCurrentIndex(i+offset);
+        try {
+            QStringList messages;
+            render(&messages);
+            auto* image=new QLabel(&dialog);
+            image->setProperty("presetFrame",true);
+            image->setPixmap(pixmap_->pixmap().scaled(330,190,Qt::KeepAspectRatio,Qt::SmoothTransformation));
+            image->setToolTip(messages.isEmpty()?label:messages.join('\n'));
+            panel->addWidget(image,0,Qt::AlignCenter);
+            if (!messages.isEmpty()) {
+                auto* warning=new QLabel(tr("Замечаний: %1").arg(messages.size()),&dialog);
+                warning->setToolTip(messages.join('\n'));
+                panel->addWidget(warning,0,Qt::AlignCenter);
+            }
+            const auto selectedId=selected().attribute("id").toStdString();
+            if (const auto bounds=selectedId.empty()?std::nullopt:preview_->ui.layout(selectedId)) {
+                if (bounds->overflow.x>.5f || bounds->overflow.y>.5f)
+                    panel->addWidget(new QLabel(tr("Переполнение элемента: %1 × %2 px")
+                        .arg(bounds->overflow.x,0,'f',0).arg(bounds->overflow.y,0,'f',0),&dialog));
+            }
+        } catch (const std::exception& error) {
+            auto* message=new QLabel(studioDiagnostic(error.what()),&dialog);
+            message->setTextFormat(Qt::PlainText);
+            message->setWordWrap(true);
+            panel->addWidget(message);
+        }
+    }
+    size_->setCurrentIndex(original);
+    reload();
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);
+    layout->addWidget(buttons);
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    dialog.exec();
 }
 
 void UiEditor::saveCanvasSettings() const {
@@ -1216,9 +1373,24 @@ void UiEditor::inspect() {
     }
 
     if (preview_ && !id.isEmpty()) {
-        if (const auto bounds=preview_->ui.bounds(id.toStdString()))
+        if (const auto bounds=preview_->ui.layout(id.toStdString())) {
             fields_->addRow(tr("Размер в предпросмотре"),
-                new QLabel(QString("%1 × %2 px").arg(bounds->w,0,'f',0).arg(bounds->h,0,'f',0),this));
+                new QLabel(QString("%1 × %2 px").arg(bounds->bounds.w,0,'f',0).arg(bounds->bounds.h,0,'f',0),this));
+            fields_->addRow(tr("Область содержимого"),
+                new QLabel(QString("%1 × %2 px").arg(bounds->content.w,0,'f',0).arg(bounds->content.h,0,'f',0),this));
+            if (bounds->overflow.x>.5f || bounds->overflow.y>.5f)
+                fields_->addRow(tr("Переполнение"),new QLabel(QString("%1 × %2 px").arg(bounds->overflow.x,0,'f',0)
+                                                                              .arg(bounds->overflow.y,0,'f',0),this));
+        }
+        for (const auto& [label,key]:{std::pair{tr("Мин. ширина"),"min-width"},std::pair{tr("Макс. ширина"),"max-width"},
+                                     std::pair{tr("Мин. высота"),"min-height"},std::pair{tr("Макс. высота"),"max-height"}}) {
+            const auto property=preview_->ui.property(id.toStdString(),key);
+            if (property && (property->inlineStyle || !property->selector.empty())) {
+                auto* rule=new QLabel(string(property->value)+(property->selector.empty()?QString{}:" · "+string(property->selector)),this);
+                rule->setTextFormat(Qt::PlainText);
+                fields_->addRow(label,rule);
+            }
+        }
     }
     inspectComponents(element);
     inspectFlex(element);
@@ -1226,18 +1398,73 @@ void UiEditor::inspect() {
         std::pair{"Фон","background-color"},std::pair{"Декоратор RCSS","decorator"},std::pair{"Рамка","border"},
         std::pair{"Скругление","border-radius"},std::pair{"Прозрачность","opacity"}
     };
+    auto* ruleMenu=new QMenu(this);
     for (const auto& [label,name] : styles) {
         const auto local=styleValue(element,name);
         auto computed=QString{};
         if (preview_ && !id.isEmpty()) {
-            if (const auto property=preview_->ui.property(id.toStdString(),name))
+            if (const auto property=preview_->ui.property(id.toStdString(),name)) {
                 computed=property->inlineStyle?tr("Локально: %1").arg(string(property->value)):
                     property->file.empty()?tr("Вычислено: %1").arg(string(property->value)):
                     tr("%1 · %2 (%3:%4)").arg(string(property->value),string(property->selector),
                         QString::fromStdU16String(fs::path(property->file).filename().u16string())).arg(property->line);
+                if (editStyle && !property->inlineStyle && fs::path(property->file).extension()==".rcss" && !property->selector.empty())
+                    ruleMenu->addAction(tr("%1 · %2").arg(tr(label),string(property->selector)),this,
+                        [this,name=QString::fromLatin1(name),value=*property]{ editSharedStyle(name,value); });
+            }
         }
         input(tr(label),local,QString::fromLatin1(name),[name](QDomElement& part,const QString& value){ setInlineStyle(part,name,value); },computed);
     }
+    if (ruleMenu->isEmpty()) delete ruleMenu;
+    else {
+        auto* button=new QPushButton(tr("Изменить общее правило…"));
+        button->setObjectName("uiEditSharedStyle");
+        ruleMenu->setParent(button);
+        button->setMenu(ruleMenu);
+        fields_->addRow(button);
+    }
+}
+
+void UiEditor::editSharedStyle(const QString& name,const UiProperty& property) {
+    try {
+        auto path=fs::path(property.file);
+        if (path.is_relative()) path=root_/path;
+        path=fs::weakly_canonical(path);
+        if (!containsPath(root_/"Assets",path)) throw std::runtime_error("Choose a shared RCSS rule in Assets");
+        const auto sources=sourceOverrides?sourceOverrides():UiSources{};
+        const auto draft=sources.find(path);
+        const auto before=draft==sources.end()?readText(path):draft->second;
+        auto source=string(before);
+        const auto selector=string(property.selector).trimmed();
+        const QRegularExpression rule(QString(R"((?:^|[{}])\s*%1\s*\{([^{}]*)\})").arg(QRegularExpression::escape(selector)));
+        auto matches=rule.globalMatch(source);
+        QRegularExpressionMatch block;
+        qsizetype best=source.size();
+        while (matches.hasNext()) {
+            auto candidate=matches.next();
+            const auto line=source.first(candidate.capturedStart(1)).count('\n')+1;
+            const auto distance=std::abs(line-property.line);
+            if (distance<best) { best=distance; block=std::move(candidate); }
+        }
+        if (!block.hasMatch()) throw std::runtime_error("Open the RCSS source to edit this complex selector");
+        const auto body=block.captured(1);
+        const QRegularExpression declaration(QString(R"((?:^|;)\s*%1\s*:\s*([^;]+))").arg(QRegularExpression::escape(name)));
+        auto declarations=declaration.globalMatch(body);
+        QRegularExpressionMatch match;
+        while (declarations.hasNext()) match=declarations.next();
+        if (!match.hasMatch()) throw std::runtime_error("Open the RCSS source to edit this shorthand declaration");
+        bool accepted=false;
+        const auto original=match.captured(1).trimmed();
+        const auto value=QInputDialog::getText(this,tr("Общее правило RCSS"),
+            tr("%1 · %2\nПравка применяется ко всем элементам, которые используют этот селектор.").arg(selector,name),
+            QLineEdit::Normal,original,&accepted).trimmed();
+        if (!accepted || value==original) return;
+        if (value.isEmpty() || value.contains(QRegularExpression("[;{}\\r\\n]")))
+            throw std::runtime_error("Enter a single RCSS property value");
+        const auto start=block.capturedStart(1)+match.capturedStart(1);
+        source.replace(start,original.size(),value);
+        editStyle(path,before,source.toStdString());
+    } catch (const std::exception& error) { showError(studioDiagnostic(error.what())); }
 }
 
 QFormLayout* UiEditor::componentForm(const QString& name,const QString& id,std::function<void()> remove) {
@@ -1281,6 +1508,130 @@ void UiEditor::editComponent(const QString& path,const std::function<void(QDomEl
     if (target.isNull()) return;
     edit(target);
     commit();
+}
+
+void UiEditor::editNineSlice(const QString& path,const QDomElement& element) {
+    auto asset=fs::path(element.attribute("data-cn-image").toStdU16String());
+    if (asset.is_absolute()) asset=asset.relative_path();
+    auto file=(root_/asset).lexically_normal();
+    if (!fs::is_regular_file(file)) file=(path_.parent_path()/asset).lexically_normal();
+    if (!containsPath(root_/"Assets",file)) {
+        showError(tr("Выберите PNG из Assets для 9-slice."));
+        return;
+    }
+    QImage image(QString::fromStdU16String(file.u16string()));
+    const auto region=pixelValues(element.attribute("data-cn-region"));
+    if (image.isNull()) {
+        showError(tr("Не удалось прочитать изображение 9-slice."));
+        return;
+    }
+    if (region[2] || region[3]) {
+        const QRect area(region[0],region[1],region[2],region[3]);
+        if (area.isEmpty() || !image.rect().contains(area)) {
+            showError(tr("Фрагмент атласа выходит за границы изображения."));
+            return;
+        }
+        image=image.copy(area);
+    }
+    const auto imageSize=image.size();
+    auto values=pixelValues(element.attribute("data-cn-slices"));
+    QDialog dialog(this);
+    dialog.setObjectName("ui.nineSlice.dialog");
+    dialog.setWindowTitle(tr("Границы 9-slice"));
+    auto* layout=new QVBoxLayout(&dialog);
+    auto* content=new QHBoxLayout;
+    layout->addLayout(content);
+    auto* guides=new SliceGuides(std::move(image),values,&dialog);
+    content->addWidget(guides,1);
+    auto* controls=new QFormLayout;
+    content->addLayout(controls);
+    const QStringList labels{tr("Сверху"),tr("Справа"),tr("Снизу"),tr("Слева")};
+    std::array<QSpinBox*,4> fields{};
+    for (int i=0;i<4;++i) {
+        auto* field=fields[i]=new QSpinBox(&dialog);
+        field->setObjectName("ui.nineSlice.dialog."+QString::number(i));
+        field->setRange(0,std::max(values[i],i%2?imageSize.width()-1:imageSize.height()-1));
+        field->setValue(values[i]);
+        field->setSuffix(tr(" px"));
+        controls->addRow(labels[i],field);
+    }
+    auto* density=new QComboBox(&dialog);
+    density->addItems({"1×","2×"});
+    controls->addRow(tr("Плотность"),density);
+    auto* status=new QLabel(&dialog);
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto* samples=new QHBoxLayout;
+    layout->addLayout(samples);
+    std::array<QLabel*,3> results{};
+    for (auto& sample:results) {
+        sample=new QLabel(&dialog);
+        sample->setAlignment(Qt::AlignCenter);
+        sample->setMinimumSize(120,54);
+        samples->addWidget(sample);
+    }
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+    layout->addWidget(buttons);
+    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    const QSize target(620,248);
+    Preview live(target,root_,font_);
+    const auto refresh=[&]{
+        for (int i=0;i<4;++i) values[i]=fields[i]->value();
+        guides->setSlices(values);
+        const bool valid=validSlices(imageSize,values);
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(valid);
+        if (!valid) {
+            status->setText(tr("Границы пересекаются. Оставьте хотя бы один пиксель в центре."));
+            for (auto* sample:results) sample->clear();
+            return;
+        }
+        const int scale=density->currentIndex()+1;
+        const int horizontal=values[1]+values[3],vertical=values[0]+values[2];
+        status->setText(tr("Краям нужно %1 × %2 px. Область текста зависит от внутренних отступов элемента.")
+                        .arg(horizontal*scale).arg(vertical*scale));
+        const std::array<QSize,3> sizes{{{std::max(1,horizontal-2),std::max(1,vertical-2)},
+                                         {std::max(48,horizontal+1),std::max(20,vertical+1)},
+                                         {std::max(92,horizontal+24),std::max(32,vertical+12)}}};
+        QDomDocument document;
+        auto root=document.createElement("rml");
+        root.setAttribute("role","rpg");
+        root.setAttribute("version","2");
+        document.appendChild(root);
+        auto body=document.createElement("body");
+        body.setAttribute("style","margin: 0;");
+        root.appendChild(body);
+        for (int i=0;i<3;++i) {
+            auto panel=document.createElement("div");
+            for (const auto* key:{"data-cn-image","data-cn-region","data-cn-sampling","data-cn-tint"})
+                setXmlAttribute(panel,key,element.attribute(key));
+            panel.setAttribute("data-cn-image",QString::fromStdU16String(file.lexically_relative(root_).u16string()));
+            panel.setAttribute("data-cn-slices",pixelText(values));
+            panel.setAttribute("style",QString("position:absolute; left:%1px; top:0; width:%2px; height:%3px;")
+                .arg(i*206).arg(std::min(204,sizes[i].width()*scale)).arg(std::min(248,sizes[i].height()*scale)));
+            body.appendChild(panel);
+        }
+        live.ui.close("slices");
+        live.ui.open("slices",uiDocument(path_,document.toString().toStdString()));
+        SDL_SetRenderDrawColor(live.renderer.get(),37,41,49,255);
+        SDL_RenderClear(live.renderer.get());
+        live.ui.render(target.width(),target.height(),float(scale));
+        SDL_RenderPresent(live.renderer.get());
+        const QImage rendered(static_cast<const uchar*>(live.target->pixels),live.target->w,live.target->h,
+                              live.target->pitch,QImage::Format_RGBA8888);
+        for (int i=0;i<3;++i) {
+            const auto width=std::min(204,sizes[i].width()*scale);
+            const auto height=std::min(248,sizes[i].height()*scale);
+            results[i]->setPixmap(QPixmap::fromImage(rendered.copy(i*206,0,width,height)));
+            results[i]->setToolTip(tr("Образец %1 × %2 px").arg(width).arg(height));
+        }
+    };
+    guides->moved=[&](int side,int value){ fields[side]->setValue(value); };
+    for (auto* field:fields) connect(field,&QSpinBox::valueChanged,&dialog,refresh);
+    connect(density,&QComboBox::currentIndexChanged,&dialog,refresh);
+    refresh();
+    if (dialog.exec()==QDialog::Accepted)
+        editComponent(path,[&](QDomElement& target){ target.setAttribute("data-cn-slices",pixelText(values)); });
 }
 
 void UiEditor::inspectComponents(const QDomElement& element) {
@@ -1522,6 +1873,10 @@ void UiEditor::inspectComponents(const QDomElement& element) {
             editComponent(path,[](QDomElement& target){ target.removeAttribute("data-cn-slices"); });
         });
         constexpr auto key="data-cn-slices";
+        auto* guides=new QPushButton(tr("Настроить на изображении…"));
+        guides->setObjectName("ui.nineSlice.edit");
+        connect(guides,&QPushButton::clicked,this,[this,path,element]{ editNineSlice(path,element); });
+        form->addRow(guides);
         const auto sides=element.attribute(key).simplified().split(' ');
         const QStringList labels{tr("Сверху"),tr("Справа"),tr("Снизу"),tr("Слева")};
         for (int i=0;i<4;++i) {

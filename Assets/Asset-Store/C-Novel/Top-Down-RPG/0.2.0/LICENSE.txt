@@ -1,2 +1,0 @@
-The C-Novel Top Down RPG map, sprites, Canvas, and scripts are released under the Unlicense.
-https://unlicense.org/

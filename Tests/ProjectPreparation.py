@@ -38,7 +38,7 @@ def check(compiler, cli, project, asset, line, content, expected):
 def main(compiler, cli, tutorials):
     with tempfile.TemporaryDirectory(prefix="cne-preparation-") as directory:
         root = Path(directory)
-        novel = shutil.copytree(Path(tutorials) / "VisualNovelTest", root / "Novel")
+        novel = shutil.copytree(Path(tutorials) / "VisualNovel", root / "Novel")
         background = novel / "Assets/Asset-Store/C-Novel/Visual-Novel/Art/room.png"
         extra = novel / "Extra"
         extra.mkdir()

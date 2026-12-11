@@ -107,6 +107,9 @@ AssetEditor::AssetEditor(fs::path file,const Project& project,QWidget* parent,fs
         ui_=new UiEditor(path,project,fallbackFont,source_,this);
         ui_->sourceOverrides=[this]{ return sourceOverrides?sourceOverrides():UiSources{}; };
         ui_->openStyle=[this](const fs::path& file){ if (openStyle) openStyle(file); };
+        ui_->editStyle=[this](const fs::path& file,const std::string& before,const std::string& after){
+            if (editStyle) editStyle(file,before,after);
+        };
         layout->addWidget(ui_);
         return;
     }
@@ -321,6 +324,9 @@ UiEditor* AssetEditor::createUiView(const Project& project,const fs::path& fallb
     auto* view=new UiEditor(path,project,fallbackFont,source,parent,true);
     view->sourceOverrides=[this]{ return sourceOverrides?sourceOverrides():UiSources{}; };
     view->openStyle=[this](const fs::path& file){ if (openStyle) openStyle(file); };
+    view->editStyle=[this](const fs::path& file,const std::string& before,const std::string& after){
+        if (editStyle) editStyle(file,before,after);
+    };
     return view;
 }
 

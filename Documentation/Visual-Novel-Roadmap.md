@@ -109,7 +109,7 @@
 
 Основная аудитория первого выпуска — авторы самостоятельных новелл. Интеграция с 2D RPG проверяет, что те же сценарии, экраны и команды можно использовать внутри игры. Оба пути должны проходиться через интерфейс Studio и редактируемый `.novel`. [Текущий рабочий процесс Studio](Studio-Guide.md#текстовые-новеллы)
 
-[Учебная новелла](../Templates/Tutorials/VisualNovelTest) · [Импорт Asset Store](../Src/Studio/AssetStore.cpp) · [Текущий Prefab](../Src/Core/Prefab.cpp)
+[Учебная новелла](../Templates/Tutorials/VisualNovel) · [Импорт Asset Store](../Src/Studio/AssetStore.cpp) · [Текущий Prefab](../Src/Core/Prefab.cpp)
 
 ## Соседние официальные пакеты
 

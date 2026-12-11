@@ -19,14 +19,15 @@ def read(path):
 
 
 cli, preparer, player, template, font = map(Path, sys.argv[1:])
-catalog = cli.resolve().parent.parent / "Assets/Asset-Store/C-Novel"
 
 
 def install_package(root, package):
-    source = catalog / package / "0.1.0"
     destination = root / "Assets/Asset-Store/C-Novel" / package
-    shutil.copytree(source / "Content", destination)
-    shutil.copy2(source / "package.json", destination)
+    destination.mkdir(parents=True)
+    metadata = {"schema": 1, "publisher": "C-Novel", "id": package, "version": "0.1.0"}
+    if package == "Achievements":
+        metadata["components"] = {"achievements": 1}
+    write(destination / "package.json", metadata)
 
 
 with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
@@ -105,8 +106,13 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
     install_package(project, "Achievements")
     # One world scene uses the three package families through their normal runtime paths.
     assert (project / "Assets/Asset-Store/C-Novel/Visual-Novel/package.json").is_file()
+    fixtures = Path(__file__).resolve().parent / "Fixtures/Gameplay-Packages"
+    package_root = "Assets/Asset-Store/C-Novel"
     for package in ("Inventory", "Container-World", "Construction"):
-        install_package(project, package)
+        source = fixtures / package / "0.1.0"
+        destination = project / package_root / package
+        shutil.copytree(source / "Content", destination)
+        shutil.copyfile(source / "package.json", destination / "package.json")
     manifest["scenes"]["field"] = "Assets/Scenes/field.scene"
     manifest["containers"] = {"bag": {"capacity": 4}}
     write(manifest_path, manifest)
@@ -114,7 +120,6 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
     (project / dialogue).write_text(
         'label start:\n    action achievement.unlock "novel"\n    "The settlement is safe."\n    return\n',
         encoding="utf-8")
-    package_root = "Assets/Asset-Store/C-Novel"
     write(project / manifest["scenes"]["field"], {
         "schema": 1, "id": "field", "objects": [
             {"id": "map", "type": "Map2D", "tileGrid": {"width": 24, "height": 16, "tilewidth": 16, "tileheight": 16},
@@ -133,7 +138,8 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
             {"id": "field-dialogue", "type": "VisualNovel", "mode": "modal", "asset": dialogue,
              "packageComponent": "visualNovel"},
         ]})
-    prepared = subprocess.run([preparer, project], capture_output=True, text=True, timeout=12, check=True)
+    prepared = subprocess.run([preparer, project], capture_output=True, text=True, timeout=12)
+    assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
     found = json.loads(prepared.stdout)["files"]
     required = {f"{package_root}/{package}/package.json"
                 for package in ("Visual-Novel", "Container-World", "Construction")}

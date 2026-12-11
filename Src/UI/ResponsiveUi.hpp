@@ -31,6 +31,11 @@ struct UiProperty {
     bool inlineStyle=false;
 };
 
+struct UiLayout {
+    SDL_FRect bounds,content;
+    SDL_FPoint overflow;
+};
+
 struct UiItemSlot {
     int index=0, count=0;
     std::string id, name, label, icon;
@@ -150,6 +155,7 @@ public:
     void clear();
     bool empty() const;
     void setSourceOverrides(UiSources sources);
+    std::vector<std::string> reloadStyleOverrides(UiSources sources);
     void setState(const UiState& state);
     void setVariables(const Json& game,const Json& scene);
     void setLanguage(std::string language);
@@ -165,8 +171,10 @@ public:
     std::vector<std::string> takeDiagnostics();
     void setPreviewState(const std::string& elementId,const std::string& state,bool instant=false);
     std::optional<SDL_FRect> bounds(const std::string& elementId,const std::string& documentId={}) const;
+    std::optional<UiLayout> layout(const std::string& elementId) const;
     std::optional<std::string> hitId(SDL_FPoint position,bool layoutSelection=false) const;
     std::optional<UiProperty> property(const std::string& elementId,const std::string& name) const;
+    Json inspect(std::optional<SDL_FPoint> point={}) const;
 
 private:
     struct Impl;
