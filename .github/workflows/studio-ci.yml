@@ -40,7 +40,7 @@ jobs:
       - name: Build Studio, Player and tests
         run: cmake --build --preset release --parallel 3
       - name: Run CTest
-        run: ctest --test-dir Output/Build/Release --output-on-failure --no-tests=error
+        run: ctest --test-dir Output/Build/Release --output-on-failure --no-tests=error --parallel 3
       - name: Package macOS release
         if: github.event_name != 'pull_request'
         run: |

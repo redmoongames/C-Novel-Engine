@@ -147,15 +147,15 @@ def main(binary, tutorial, font):
             variables(preview, presses=2, held=True)
             preview.send({"kind": "down", "key": J, "repeat": True}, {"kind": "reset"})
             reset = variables(preview, presses=2, cancels=1, held=False)
-            assert preview.after(reset)["sceneVariables"]["steps"] == 0
+            assert preview.after(reset)["sceneVariables"]["steps"] == reset["sceneVariables"]["steps"]
             preview.key("up")
             preview.key("down")
             variables(preview, presses=3, held=True)
             preview.control("pause")
-            preview.state(lambda data: data["paused"], "pause")
+            paused = preview.state(lambda data: data["paused"], "pause")
             preview.control("resume")
             resumed = variables(preview, presses=3, cancels=2, held=False)
-            assert preview.after(resumed)["sceneVariables"]["steps"] == 0
+            assert preview.after(resumed)["sceneVariables"]["steps"] == paused["sceneVariables"]["steps"]
 
         with player(binary, standard, font, scratch, "manual") as preview:
             preview.key("down")

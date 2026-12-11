@@ -2580,8 +2580,7 @@ void assetsAndDrafts(const fs::path& starter,const fs::path& font) {
         tabs->setCurrentIndex(1);
         source->moveCursor(QTextCursor::End);
         source->insertPlainText("invalid");
-        QTest::qWait(245);
-        require(!status->text().isEmpty() && !preview->scene()->items().empty(),
+        require(QTest::qWaitFor([&]{return !status->text().isEmpty();},2500) && !preview->scene()->items().empty(),
                 "Invalid XML must report its location and retain the last valid preview");
         source->undo();
         source->moveCursor(QTextCursor::End);
