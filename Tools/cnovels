@@ -2146,6 +2146,7 @@ def studio(args):
         prepare = contents/"MacOS"/"cnovels_prepare"
         shutil.copy2(build_dir/"Bin"/"cnovels_prepare", prepare)
         run([tool,bundle,f"-executable={player}",f"-executable={prepare}","-no-codesign"],log)
+        kit_binaries = []
         if args.config == "Release":
             tools = resources/"Tools"
             tools.mkdir(exist_ok=True)
@@ -2169,8 +2170,6 @@ def studio(args):
             shutil.copy2(source_player, kit_player)
             mac_libraries(kit, [(source_player, kit_player)], log, sign=False)
             kit_binaries=[*sorted((kit/"Contents"/"Frameworks").glob("*.dylib")),kit_player]
-            run(["codesign","--force","--sign","-",*kit_binaries],log)
-            run(["codesign","--verify","--strict",*kit_binaries],log)
         qt_conf=resources/"qt.conf"
         if not qt_conf.is_file():
             qt_conf.write_text("[Paths]\nPlugins = PlugIns\n",encoding="ascii")
@@ -2179,7 +2178,12 @@ def studio(args):
         # A direct invocation can resolve the configured path from Contents/MacOS.
         (contents/"MacOS"/"PlugIns").symlink_to("../PlugIns", target_is_directory=True)
         verify_qt_bundle(bundle,log)
+        # Bundle verification can rewrite Mach-O paths inside Resources/PlayerKit.
+        if kit_binaries:
+            run(["codesign","--force","--sign","-",*kit_binaries],log)
         sign_mac_bundle(bundle, log)
+        if kit_binaries:
+            run(["codesign","--verify","--strict",*kit_binaries],log)
         plugin_env={key:value for key,value in os.environ.items()
                     if key not in {"QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"}}
         run([contents/"MacOS"/"C-Novel-Studio","--check-platform-plugin"],log,env=plugin_env,timeout=15)
