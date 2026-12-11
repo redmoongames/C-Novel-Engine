@@ -470,11 +470,12 @@ void applyLayout(xmlNode* node) {
 
 void applyBlur(xmlNode* node) {
     const auto value=attr(node,"data-cn-blur-radius");
-    if (value.empty()) return;
+    if (value.empty() || value.front()=='+') return;
+    std::istringstream input(value);
+    input.imbue(std::locale::classic());
     float radius=0.f;
-    const auto end=value.data()+value.size();
-    const auto parsed=std::from_chars(value.data(),end,radius);
-    if (parsed.ec!=std::errc{} || parsed.ptr!=end || !std::isfinite(radius) || radius<=0.f) return;
+    if (!(input>>std::noskipws>>radius) || input.peek()!=std::char_traits<char>::eof() ||
+        !std::isfinite(radius) || radius<=0.f) return;
     const auto property=attr(node,"data-cn-blur-mode")=="content"?"filter":"backdrop-filter";
     appendStyle(node,std::string(property)+": blur("+std::to_string(std::clamp(radius,0.f,48.f))+"dp);");
 }
