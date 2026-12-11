@@ -1,4 +1,4 @@
-# CLI для автоматизации Studio 0.2.1
+# CLI для автоматизации Studio
 
 Используйте `Tools/cnovels` из репозитория или `C-Novel-Studio.app/Contents/Resources/Tools/cnovels` из сборки macOS. Запуск Studio принимает `--project` и `--scene`. В живых командах путь к манифесту определяет проект, а `--scene` задаёт цель независимо от выбранной вкладки. Открытие второй Studio для той же папки проекта завершается ошибкой.
 
@@ -64,3 +64,36 @@ Tools/cnovels build "$project" --platform macos
 Для проверок в одном прогоне используйте `--input interact:<id>`, `--input move:10,0`, `--input key:G` и `--input pad:leftshoulder`. `--lang pt-BR` выбирает локаль. `--debug-console` включает команды `--input "debug:time 2 45"` и `--input "debug:quest repairs"`. Снимок Player содержит `npcPositions`, `animations`, `particles` и `mapObjects`. Фоновый звук и погода проверяются в обычном Play. Фиксированные тики и seed подходят для воспроизводимой проверки игровых событий. [Справочник действий и форматов](Studio-Guide.md#npc-диалоги-и-анимация)
 
 Параметры подложки попадают в план сохранения под `.cnovels/MapReferences`. В снимке `play --state` поле `worldViewport` содержит `[x, y, width, height]` игровой области в логических пикселях.
+
+## Диагностика, проверки состояния и профиль кадров
+
+`play` возвращает `issues` с диагностикой игрового Lua из поддерживаемого Player. Ошибка содержит код, уровень, сцену, объект, путь к скрипту, текст и строку, когда Lua её указал. У живого предпросмотра этот массив доступен в `agent … status`. Добавьте `--strict`, чтобы ошибка Lua или отсутствие канала диагностики завершили тест с ненулевым кодом. `--log` сохраняет вывод Player также при неудачном прогоне.
+
+`--expect-state` принимает пару `/указатель=JSON` и может повторяться. Используйте JSON Pointer для пути к полю. При расхождении массив `assertions` содержит путь, ожидаемое и фактическое значения либо признак отсутствующего поля. Для проверки строк передавайте строковый литерал JSON, например `'/scene="startup"'`. `--profile-output` записывает времена кадров, а в ответе возвращает p95 полного и активного времени кадра, p95 задержки цикла и номер пикового кадра по активному времени. Профиль записывает до пяти секунд. Запрошенные кадры и тики выполняются до конца сценария.
+
+```sh
+Tools/cnovels play "$project" --input activate:start-playing --seed 7 --frames 60 --ticks 60 \
+  --strict --expect-state '/scene="startup"' --profile-output frames.json --log player.log
+Tools/cnovels play "$exported_game" --exported --input activate:start-playing --seed 7 --frames 60 --ticks 60 \
+  --strict --expect-state '/scene="startup"'
+```
+
+Для macOS передайте путь к `.app`. Для Windows и Linux используйте путь `launcher` из результата экспорта. После распаковки укажите тот же launcher внутри распакованного каталога. Player берёт манифест и ресурсы из экспорта.
+
+## Встроенные пакеты и примеры компонентов
+
+`assets` использует каталог и импортёр Studio без открытия окна. `list --search` ищет по ID, названию и описанию. `show` возвращает версию, лицензию, превью и будущие пути файлов относительно проекта. При необходимости передайте `--version` в `show` или `install`. Повторная установка той же версии сохраняет файлы автора. При сборке Studio в другой папке укажите бинарник через `--studio` перед подкомандой.
+
+```sh
+Tools/cnovels assets "$project" list --search "Locked-Sprites"
+Tools/cnovels assets "$project" show Redmoon-Games/Locked-Sprites --version 1.0.0
+Tools/cnovels assets "$project" install Redmoon-Games/Locked-Sprites --version 1.0.0
+```
+
+Ниже — аргументы для правки существующих объектов. Для `set-object-component` передавайте `--revision` из свежего `document`. Команды сами записывают поля сцены в нужном формате. При прямой правке файла сцены v2 поля `sprite` и `script` находятся внутри `components` объекта. Для примера Script создайте файл `Assets/Scripts/reward.lua` с текстом `return { on_event = function() return { scene = { reward = true } } end }` и объявите булеву переменную сцены `reward` через `set-variable`.
+
+| Компонент | Команда и данные |
+| --- | --- |
+| Script на объекте с ID `reward-controller` | `set-object-component --node reward-controller` с JSON `{"component":"script","value":{"mode":"gameplay","asset":"Assets/Scripts/reward.lua"}}`. |
+| Sprite на объекте мира | `set-object-component` с JSON `{"component":"sprite","value":{"asset":"Assets/Asset-Store/Redmoon-Games/Locked-Sprites/Map-Sprites/Redmoon-Idle.png","width":64,"height":64,"anchorX":32,"anchorY":48}}`. |
+| Interaction на объекте рядом с игроком | `set-interaction` с JSON `{"field":"on_interaction","actions":[{"type":"script_event","target":"reward-controller","event":"grant"}]}`. Проверьте через `--input interact:<id>` и `--expect-state /sceneVariables/reward=true`. |

@@ -263,6 +263,14 @@ void AudioVoice::setGain(float gain) {
 #endif
 }
 
+void AudioVoice::setPitch(float ratio) {
+#ifdef CNE_SDL_MIXER_PROTOTYPE
+    MIX_SetTrackFrequencyRatio(track_,ratio);
+#else
+    SDL_SetAudioStreamFrequencyRatio(stream_.get(),ratio);
+#endif
+}
+
 void SDLCALL AudioVoice::refill(void* userdata, SDL_AudioStream* stream, int additional, int) {
     auto& voice = *static_cast<AudioVoice*>(userdata);
     const auto& clip = *voice.loopClip_;

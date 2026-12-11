@@ -1,0 +1,102 @@
+<rml version="2" role="visual-novel" order="100">
+  <head>
+    <title>Visual Novel View</title>
+    <style>
+      body { width: 100%; height: 100%; margin: 0; color: #fff4e8; font-size: 19dp; pointer-events: none; }
+      body.fullscreen { background-color: #111a23; }
+      .backdrop { position: absolute; width: 100%; height: 100%; }
+      .sprite { position: absolute; bottom: 37%; height: 58%; }
+      .left { left: 7%; }
+      .center { left: 38%; }
+      .right { right: 7%; }
+      .dialogue { position: absolute; left: 6%; right: 6%; bottom: 6%; padding: 18dp 22dp; background-color: #172331f5; border: 1dp #526879; }
+      .speaker { display: block; margin: 0 0 7dp; color: #a9ddd8; font-weight: bold; }
+      .line { display: block; margin: 0 0 6dp; white-space: pre-wrap; word-break: break-word; }
+      .portrait { float: left; width: 58dp; height: 58dp; margin-right: 14dp; }
+      button { display: block; margin-top: 8dp; padding: 6dp 12dp; background-color: #304d5b; color: #fff4e8; pointer-events: auto; }
+      button:hover, button:focus { background-color: #487483; }
+      .tools { display: flex; flex-wrap: wrap; margin-bottom: 5dp; }
+      .tools button { margin: 0 7dp 6dp 0; padding: 4dp 9dp; font-size: 13dp; background-color: #223b55; tab-index: auto; }
+      .tools button:hover, .tools button:focus { background-color: #487483; }
+      .tools button.active { background-color: #3a6e68; }
+      .tools button.unavailable { background-color: #222f3b; color: #a6afb8; }
+      body.radio .dialogue { top: 5%; right: 4%; left: auto; bottom: auto; width: 41%; font-size: 16dp; }
+      @media (max-width: 600dp) {
+        body { font-size: 15dp; }
+        .sprite { bottom: 43%; height: 51%; }
+        .dialogue { padding: 8dp 12dp; }
+        body.radio .dialogue { width: 67%; }
+      }
+      .novel-input { margin: 8dp 0; pointer-events: auto; }
+      .novel-input input { width: 75%; padding: 6dp; background-color: #f3efe6; color: #172331; }
+      @media (max-width: 600dp) {
+        #next { margin-top: 3dp; padding: 4dp 10dp; }
+        .tools { margin-bottom: 2dp; }
+        .tools button { margin: 0 6dp 3dp 0; padding: 3dp 8dp; }
+        .line { margin-bottom: 3dp; }
+        .speaker { margin-bottom: 4dp; }
+      }
+      .stage-actors { position: absolute; width: 100%; height: 100%; }
+      .stage-actor { position: absolute; height: 66%; transform: translate(-50%, -100%); }
+      .novel-choices { max-height: 36vh; overflow-y: auto; pointer-events: auto; }
+      .novel-choices button.choice { display: block; box-sizing: border-box; width: 100%; white-space: normal; word-break: break-word; tab-index: auto; }
+      .novel-choices button:disabled { opacity: 0.6; tab-index: none; }
+      .choice-reason { margin: 3dp 0 7dp 6dp; font-size: 85%; white-space: normal; word-break: break-word; }
+      .choice-image { display: inline-block; max-width: 90%; max-height: 56dp; vertical-align: middle; }
+      .chapter-card { position: absolute; z-index: 20; top: 0; left: 0; width: 100%; height: 100%; margin: 0; padding: 8%; box-sizing: border-box; background-color: #121b25ee; color: #fff4e8; font-size: 30dp; text-align: center; pointer-events: auto; }
+    </style>
+  </head>
+  <body data-model="ui" data-class-fullscreen="novel_fullscreen" data-class-radio="novel_radio">
+    <img id="background" class="backdrop" data-if="novel_background != ''" data-attr-src="novel_background" />
+    <div class="backdrop" style="background-color: #000000;" data-if="novel_previous_background_opacity > 0"
+         data-style-opacity="novel_previous_background_opacity">
+      <img class="backdrop" data-if="novel_previous_background != ''" data-attr-src="novel_previous_background" />
+    </div>
+    <div class="backdrop" style="background-color: #000000;" data-if="novel_background_shade > 0"
+         data-style-opacity="novel_background_shade"></div>
+    <img id="sprite-left" class="sprite left" data-if="novel_left != ''" data-attr-src="novel_left" data-style-margin-bottom="novel_left_lift + 'dp'" />
+    <img id="sprite-center" class="sprite center" data-if="novel_center != ''" data-attr-src="novel_center" data-style-margin-bottom="novel_center_lift + 'dp'" />
+    <img id="sprite-right" class="sprite right" data-if="novel_right != ''" data-attr-src="novel_right" data-style-margin-bottom="novel_right_lift + 'dp'" />
+    <div class="stage-actors" data-if="novel_actors.size > 0">
+      <div data-for="actor : novel_actors">
+        <img class="stage-actor" data-attr-src="actor.image"
+             data-style-left="actor.x + '%'" data-style-top="actor.y + '%'"
+             data-style-opacity="actor.opacity" data-style-margin-top="0 - actor.lift + 'dp'" />
+      </div>
+    </div>
+    <div id="dialogue" class="dialogue" data-if="!novel_title_card" data-style-font-size="text_size + '%'">
+      <div class="tools" data-if="novel_playback_available">
+        <button id="novel-rollback" data-action="novel.rollback"
+                data-class-unavailable="!novel_can_rollback" data-attrif-disabled="!novel_can_rollback" data-loc="Back">Back</button>
+        <button id="novel-history" data-if="has_history_menu" data-action="novel.history" data-loc="History">History</button>
+        <button id="novel-auto" data-action="novel.auto" data-class-active="novel_auto"
+                data-class-unavailable="!can_continue" data-attrif-disabled="!can_continue" data-loc="Auto">Auto</button>
+        <button id="novel-skip" data-action="novel.skip" data-class-active="novel_skip"
+                data-class-unavailable="!novel_can_skip" data-attrif-disabled="!novel_can_skip" data-loc="Skip Read Text">Skip Read Text</button>
+      </div>
+      <img id="portrait" class="portrait" data-if="portrait != ''" data-attr-src="portrait" />
+      <p id="speaker" class="speaker" data-if="speaker != ''">{{ speaker }}</p>
+      <p id="line" class="line" novel-pages="true" data-if="text != ''" data-rml="novel_text_rml"></p>
+      <div class="novel-input" data-if="novel_input">
+        <input id="novel-answer" type="text" maxlength="256" data-value="novel_input_draft"
+               data-event-change="edit_novel_input()" />
+        <button id="novel-submit" data-key="Return" data-event-click="submit_novel_input()" data-loc="Confirm">Confirm</button>
+        <button id="novel-cancel" data-action="novel.cancel_input" data-loc="Cancel">Cancel</button>
+      </div>
+      <button id="next" data-if="can_continue" data-action="ui.continue" data-key="Return" data-loc="Continue">Continue</button>
+      <p class="choice-countdown" data-if="novel_choice_countdown > 0">{{ novel_choice_countdown }}</p>
+      <div id="novel-choice-list" class="novel-choices" data-if="choices.size > 0">
+        <div data-for="choice : choices">
+          <button class="choice" data-attr-id="'choice-' + choice.id" data-event-click="choose(choice.index)"
+                  data-attrif-disabled="!choice.enabled" data-attr-title="choice.alt" data-attr-aria-label="choice.alt">
+          <img class="choice-image" data-if="choice.image != ''" data-attr-src="choice.image" data-attr-alt="choice.alt" />
+          <span data-if="choice.text != ''" data-rml="choice.rml"></span>
+        </button>
+          <p class="choice-reason" data-if="choice.reason != ''">{{ choice.reason }}</p>
+        </div>
+      </div>
+    </div>
+    <button id="chapter-card" class="chapter-card" data-if="novel_title_card" data-action="ui.continue"
+            data-rml="novel_text_rml"></button>
+  </body>
+</rml>

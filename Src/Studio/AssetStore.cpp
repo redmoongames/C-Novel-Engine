@@ -157,7 +157,7 @@ void updateAssetPackage(const Project& project,const AssetPackage& package,const
     replayProjectSaveJournal(project);
 }
 
-void scanPackages(const fs::path& root,bool bundled,
+void scanPackages(const fs::path& root,bool bundled,std::string_view version,
                   std::map<std::string,AssetPackage>& chosen,std::vector<std::string>& errors) {
     if (!fs::is_directory(root)) return;
     const auto scan=[&](auto& self,const fs::path& directory,int level) -> void {
@@ -165,6 +165,7 @@ void scanPackages(const fs::path& root,bool bundled,
             if (!fs::is_directory(entry.symlink_status()) || entry.path().filename().string().starts_with('.')) continue;
             if (level<2) self(self,entry.path(),level+1);
             else {
+                if (!version.empty() && entry.path().filename()!=version) continue;
                 try {
                     auto package=readPackage(entry.path(),bundled);
                     const auto key=package.projectFolder();
@@ -186,12 +187,12 @@ std::string AssetPackage::projectFolder() const {
     return "Assets/Asset-Store/"+publisher+"/"+id;
 }
 
-AssetCatalog assetCatalog(const fs::path& bundled,const fs::path& local) {
+AssetCatalog assetCatalog(const fs::path& bundled,const fs::path& local,std::string_view version) {
     std::map<std::string,AssetPackage> chosen;
     AssetCatalog catalog;
     for (const auto& [root,builtIn] : {std::pair{bundled,true},std::pair{local,false}}) {
         if (root.empty()) continue;
-        try { scanPackages(root,builtIn,chosen,catalog.errors); }
+        try { scanPackages(root,builtIn,version,chosen,catalog.errors); }
         catch (const std::exception& failure) { catalog.errors.push_back(failure.what()); }
     }
     for (auto& [key,package] : chosen) catalog.packages.push_back(std::move(package));

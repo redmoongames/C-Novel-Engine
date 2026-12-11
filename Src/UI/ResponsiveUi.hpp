@@ -18,7 +18,10 @@ struct FrameProfile;
 
 struct UiChoice {
     int index;
-    std::string text;
+    std::string text, rml;
+    std::string id, reason;
+    bool enabled=true;
+    std::string image, alt;
     bool operator==(const UiChoice&) const = default;
 };
 
@@ -50,13 +53,25 @@ struct UiNovelHistoryEntry {
     std::string speaker, text;
     bool choice=false;
     std::string speakerId;
+    std::string textKey;
+    Json arguments=Json::object();
+    std::string rml;
     bool operator==(const UiNovelHistoryEntry&) const = default;
 };
 
 struct UiNovelMessage {
     std::string speaker, text, avatar;
     bool choice=false, outgoing=false;
+    std::string rml;
     bool operator==(const UiNovelMessage&) const = default;
+};
+
+struct UiNovelActor {
+    std::string id, image;
+    float x=50.f, y=100.f, opacity=1.f, lift=0.f;
+    int layer=0;
+    std::string portrait;
+    bool operator==(const UiNovelActor&) const = default;
 };
 
 struct UiState {
@@ -64,22 +79,33 @@ struct UiState {
     std::vector<int> lifeSlots;
     std::string encounter;
     bool hasStars=false, inNovel=false;
-    std::string title, speaker, text, portrait;
+    std::string title, speaker, text, portrait, novelTextRml;
     std::string novelBackground, novelLeft, novelCenter, novelRight;
+    std::string novelPreviousBackground;
+    float novelPreviousBackgroundOpacity=0.f, novelBackgroundShade=0.f;
     std::string novelChatTitle, novelLeftPortrait, novelCenterPortrait, novelRightPortrait;
     bool novelLeftSpeaking=false, novelCenterSpeaking=false, novelRightSpeaking=false;
     float novelLeftLift=0.f, novelCenterLift=0.f, novelRightLift=0.f;
     bool novelFullscreen=false, novelRadio=false;
+    bool novelInput=false;
+    bool novelTitleCard=false;
+    int novelChoiceCountdown=0;
+    std::string novelInputDraft;
     bool canContinue=false, canResume=false, hasLives=false, hasOrbs=false;
     std::vector<UiChoice> choices;
     std::vector<UiListRow> rows;
     std::vector<UiListRow> saveSlots;
     std::vector<UiNovelHistoryEntry> novelHistory;
     std::vector<UiNovelMessage> novelMessages;
+    std::vector<UiNovelActor> novelActors;
     bool novelPlaybackAvailable=false, novelAuto=false, novelSkip=false, novelCanSkip=false, novelCanRollback=false;
     std::string menuNotice;
     bool savingSlots=false, canSaveNovel=false;
     bool hasSaveMenu=false, hasSettingsMenu=false, hasHistoryMenu=false;
+    bool hasNovelEndings=false;
+    bool hasNovelRoutes=false, novelRouteMap=false;
+    bool novelInstantText=false;
+    int novelEndingsSeen=0, novelEndingsTotal=0, novelCompletedRuns=0;
     int textSize=100, masterVolume=100;
     std::vector<UiItemSlot> carriedItems,equipment;
     std::vector<UiItemSlot> itemSlots;
@@ -95,13 +121,17 @@ struct UiState {
 
 void applyRpgUiVariables(UiState& state,const Json& game,const Json& scene,const std::string& encounterName);
 void applyNovelFrame(UiState& state,const Project& project,const NovelFrame& frame,NovelMode mode,
-                     const std::function<std::string(const std::string&)>& translate,const NovelCast& cast={});
+                     const std::function<std::string(const std::string&)>& translate,const NovelCast& cast={},
+                     const std::function<NovelText(const std::string&,const std::string&)>& translateLine={});
 UiNovelMessage novelMessage(const Project& project,const NovelCast& cast,const NovelProgram& program,
-                            const UiNovelHistoryEntry& entry,const std::function<std::string(const std::string&)>& translate);
+                            const UiNovelHistoryEntry& entry,const std::function<std::string(const std::string&)>& translate,
+                            const std::function<NovelText(const UiNovelHistoryEntry&)>& translateLine={});
 void applyInventoryUi(UiState& state,const ItemCatalog& catalog,const Inventory& inventory,int focus,int selected,
                       const std::function<std::string(const std::string&)>& translate);
 Json uiTranslations(const std::filesystem::path& root,const std::string& language,const std::string& fallback={});
 std::filesystem::path bundledUiFonts();
+std::string novelImage(const Project& project,const std::string& path);
+UiNovelActor novelActor(const Project& project,const NovelPlacedActor& actor,const NovelCast& cast);
 
 using UiSources=std::map<std::filesystem::path,std::string>;
 
@@ -115,6 +145,7 @@ public:
     void setCameraLayer(const std::string& id,int order,ScreenViewport viewport,SDL_Texture* texture);
     void setModal(const std::string& id,bool modal);
     void focusHighestModal();
+    void focusNovelInput();
     void close(const std::string& id);
     void clear();
     bool empty() const;
@@ -123,6 +154,7 @@ public:
     void setVariables(const Json& game,const Json& scene);
     void setLanguage(std::string language);
     void setTranslations(std::function<std::string(const std::string&)> translate);
+    std::vector<std::size_t> novelPageBoundaries(const NovelText& text,int width,int height,float density);
     void render(int width,int height,float density,FrameProfile* profile=nullptr);
     bool pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod modifiers=SDL_KMOD_NONE);
     bool key(const SDL_Event& event);

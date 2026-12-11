@@ -5,8 +5,10 @@
 #include "Runtime/LuaGameplay.hpp"
 #include "Runtime/MapPropEdit.hpp"
 #include "Runtime/SteamAchievements.hpp"
+#include "Runtime/StartupSplash.hpp"
 #include "Runtime/World2D.hpp"
 #include "World/Navigation.hpp"
+#include "AI/LuaVm.hpp"
 #include "Core/AssetPackage.hpp"
 #include "Runtime/Construction.hpp"
 #include "World/WorldItems.hpp"
@@ -21,6 +23,7 @@
 #include "Core/SpriteAnimation.hpp"
 #include "World/Map2D.hpp"
 #include "UI/LegacyUi.hpp"
+#include "UI/NovelTextLayout.hpp"
 #include "UI/ResponsiveUi.hpp"
 
 #include <SDL3/SDL.h>
@@ -39,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -52,10 +56,16 @@ using cn::LuaGameplay;
 using cn::Project;
 namespace fs = std::filesystem;
 
+std::string novelRunId() {
+    const auto now=std::chrono::system_clock::now().time_since_epoch().count();
+    return std::to_string(now)+"-"+std::to_string(std::random_device{}());
+}
+
 struct InputArgs {
     fs::path project, font;
     std::string action, expectedScene, scene, language, spawn, novel, novelEntry, map, canvas;
-    fs::path screenshot, stateFile, saveFile, preview, profileOutput, playtestProfile;
+    Json novelRoute;
+    fs::path screenshot, stateFile, saveFile, preview, profileOutput, playtestProfile, diagnosticsOutput;
     std::vector<std::string> interactions, input;
     std::vector<SDL_FPoint> movement;
     std::optional<unsigned> ticks;
@@ -76,12 +86,15 @@ SDL_FPoint movementOffset(const std::string& input) {
 
 InputArgs options(int argc, char** argv) {
     InputArgs result;
+    const auto pathArgument=[](std::string_view input) {
+        return fs::path(std::u8string(input.begin(),input.end()));
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg=="--debug-console") { result.debugConsole=true; continue; }
         if (++i == argc) throw std::runtime_error(std::string(arg) + " requires a value");
-        if (arg == "--project") result.project = argv[i];
-        else if (arg == "--font") result.font = argv[i];
+        if (arg == "--project") result.project = pathArgument(argv[i]);
+        else if (arg == "--font") result.font = pathArgument(argv[i]);
         else if (arg == "--frames") result.frames = std::stoi(argv[i]);
         else if (arg=="--ticks" || arg=="--seed") {
             const std::string_view input(argv[i]);
@@ -118,6 +131,9 @@ InputArgs options(int argc, char** argv) {
         else if (arg == "--map") result.map = argv[i];
         else if (arg == "--canvas") result.canvas = argv[i];
         else if (arg == "--novel") result.novel = argv[i];
+        else if (arg == "--novel-route") {
+            result.novelRoute=cn::readJson(pathArgument(argv[i]));
+        }
         else if (arg == "--novel-entry") result.novelEntry = argv[i];
         else if (arg == "--novel-line") {
             const std::string_view line=argv[i];
@@ -129,22 +145,44 @@ InputArgs options(int argc, char** argv) {
         else if (arg == "--spawn") result.spawn = argv[i];
         else if (arg == "--advance") result.advance = std::stoi(argv[i]);
         else if (arg == "--move") result.movement.push_back(movementOffset(argv[i]));
-        else if (arg == "--state") result.stateFile = argv[i];
-        else if (arg == "--shot") result.screenshot = argv[i];
-        else if (arg == "--profile-output") result.profileOutput = argv[i];
-        else if (arg == "--playtest-profile") result.playtestProfile = argv[i];
-        else if (arg == "--save") result.saveFile = argv[i];
-        else if (arg == "--preview") result.preview = argv[i];
+        else if (arg == "--state") result.stateFile = pathArgument(argv[i]);
+        else if (arg == "--shot") result.screenshot = pathArgument(argv[i]);
+        else if (arg == "--profile-output") result.profileOutput = pathArgument(argv[i]);
+        else if (arg == "--diagnostics-output") result.diagnosticsOutput = pathArgument(argv[i]);
+        else if (arg == "--playtest-profile") result.playtestProfile = pathArgument(argv[i]);
+        else if (arg == "--save") result.saveFile = pathArgument(argv[i]);
+        else if (arg == "--preview") result.preview = pathArgument(argv[i]);
         else if (arg == "--embedded-preview") result.embeddedPreview=std::string_view(argv[i])=="1";
         else if (arg == "--lang") result.language = argv[i];
         else throw std::runtime_error("Unknown option " + std::string(arg));
     }
+    if (result.diagnosticsOutput.empty()) {
+        if (const auto* value=SDL_getenv("CNOVELS_DIAGNOSTICS_OUTPUT");value && *value) {
+            result.diagnosticsOutput=pathArgument(value);
+        }
+    }
     if (result.ticks && result.frames<=0) result.frames=1;
+    if (!result.novelRoute.is_null()) {
+        const auto& route=result.novelRoute;
+        if (!route.is_object() || route.value("schema",0)!=1)
+            throw std::runtime_error("Novel route requires schema 1");
+        result.scene=route.at("scene").get<std::string>();
+        result.novel=route.at("novel").get<std::string>();
+        result.novelEntry=route.value("entry",std::string{});
+        if (result.scene.empty() || result.novel.empty()) throw std::runtime_error("Novel route requires a scene and controller");
+        const auto steps=route.at("steps").get<std::vector<std::string>>();
+        if (steps.size()>100000) throw std::runtime_error("Novel route has too many steps");
+        for (const auto& step:steps) {
+            if (step!="advance-line" && step!="cancel-answer" && !step.starts_with("choose-id:") && !step.starts_with("answer:"))
+                throw std::runtime_error("Unsupported novel route step: "+step);
+        }
+        result.input.insert(result.input.begin(),steps.begin(),steps.end());
+    }
     if (!result.playtestProfile.empty() && result.preview.empty())
         throw std::runtime_error("--playtest-profile requires a Studio preview session");
     if (result.project.empty()) {
         const char* path = SDL_GetBasePath();
-        const fs::path base = path ? path : ".";
+        const auto base=pathArgument(path?path:".");
         for (const auto& path : {base, base / "../Resources", fs::current_path()}) {
             if (fs::exists(path / "project.cnproj")) { result.project = path; break; }
         }
@@ -189,6 +227,67 @@ struct PlayerInput {
     std::map<SDL_JoystickID,std::unique_ptr<SDL_Gamepad,decltype(&SDL_CloseGamepad)>> devices;
     float deadzone=.22f;
 
+    using Source=std::pair<SDL_JoystickID,int>;
+    struct Action {
+        SDL_Scancode key;
+        SDL_GamepadButton button;
+        std::set<Source> held;
+        cn::ActionState pending,step;
+    };
+    std::array<Action,std::size(buttons)> actions{};
+
+    void press(Source source) {
+        for (auto& action:actions) {
+            if (source.second!=(source.first?int(action.button):int(action.key))) continue;
+            const auto first=action.held.empty();
+            if (action.held.insert(source).second && first) action.pending.pressed=true;
+        }
+    }
+
+    void updateHeld(Source source,bool disconnected=false) {
+        for (auto& action:actions) if (action.held.erase(source) && action.held.empty()) {
+            if (disconnected) action.pending={.cancelled=true};
+            else action.pending.released=true;
+        }
+    }
+
+    void disconnect(SDL_JoystickID device) {
+        for (const auto& action:actions) updateHeld({device,int(action.button)},true);
+        devices.erase(device);
+    }
+
+    void reset() {
+        for (auto& action:actions) {
+            const auto cancelled=!action.held.empty() || action.step.held || action.pending.cancelled;
+            action.held.clear();
+            action.pending={.cancelled=cancelled};
+            action.step={};
+        }
+    }
+
+    void beginStep() {
+        for (auto& action:actions) {
+            action.step=std::exchange(action.pending,{});
+            action.step.held=!action.held.empty();
+        }
+    }
+
+    void endStep() {
+        for (auto& action:actions) action.step={.held=!action.held.empty()};
+    }
+
+    std::optional<cn::ActionState> state(std::string_view name) const {
+        for (std::size_t index=0;index<actions.size();++index) {
+            if (buttons[index].name!=name) continue;
+            const auto& action=actions[index];
+            auto state=action.step;
+            state.held=!action.held.empty();
+            state.cancelled|=action.pending.cancelled;
+            return state;
+        }
+        return std::nullopt;
+    }
+
     void configure(const Json& manifest) {
         const auto config=manifest.value("input",Json::object());
         const auto keyboard=config.value("keyboard",Json::object());
@@ -207,16 +306,22 @@ struct PlayerInput {
             if (keyboard.contains(binding.name)) keymap.emplace(binding.key,SDL_SCANCODE_UNKNOWN);
         std::set<SDL_Scancode> assigned;
         std::set<SDL_GamepadButton> assignedPad;
-        for (const auto& binding:buttons) {
+        for (std::size_t index=0;index<actions.size();++index) {
+            const auto& binding=buttons[index];
+            auto& action=actions[index];
+            action.key=binding.key;
+            action.button=binding.button;
             if (keyboard.contains(binding.name)) {
                 const auto physical=key(keyboard.at(binding.name));
                 if (!assigned.insert(physical).second) throw std::runtime_error("Duplicate keyboard action binding");
                 keymap[physical]=binding.key;
+                action.key=physical;
             }
             if (gamepad.contains(binding.name)) {
                 const auto physical=button(gamepad.at(binding.name));
                 if (!assignedPad.insert(physical).second) throw std::runtime_error("Duplicate gamepad action binding");
                 padmap.emplace(physical,binding.key);
+                action.button=physical;
             }
         }
         for (const auto& binding:buttons)
@@ -371,7 +476,7 @@ struct SceneInstance : CameraView {
     std::map<std::string,std::set<std::string,std::less<>>,std::less<>> stateChoices;
     std::map<std::string,cn::VariableRef,std::less<>> stateVariables;
     Json objectStates=Json::object();
-    struct Entity { std::string tag; std::optional<SDL_FPoint> position; };
+    struct Entity { std::string tag; std::optional<SDL_FPoint> position; float rotation=0.f; };
     std::map<std::string,Entity,std::less<>> entities;
     struct Npc {
         cn::NpcRoutine routine;
@@ -396,6 +501,7 @@ struct SceneInstance : CameraView {
     Json combatNodes = Json::array();
     std::set<std::string,std::less<>> objectIds;
     std::vector<std::pair<std::string,std::string>> gameplayScripts;
+    std::map<std::string,Json,std::less<>> scriptSettings;
     std::vector<Trigger> triggers;
     struct Pickup { std::string id; SDL_FRect bounds; cn::ItemPickup item; };
     std::vector<Pickup> pickups;
@@ -730,7 +836,11 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
             if (const auto script=node.find("script");enabled && script!=node.end() &&
                 cn::scriptMode(*script)==cn::ScriptMode::Gameplay && script->value("enabled",true)) {
                 const auto asset=script->value("asset",std::string{});
-                if (!asset.empty()) level.gameplayScripts.emplace_back(id,asset);
+                if (!asset.empty()) {
+                    level.gameplayScripts.emplace_back(id,asset);
+                    if (const auto settings=script->find("settings");settings!=script->end())
+                        level.scriptSettings.emplace(id,*settings);
+                }
             }
             if (node.contains("children")) self(self,node.at("children"),enabled);
         }
@@ -754,7 +864,9 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
             const auto position=node.contains("x") && node.contains("y")?
                 std::optional{SDL_FPoint{node.at("x"),node.at("y")}}:std::nullopt;
             const auto& id=node.at("id").get_ref<const std::string&>();
-            level.entities.emplace(id,SceneInstance::Entity{cn::objectTag(node),position});
+            const auto sprite=node.find("sprite");
+            const auto rotation=sprite!=node.end() && sprite->is_object()?sprite->value("rotation",0.f):0.f;
+            level.entities.emplace(id,SceneInstance::Entity{cn::objectTag(node),position,rotation});
             if (level.map() && node.contains("routine")) {
                 auto routine=cn::readNpcRoutine(node);
                 for (const auto& entry:routine.schedule)
@@ -825,6 +937,8 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
                         cn::applyCanvasSettings(*novel.ui,canvas->value("canvas",Json::object()));
                         if (canvas->contains("novelView")) novel.cast=cn::readNovelView(project,*canvas);
                     }
+                    if (!novel.cast && project.data.contains("novelCharacters"))
+                        novel.cast=cn::readProjectNovelCast(project);
                     novel.ui->modal=novel.mode!=cn::NovelMode::Overlay;
                 } else {
                     if (canvas) throw std::runtime_error("A scene Canvas requires a text novel");
@@ -1025,17 +1139,13 @@ struct GameSession {
 class Game {
 public:
     Game(Project project, const InputArgs& options, Commands commands,UiSetup setupUi)
-        : project_(std::move(project)), commands_(std::move(commands)), setupUi_(std::move(setupUi)), window_(nullptr,SDL_DestroyWindow), renderer_(nullptr,SDL_DestroyRenderer),
+        : project_(std::move(project)), commands_(std::move(commands)), setupUi_(std::move(setupUi)),
+          diagnosticsOutput_(options.diagnosticsOutput), window_(nullptr,SDL_DestroyWindow), renderer_(nullptr,SDL_DestroyRenderer),
           font_(nullptr,TTF_CloseFont), heading_(nullptr,TTF_CloseFont) {
+        if (!diagnosticsOutput_.empty()) cn::writeJson(diagnosticsOutput_,diagnostics_);
         simulationSeed_=options.seed;
         debugEnabled_=options.debugConsole;
         const bool normalLaunch=!options.frames && options.screenshot.empty();
-        if (normalLaunch && options.preview.empty() && options.saveFile.empty() && !debugEnabled_)
-            steam_.start(project_.data);
-        playerInput_.configure(project_.data);
-        int controllers=0;
-        const std::unique_ptr<SDL_JoystickID,decltype(&SDL_free)> detected(SDL_GetGamepads(&controllers),SDL_free);
-        if (detected) for (int i=0;i<controllers;++i) playerInput_.add(detected.get()[i]);
         if (options.embeddedPreview && options.preview.empty())
             throw std::runtime_error("--embedded-preview requires a Studio preview session");
         if (options.embeddedPreview) {
@@ -1046,8 +1156,21 @@ public:
         } else {
             const auto flags=SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
                 (options.frames || !options.screenshot.empty()?SDL_WINDOW_HIDDEN:0);
-            window_.reset(SDL_CreateWindow(project_.name().c_str(),options.width,options.height,flags));
+            const auto application=project_.applicationSettings();
+            const auto title=application.displayName.empty()?project_.name():application.displayName;
+            window_.reset(SDL_CreateWindow(title.c_str(),options.width,options.height,flags));
             if (!window_) throw std::runtime_error(SDL_GetError());
+            if (normalLaunch && !application.icon.empty()) {
+                try {
+                    auto icon=cn::readApplicationIcon(project_.applicationIconPath(application.icon));
+                    const std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> surface(
+                        SDL_CreateSurfaceFrom(icon.size,icon.size,SDL_PIXELFORMAT_RGBA32,icon.rgba.data(),icon.size*4),
+                        SDL_DestroySurface);
+                    if (surface) SDL_SetWindowIcon(window_.get(),surface.get());
+                } catch (const std::exception& error) {
+                    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot set the application icon: %s",error.what());
+                }
+            }
             renderer_.reset(SDL_CreateRenderer(window_.get(),nullptr));
         }
         if (!renderer_) throw std::runtime_error(SDL_GetError());
@@ -1057,15 +1180,28 @@ public:
         font_.reset(TTF_OpenFont(fontPath.string().c_str(),13));
         heading_.reset(TTF_OpenFont(fontPath.string().c_str(),28));
         if (!font_ || !heading_) throw std::runtime_error(SDL_GetError());
+        if (normalLaunch && options.preview.empty() && project_.showEngineLogo() &&
+            !cn::playStartupSplash(renderer_.get(),heading_.get())) {
+            startupAborted_=true;
+            return;
+        }
+        if (normalLaunch && options.preview.empty() && options.saveFile.empty() && !debugEnabled_)
+            steam_.start(project_.data);
+        playerInput_.configure(project_.data);
+        int controllers=0;
+        const std::unique_ptr<SDL_JoystickID,decltype(&SDL_free)> detected(SDL_GetGamepads(&controllers),SDL_free);
+        if (detected) for (int i=0;i<controllers;++i) playerInput_.add(detected.get()[i]);
         defaultLanguage_=project_.language();
         language_ = options.language.empty() ? defaultLanguage_ : options.language;
         strings_=cn::uiTranslations(project_.root(),language_,defaultLanguage_);
+        novelStyles_=cn::novelTextStyles(project_.data);
         audio_.setBusGains(cn::readAudioBusGains(project_.data));
         audio_.setMusicDucking(cn::readMusicDucking(project_.data));
         saveFile_ = options.saveFile;
         gameId_=project_.data.value("packageName",std::string{});
         const bool automaticSave=saveFile_.empty() && normalLaunch && project_.data.value("saveGame",false);
         session_.gameVariables = cn::variableDefaults(project_.data);
+        novelProfile_=cn::novelProfileDefaults(project_.data);
         items_=cn::readItemCatalog(project_);
         const auto pauseMenu=project_.data.value("pauseMenu",std::string{});
         if (!pauseMenu.empty()) pauseLayout_=project_.asset(pauseMenu);
@@ -1075,7 +1211,11 @@ public:
         if (!settingsMenu.empty()) settingsLayout_=project_.asset(settingsMenu);
         const auto historyMenu=project_.data.value("historyMenu",std::string{});
         if (!historyMenu.empty()) historyLayout_=project_.asset(historyMenu);
-        const bool usesProfile=!saveLayout_.empty() || !settingsLayout_.empty() || !historyLayout_.empty();
+        const auto endingsMenu=project_.data.value("endingsMenu",std::string{});
+        if (!endingsMenu.empty()) endingsLayout_=project_.asset(endingsMenu);
+        endingTitles_=cn::novelEndings(project_.data);
+        const bool usesProfile=!saveLayout_.empty() || !settingsLayout_.empty() || !historyLayout_.empty() ||
+                               !novelProfile_.empty() || !endingTitles_.empty() || project_.data.value("trackNovelRoutes",false);
         fs::path playerProfile;
         if (normalLaunch && options.saveFile.empty() && options.preview.empty() && (automaticSave || usesProfile))
             playerProfile=defaultPlayerProfile(project_,gameId_);
@@ -1083,7 +1223,7 @@ public:
             if (!options.preview.empty()) saveFile_=options.preview/"save.json";
             else if (!playerProfile.empty()) saveFile_=playerProfile/"save.json";
         }
-        if (usesProfile) {
+        if (usesProfile && options.novelRoute.is_null()) {
             if (!options.saveFile.empty()) {
                 profile_=options.saveFile;
                 profile_+=".profile";
@@ -1091,9 +1231,30 @@ public:
                 project_.root()/".cnovels/PlaytestProfile":options.playtestProfile;
             else profile_=std::move(playerProfile);
             readSettings();
-            if (!historyLayout_.empty()) readNovelProgress();
+            readNovelProgress();
+            readNovelProfile();
+            readNovelEndings();
+            readNovelRoutes();
         }
         persistNovelProgress_=options.screenshot.empty() && !options.novelLine && options.novelEntry.empty();
+        persistNovelProfile_=options.preview.empty() && persistNovelProgress_;
+        if (!options.novelRoute.is_null()) {
+            const auto variables=options.novelRoute.value("variables",Json::object());
+            const auto merge=[&](Json defaults,const char* scope) {
+                const auto overrides=variables.value(scope,Json::object());
+                if (!overrides.is_object()) throw std::runtime_error("Invalid novel route variables: "+std::string(scope));
+                for (const auto& [key,value]:overrides.items()) {
+                    if (!defaults.contains(key)) throw std::runtime_error("Unknown novel route variable: "+std::string(scope)+"."+key);
+                    cn::setVariable({cn::VariableRef::Scope::Game,key},defaults,defaults,value);
+                }
+                return defaults;
+            };
+            session_.gameVariables=merge(cn::variableDefaults(project_.data),"game");
+            session_.sceneVariables[options.scene]=merge(cn::variableDefaults(project_.readScene(options.scene)),"scene");
+            novelProfile_=merge(novelProfile_,"profile");
+            saveFile_.clear();
+            persistNovelProgress_=persistNovelProfile_=false;
+        }
         if (!options.preview.empty() && fs::is_regular_file(options.preview/"ui-sources.json")) {
             const auto snapshots=cn::readJson(options.preview/"ui-sources.json");
             for (const auto& [id,source] : snapshots.items()) {
@@ -1143,6 +1304,22 @@ public:
         }
         for (const auto& input : options.input) {
             if (input=="advance") nextLine();
+            else if (input=="advance-line") {
+                if (!textNovel_ || textNovel_->frame().wait!=cn::NovelFrame::Wait::Line)
+                    throw std::runtime_error("Novel route expected a line before advancing");
+                nextLine(true);
+            } else if (input.starts_with("choose-id:")) {
+                if (!textNovel_) throw std::runtime_error("Novel route expected a choice");
+                const auto& ids=textNovel_->frame().choiceIds;
+                const auto choice=std::ranges::find(ids,input.substr(10));
+                if (choice==ids.end() || !choose(static_cast<std::size_t>(choice-ids.begin())))
+                    throw std::runtime_error("Unavailable novel choice ID: "+input.substr(10));
+            } else if (input.starts_with("answer:") || input=="cancel-answer") {
+                if (!textNovel_ || textNovel_->frame().wait!=cn::NovelFrame::Wait::Input)
+                    throw std::runtime_error("Novel route expected a text answer");
+                if (input.starts_with("answer:") && input.size()>4103) throw std::runtime_error("Novel route answer is too long");
+                submitNovelInput(input=="cancel-answer"?std::nullopt:std::optional{input.substr(7)});
+            }
             else if (input.starts_with("interact:")) {
                 if (!interact(input.substr(9))) throw std::runtime_error("Object unavailable or out of reach: " + input.substr(9));
             } else if (input.starts_with("move:")) replayMovement(movementOffset(input.substr(5)));
@@ -1150,6 +1327,14 @@ public:
                 const auto option=std::stoi(input.substr(7));
                 if (option<1 || !choose(static_cast<std::size_t>(option-1)))
                     throw std::runtime_error("Unavailable dialogue choice: " + input);
+            } else if (input.starts_with("text:")) {
+                if (!textNovel_ || textNovel_->frame().wait!=cn::NovelFrame::Wait::Input || !drawUi())
+                    throw std::runtime_error("No active text input");
+                restoreWorldPresentation();
+                SDL_Event event{};
+                event.type=SDL_EVENT_TEXT_INPUT;
+                event.text.text=input.c_str()+5;
+                handle(event);
             } else if (input.starts_with("key:")) {
                 const auto scancode=SDL_GetScancodeFromName(input.c_str()+4);
                 if (scancode==SDL_SCANCODE_UNKNOWN) throw std::runtime_error("Unknown key: "+input.substr(4));
@@ -1175,9 +1360,20 @@ public:
             else if (input.starts_with("debug:") && debugEnabled_) debugCommand(input.substr(6));
             else throw std::runtime_error("Unknown input: " + input);
         }
+        if (!options.novelRoute.is_null()) {
+            const auto& route=options.novelRoute;
+            if (route.contains("expectScene") && route.at("expectScene")!=level_.id)
+                throw std::runtime_error("Novel route reached unexpected scene: "+level_.id);
+            if (route.contains("expectLine")) {
+                const auto expected=route.at("expectLine").get<std::string>();
+                if (!textNovel_ || textNovel_->frame().textKey!=expected)
+                    throw std::runtime_error("Novel route did not reach line ID: "+expected);
+            }
+        }
     }
 
     int run(const InputArgs& opts) {
+        if (startupAborted_) return 0;
         auto last = SDL_GetTicks();
         std::error_code manifestError;
         auto audioSettingsFile=project_.manifest;
@@ -1312,19 +1508,55 @@ public:
                                  {"playing", playback.state == AudioSystem::State::Playing}, {"loops", playback.loops}};
                 }
                 const auto* story=textNovel_?&textNovel_->frame():nullptr;
+                auto hiddenChoices=Json::array();
+                if (story && story->wait==cn::NovelFrame::Wait::Choice) {
+                    const auto& code=activeNovel()->program->instructions;
+                    const auto menu=std::ranges::find_if(code,[story](const auto& instruction) {
+                        return instruction.kind==cn::NovelInstruction::Kind::Menu && instruction.line==story->line;
+                    });
+                    if (menu!=code.end()) for (const auto& option:menu->options)
+                        if (std::ranges::find(story->choiceIds,option.id)==story->choiceIds.end())
+                            hiddenChoices.push_back({{"id",option.id},{"line",option.line}});
+                }
                 auto canvases=Json::array();
                 for (const auto& entry:openCanvases_) canvases.push_back(entry.id);
                 const auto viewport=level_.worldViewport();
+                const auto dialogue=ui_?ui_->bounds("dialogue","novel"):std::nullopt;
+                auto placedActors=Json::array();
+                if (story)
+                    for (const auto& actor:story->placedActors)
+                        placedActors.push_back({{"id",actor.id},{"image",actor.image},{"x",actor.position.x},{"y",actor.position.y},{"layer",actor.position.layer}});
                 cn::writeJson(opts.stateFile,{{"audioSources",audio},{"scene",level_.id},{"novel",novel_},{"frame",frame},
-                    {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
+                    {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},
+                    {"playerFacing",{level_.facing.x,level_.facing.y}},{"camera",{level_.width,level_.height}},
                     {"worldViewport",{viewport.x,viewport.y,viewport.w,viewport.h}},
                     {"novelBlock",block_},{"novelLine",line_},
-                    {"novelText",story?translateNovel(story->text):std::string{}},
+                    {"novelText",story?novelText(story->text,story->textKey):std::string{}},
+                    {"novelPageOffset",novelPageOffset_},
+                    {"novelRevealing",novelReveal_.active()},
+                    {"novelRevealOffset",novelReveal_.graphemes.empty()?0:novelReveal_.start+novelReveal_.graphemes[novelReveal_.shown]},
+                    {"novelPageCount",novelReading_.pages.size()>1?novelReading_.pages.size()-1:std::size_t{1}},
+                    {"novelDialogueHeight",dialogue?dialogue->h:0.f},
                     {"novelChoices",story?translatedChoices(*story):std::vector<std::string>{}},
+                    {"novelChoiceIds",story?story->choiceIds:std::vector<std::string>{}},
+                    {"novelChoiceEnabled",story?story->choiceEnabled:std::vector<bool>{}},
+                    {"novelChoiceReasons",story?story->choiceReasons:std::vector<std::string>{}},
+                    {"novelHiddenChoices",std::move(hiddenChoices)},
+                    {"novelChoiceTime",novelChoiceTime_},
+                    {"novelVariableWrites",textNovel_?Json(textNovel_->variableWrites()):Json::object()},
+                    {"novelSource",story?activeNovel()->program->file.lexically_relative(project_.root()).generic_string():std::string{}},
+                    {"novelInput",story && story->wait==cn::NovelFrame::Wait::Input},
+                    {"novelInputDraft",story?story->inputDraft:std::string{}},
+                    {"novelMusic",story && story->music?Json(*story->music):Json(nullptr)},
+                    {"novelProfile",novelProfile_},
                     {"novelBackground",story?story->background:std::string{}},{"novelSprites",story?Json(story->sprites):Json::array()},
+                    {"novelPreviousBackground",novelBackgroundMix_.previous},
+                    {"novelPlacedActors",std::move(placedActors)},
                     {"novelSpriteLift",{spriteLift(0),spriteLift(1),spriteLift(2)}},
                     {"menu",menu_==Menu::Save?"save":menu_==Menu::Load?"load":menu_==Menu::Settings?"settings":
-                            menu_==Menu::History?"history":""},
+                            menu_==Menu::History?"history":menu_==Menu::Endings?"endings":menu_==Menu::Routes?"routes":""},
+                    {"novelEndingsSeen",seenEndings_},{"novelCompletedRuns",endingRuns_.size()},
+                    {"novelRoutes",novelRoutes_},
                     {"novelPlayback",playback_==Playback::Auto?"auto":playback_==Playback::Skip?"skip":""},
                     {"novelCanSkip",canSkipLine_},{"novelCanRollback",!novelRollback_.empty()},{"novelHistory",historyData()},
                     {"menuNotice",menuNotice_},{"textSize",textSize_},{"masterVolume",masterVolume_},
@@ -1369,7 +1601,7 @@ public:
                 profileFrames.push_back(sample);
                 if (cn::ProfileTimer::Clock::now()>=profileEnd) {
                     saveProfile();
-                    if (!opts.profileOutput.empty()) break;
+                    if (!opts.profileOutput.empty() && !opts.frames) break;
                 }
             }
             if (lastFrame) break;
@@ -1386,6 +1618,8 @@ private:
     Project project_;
     Commands commands_;
     UiSetup setupUi_;
+    fs::path diagnosticsOutput_;
+    Json diagnostics_=Json::array();
     cn::SteamAchievements steam_;
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window_;
     std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> previewSurface_{nullptr,SDL_DestroySurface};
@@ -1393,6 +1627,7 @@ private:
     ScanlineCache scanlines_;
     std::unique_ptr<TTF_Font, decltype(&TTF_CloseFont)> font_, heading_;
     std::string language_,defaultLanguage_;
+    cn::NovelTextStyles novelStyles_;
     cn::UiSources uiOverrides_,novelSources_;
     cn::ScriptSources scriptSources_;
     std::unique_ptr<cn::ResponsiveUi> ui_;
@@ -1402,24 +1637,77 @@ private:
     AudioSystem audio_;
     SceneInstance level_;
     std::optional<SceneInstance> background_;
-    fs::path saveFile_,pauseLayout_,saveLayout_,settingsLayout_,historyLayout_,profile_;
+    fs::path saveFile_,pauseLayout_,saveLayout_,settingsLayout_,historyLayout_,endingsLayout_,profile_;
+    const fs::path emptyMenuPath_;
     std::string gameId_;
-    enum class Menu { None, Save, Load, Settings, History };
+    enum class Menu { None, Save, Load, Settings, History, Endings, Routes };
     Menu menu_=Menu::None;
     int overwriteSlot_=0,textSize_=100,masterVolume_=100;
     std::string menuNotice_;
     std::vector<cn::UiListRow> saveSlots_;
     cn::MapRenderer pictures_;
     Json strings_=Json::object();
+    Json novelProfile_=Json::object();
     Json novelLines_=Json::array();
     std::optional<cn::NovelSession> textNovel_;
+    std::map<std::string,std::string,std::less<>> endingTitles_;
+    std::map<std::string,std::set<std::string,std::less<>>,std::less<>> endingRuns_;
+    std::set<std::string,std::less<>> seenEndings_;
+    std::string novelRunId_=novelRunId();
+    struct NovelRouteStart {
+        std::string file, menu, choice, caption;
+        int line;
+    };
+    std::optional<NovelRouteStart> novelRouteStart_;
+    Json novelRoutes_=Json::object();
+    bool focusNovelInput_=false,novelMusicActive_=false;
+    fs::path sceneMusic_;
+    cn::AudioLoop sceneMusicLoop_;
     struct NovelRollbackPoint {
         cn::NovelSession session;
         Json game, scene;
         std::size_t historySize;
         std::array<float,3> hops;
+        std::size_t pageOffset;
+        float choiceTime;
+        std::optional<NovelRouteStart> route;
     };
     std::deque<NovelRollbackPoint> novelRollback_;
+    struct NovelReadingLayout {
+        int width=0, height=0, textSize=0;
+        float density=0.f;
+        cn::NovelText text;
+        std::vector<std::size_t> pages;
+    } novelReading_;
+    std::size_t novelPageOffset_=0;
+    struct NovelReveal {
+        cn::NovelDelivery delivery;
+        std::vector<std::size_t> graphemes;
+        std::size_t start=0, finish=0, shown=0, voiced=0;
+        float progress=0.f;
+        bool complete=true;
+
+        bool typing() const { return !complete && graphemes.size()>1 && shown+1<graphemes.size(); }
+        bool animating() const {
+            return !complete && delivery.effect!=cn::NovelDelivery::Effect::Type && graphemes.size()>1;
+        }
+        bool active() const { return typing() || animating(); }
+    } novelReveal_;
+    bool novelInstantText_=false;
+    std::string novelVoiceFile_;
+    float novelTitleTime_=0.f;
+    float novelChoiceTime_=0.f;
+    struct NovelBackgroundMix {
+        std::string previous;
+        cn::NovelTransition transition;
+        float elapsed=0.f;
+    } novelBackgroundMix_;
+    struct NovelActorAnimation {
+        cn::NovelActorFade fade;
+        float remaining;
+    };
+    std::map<std::string,NovelActorAnimation,std::less<>> novelActorFades_;
+    std::map<std::string,float,std::less<>> novelPlacedHops_;
     enum class NovelPresentation { Advance, Still, Restore };
     enum class Playback { Manual, Auto, Skip };
     Playback playback_=Playback::Manual;
@@ -1427,7 +1715,7 @@ private:
     std::vector<cn::UiNovelHistoryEntry> history_,historyView_;
     std::set<std::string> readNovelLines_;
     std::string readLineKey_;
-    bool canSkipLine_=false,persistNovelProgress_=true;
+    bool canSkipLine_=false,persistNovelProgress_=true,persistNovelProfile_=true;
     static constexpr float hopDuration=0.46f;
     std::array<float,3> novelHops_{};
     struct GameplayInstance {
@@ -1441,6 +1729,13 @@ private:
     double worldTime_=0.;
     std::optional<std::uint32_t> simulationSeed_;
     PlayerInput playerInput_;
+    struct PlayerApproach {
+        std::string owner;
+        std::vector<SDL_FPoint> points;
+        std::size_t next=0;
+    };
+    std::optional<PlayerApproach> approach_;
+    std::map<std::string,std::string_view,std::less<>> approachResults_;
     std::string grabbedProp_;
     bool debugEnabled_=false,debugOpen_=false,debugMapGeometry_=false;
     std::string debugInput_,debugResult_;
@@ -1484,6 +1779,7 @@ private:
     int sceneOpenDepth_=0;
     std::uint64_t sceneGeneration_=0;
     bool quit_ = false;
+    bool startupAborted_ = false;
 
     bool paused_ = false,pauseMenuOpen_=false;
     std::optional<PreviewHost> previewHost_;
@@ -1491,6 +1787,7 @@ private:
     void setPaused(bool paused) {
         if (paused_ == paused) return;
         paused_ = paused;
+        if (paused) resetGameplayInput();
         audio_.setPaused(AudioSystem::PauseReason::Studio, paused);
         if (paused) {
             if (previewHost_) previewHost_->clearKeys();
@@ -1513,6 +1810,7 @@ private:
         layout.order=std::numeric_limits<int>::max()-1;
         ui().open("pause",layout);
         pauseMenuOpen_=true;
+        resetGameplayInput();
         audio_.setPaused(AudioSystem::PauseReason::GameMenu, true);
         if (previewHost_) previewHost_->clearKeys();
         hover_.clear();
@@ -1532,7 +1830,8 @@ private:
 
     bool canSaveGame() const {
         return level_.map() || (level_.saveNovel && textNovel_ &&
-            (textNovel_->frame().wait==cn::NovelFrame::Wait::Line || textNovel_->frame().wait==cn::NovelFrame::Wait::Choice));
+            (textNovel_->frame().wait==cn::NovelFrame::Wait::Line || textNovel_->frame().wait==cn::NovelFrame::Wait::Choice ||
+             textNovel_->frame().wait==cn::NovelFrame::Wait::Input));
     }
 
     fs::path slotFile(int slot) const {
@@ -1593,9 +1892,48 @@ private:
     }
 
     void showMenu(Menu menu) {
-        const auto& path=menu==Menu::History?historyLayout_:menu==Menu::Settings?settingsLayout_:saveLayout_;
-        if (path.empty() || (menu==Menu::Save && !canSaveGame())) return;
-        auto layout=menuLayout(path);
+        const auto& path=menu==Menu::Routes?emptyMenuPath_:menu==Menu::Endings?endingsLayout_:menu==Menu::History?historyLayout_:
+            menu==Menu::Settings?settingsLayout_:saveLayout_;
+        if ((menu==Menu::Endings && endingTitles_.empty()) ||
+            (menu==Menu::Routes && !project_.data.value("trackNovelRoutes",false)) ||
+            (path.empty() && menu!=Menu::Endings && menu!=Menu::Routes) || (menu==Menu::Save && !canSaveGame())) return;
+        auto layout=path.empty()?cn::uiDocument(project_.root()/"novel-endings.ui",R"Rml(
+<rml version="2" role="rpg" input="modal" focus="endings-back">
+<head><title>Endings</title><style>
+body { width: 100%; height: 100%; margin: 0; display: flex; align-items: center; justify-content: center;
+       background-color: #121b25dd; color: #fff4e8; font-size: 16dp; }
+.panel { display: block; width: 82%; max-width: 580dp; padding: 16dp 20dp; box-sizing: border-box;
+         border: 1dp #526879; background-color: #172331; }
+h1 { display: block; font-size: 24dp; margin: 0 0 8dp; }
+.panel p { display: block; margin: 4dp 0; white-space: normal; word-break: break-word; }
+.endings { display: block; max-height: 46vh; overflow-y: auto; margin: 8dp 0; border: 1dp transparent; tab-index: auto; }
+.endings:focus { border-color: #a9ddd8; }
+.endings scrollbarvertical { width: 10dp; }
+.endings scrollbarvertical slidertrack { background-color: #121b25; }
+.endings scrollbarvertical sliderbar { width: 10dp; min-height: 16dp; background-color: #526879; }
+.endings scrollbarvertical sliderbar:hover, .endings scrollbarvertical sliderbar:active { background-color: #a9ddd8; }
+.entry { display: block; padding: 4dp 8dp; margin-bottom: 4dp; background-color: #223b55; }
+.locked { color: #acb6bd; }
+button { display: block; padding: 5dp 10dp; color: #fff4e8; background-color: #304d5b; tab-index: auto; }
+button:hover, button:focus { background-color: #487483; }
+@media (max-height: 340dp) {
+  .panel { padding: 9dp 12dp; }
+  h1 { font-size: 20dp; margin-bottom: 4dp; }
+}
+</style></head>
+<body data-model="ui"><div class="panel">
+  <h1 data-if="!novel_route_map" data-loc="Endings">Endings</h1>
+  <h1 data-if="novel_route_map" data-loc="Routes">Routes</h1>
+  <p data-if="!novel_route_map">{{ novel_endings_seen }} / {{ novel_endings_total }} · <span data-loc="Completed playthroughs">Completed playthroughs</span> {{ novel_completed_runs }}</p>
+  <p data-if="novel_route_map &amp;&amp; rows.size == 0" data-loc="No explored routes yet">No explored routes yet</p>
+  <div class="endings" data-keyboard-scroll="true" data-if="rows.size > 0">
+    <div class="entry" data-for="row : rows" data-class-locked="row.disabled">
+      <p>{{ row.title }}</p>
+      <p data-if="novel_route_map">{{ row.text }} → {{ row.action }}</p>
+    </div>
+  </div>
+  <button id="endings-back" data-action="menu.back" data-loc="Back">Back</button>
+</div></body></rml>)Rml",cn::UiRole::Rpg):menuLayout(path);
         layout.order=std::numeric_limits<int>::max();
         closeMenu();
         ui().open("game-menu",layout);
@@ -1603,8 +1941,12 @@ private:
         audio_.setPaused(AudioSystem::PauseReason::GameMenu,true);
         if (menu==Menu::Save || menu==Menu::Load) refreshSlots();
         if (menu==Menu::History) {
-            for (auto line=history_.rbegin();line!=history_.rend();++line)
-                historyView_.push_back({translate(line->choice?"Choice":line->speaker),translate(line->text),line->choice});
+            for (auto line=history_.rbegin();line!=history_.rend();++line) {
+                auto text=historyText(*line);
+                cn::UiNovelHistoryEntry reply{translate(line->choice?"Choice":line->speaker),std::move(text.plain),line->choice};
+                reply.rml=std::move(text.rml);
+                historyView_.push_back(std::move(reply));
+            }
         } else if (profile_.empty()) menuNotice_=translate("Profile storage is unavailable");
     }
 
@@ -1615,6 +1957,7 @@ private:
             const auto settings=cn::readJson(profile_/"settings.json");
             const auto size=std::clamp(settings.value("textSize",100),100,150);
             const auto volume=std::clamp(settings.value("masterVolume",100),0,100);
+            novelInstantText_=settings.value("instantNovelText",false);
             textSize_=size;
             masterVolume_=volume;
             audio_.setMasterGain(float(volume)/100.f);
@@ -1650,7 +1993,13 @@ private:
     std::string saveCaption() const {
         if (level_.saveNovel && textNovel_) {
             const auto& frame=textNovel_->frame();
-            return frame.wait==cn::NovelFrame::Wait::Choice?translate("Open choice"):translateNovel(frame.text);
+            if (frame.wait==cn::NovelFrame::Wait::Choice) return translate("Open choice");
+            if (novelPageOffset_>0) {
+                const auto end=std::ranges::upper_bound(novelReading_.pages,novelPageOffset_);
+                if (end!=novelReading_.pages.end())
+                    return novelReading_.text.plain.substr(novelPageOffset_,*end-novelPageOffset_);
+            }
+            return novelText(frame.text,frame.textKey);
         }
         return translateKey("scene."+level_.id+".name",level_.name);
     }
@@ -1681,6 +2030,8 @@ private:
     bool runMenuAction(std::string_view command) {
         if (command=="settings.open") showMenu(Menu::Settings);
         else if (command=="novel.history") showMenu(Menu::History);
+        else if (command=="novel.endings") showMenu(Menu::Endings);
+        else if (command=="novel.routes") showMenu(Menu::Routes);
         else if (command=="saves.open save") showMenu(Menu::Save);
         else if (command=="saves.open load") showMenu(Menu::Load);
         else if (command=="menu.back") closeMenu();
@@ -1696,15 +2047,19 @@ private:
         } else if (command.starts_with("settings.")) {
             if (menu_!=Menu::Settings || profile_.empty()) return true;
             int size=textSize_,volume=masterVolume_;
+            bool instant=novelInstantText_;
             if (command=="settings.text_smaller") size=std::max(100,size-25);
             else if (command=="settings.text_larger") size=std::min(150,size+25);
             else if (command=="settings.volume_lower") volume=std::max(0,volume-10);
             else if (command=="settings.volume_raise") volume=std::min(100,volume+10);
+            else if (command=="settings.toggle_novel_text") instant=!instant;
             else return false;
             try {
-                cn::writeJson(profile_/"settings.json",{{"textSize",size},{"masterVolume",volume}});
+                cn::writeJson(profile_/"settings.json",{{"textSize",size},{"masterVolume",volume},{"instantNovelText",instant}});
                 textSize_=size;
                 masterVolume_=volume;
+                novelInstantText_=instant;
+                if (instant) finishNovelReveal();
                 audio_.setMasterGain(float(volume)/100.f);
                 menuNotice_.clear();
             } catch (const std::exception& error) {
@@ -1715,7 +2070,22 @@ private:
         return true;
     }
 
-    std::vector<GameplayInstance> loadGameplay(const SceneInstance& level) const {
+    void reportScriptIssue(std::string_view code,std::string_view scene,std::string_view object,
+                           std::string_view asset,std::string_view message,std::string_view event={}) {
+        if (diagnosticsOutput_.empty() || diagnostics_.size()>=128) return;
+        Json issue={{"code",code},{"severity","error"},{"scene",scene},{"object",object},
+                    {"path",asset},{"message",message}};
+        if (const auto line=cn::LuaVm::sourceLine(message);line>0) issue["line"]=line;
+        if (!event.empty()) issue["event"]=event;
+        diagnostics_.push_back(std::move(issue));
+        try {
+            cn::writeText(diagnosticsOutput_,diagnostics_.dump(2,' ',false,Json::error_handler_t::replace)+'\n');
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot write Player diagnostics: %s",error.what());
+        }
+    }
+
+    std::vector<GameplayInstance> loadGameplay(const SceneInstance& level) {
         std::vector<GameplayInstance> gameplay;
         for (const auto& [object,asset] : level.gameplayScripts) {
             try {
@@ -1724,6 +2094,7 @@ private:
                 gameplay.push_back({object,asset,std::make_unique<LuaGameplay>(
                     path,draft==scriptSources_.end()?nullptr:&draft->second)});
             } catch (const std::exception& error) {
+                reportScriptIssue("script.invalid",level.id,object,asset,error.what());
                 throw std::runtime_error(object+" ("+asset+"): "+error.what());
             }
         }
@@ -1843,10 +2214,11 @@ private:
 
     bool runGameplay(GameplayInstance& instance,LuaGameplay::Callback callback,
                      std::string_view event={},float dt=0.f,const Json& payload=nullptr,
-                     std::string_view source={}) {
+                     std::string_view source={},bool* handled=nullptr) {
         if (!instance.script || !instance.script->has(callback)) return false;
         std::optional<PreparedScene> next;
         try {
+            std::vector<cn::PlayerCommand> commands;
             auto& local=session_.sceneVariables.at(level_.id);
             cn::MapPropEdit world(project_,level_.map()?&*level_.map():nullptr,level_.objectIds,level_.player,level_.combat());
             const auto changes=instance.script->run(callback,session_.gameVariables,local,{
@@ -1860,12 +2232,29 @@ private:
                 .inventory=&session_.containers,.clock=&session_.clock,.timers=&instance.timers,.crafting=&session_.crafting,.quests=&session_.quests,
                 .eventsAvailable=true,.audioSource=[this](std::string_view id) { return level_.audioSources.contains(std::string(id)); },
                 .entityQuery=[this,&world](std::string_view selector,bool tag) { return queryEntities(level_,selector,tag,&world,level_.combat()); },
-                .animation=[this](std::string_view id,std::string_view clip) { return hasAnimation(level_,id,clip); }
+                .animation=[this](std::string_view id,std::string_view clip) { return hasAnimation(level_,id,clip); },
+                .input=[this](std::string_view name) { return playerInput_.state(name); },
+                .route=[this](SDL_FPoint point) { return playerRouteLength(point); },
+                .movement=[this,&instance]() -> std::string_view {
+                    if (approach_ && approach_->owner==instance.object) return "moving";
+                    const auto result=approachResults_.find(instance.object);
+                    return result==approachResults_.end()?"idle":result->second;
+                },
+                .playerCommand=[this,&commands](cn::PlayerCommand command) {
+                    if (!level_.map() || commands.size()>=4) return false;
+                    if (command.kind==cn::PlayerCommand::Kind::Move && (approach_ ||
+                        std::ranges::any_of(commands,[](const auto& queued) {
+                            return queued.kind==cn::PlayerCommand::Kind::Move;
+                        }))) return false;
+                    commands.push_back(command);
+                    return true;
+                },
+                .settings=scriptSettings(level_,instance.object)
             });
             const bool worldChanged=world.changed();
             const bool variablesChanged=!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty();
             if (!changes.loadScene.empty()) {
-                if (changes.slot || changes.entityState || !changes.animations.empty())
+                if (changes.slot || changes.entityState || !changes.animations.empty() || !commands.empty())
                     throw std::runtime_error("A Lua callback cannot combine a scene transition with a slot, state or animation change");
                 auto state=sceneState();
                 applyScriptVariables(changes,state.game,state.variables.at(level_.id));
@@ -1911,11 +2300,14 @@ private:
                 if (variablesChanged || worldChanged || changes.entityState) syncWorld();
                 for (const auto& [id,clip]:changes.animations) playAnimation(level_,id,clip);
                 for (const auto& edit:changes.audio) applyAudioEdit(edit);
+                for (const auto command:commands) applyPlayerCommand(instance.object,command);
                 if (changes.slot && runSlotRequest(*changes.slot)) return true;
                 if ((variablesChanged || worldChanged || changes.scriptState || changes.entityState || changes.inventory || changes.clock) &&
                     callback!=LuaGameplay::Callback::FixedUpdate && source.empty()) checkpoint();
             }
+            if (handled) *handled=changes.handled;
         } catch (const std::exception& error) {
+            reportScriptIssue("script.runtime",level_.id,instance.object,instance.asset,error.what(),event);
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"%s (%s): %s",instance.object.c_str(),instance.asset.c_str(),error.what());
             instance.script.reset();
             return false;
@@ -1969,6 +2361,24 @@ private:
         return false;
     }
 
+    bool hasInputHandler() const {
+        return std::ranges::any_of(gameplay_,[](const auto& entry) {
+            return entry.script && entry.script->has(LuaGameplay::Callback::Input);
+        });
+    }
+
+    bool dispatchInteractionInput() {
+        if (!playerInput_.state("interact")->pressed || novelBlocksGameplay() || !hasInputHandler()) return false;
+        const auto generation=sceneGeneration_;
+        for (auto& entry:gameplay_) {
+            bool handled=false;
+            if (runGameplay(entry,LuaGameplay::Callback::Input,"interact",0.f,nullptr,{},&handled)) return true;
+            if (handled || !worldRunning()) return false;
+        }
+        interact();
+        return sceneGeneration_!=generation;
+    }
+
     void queueNotices(const std::vector<GameplayNotice>& events) {
         for (const auto& event:events) {
             if (notices_.size()>=256) break;
@@ -2001,9 +2411,9 @@ private:
         }
     }
 
-    bool dispatchScriptEvents() {
-        const auto count=std::min<std::size_t>(scriptEvents_.size(),64);
-        for (std::size_t i=0;i<count;++i) {
+    bool dispatchScriptEvents(bool sameStep=false) {
+        const auto count=sameStep?64:std::min<std::size_t>(scriptEvents_.size(),64);
+        for (std::size_t i=0;i<count && !scriptEvents_.empty();++i) {
             const auto [name,payload,scope]=std::move(scriptEvents_.front());
             scriptEvents_.pop_front();
             if (questAction(name,false)) { syncWorld(); checkpoint(); }
@@ -2055,7 +2465,8 @@ private:
                         .entityQuery=[&](std::string_view selector,bool tag) {
                             return queryEntities(next,selector,tag,&world,next.combat());
                         },
-                        .animation=[&](std::string_view id,std::string_view clip) { return hasAnimation(next,id,clip); }
+                        .animation=[&](std::string_view id,std::string_view clip) { return hasAnimation(next,id,clip); },
+                        .settings=scriptSettings(next,entry.object)
                     });
                     if (restoring && !changes.loadScene.empty())
                         throw std::runtime_error("A Lua hook cannot change the scene while restoring a save");
@@ -2088,6 +2499,8 @@ private:
                         next.combat()->obstaclesChanged();
                     if (!changes.loadScene.empty()) return changes.loadScene;
                 } catch (const std::exception& error) {
+                    reportScriptIssue("script.runtime",next.id,entry.object,entry.asset,error.what(),
+                                      callback==Callback::Start?"on_start":"on_load");
                     throw std::runtime_error(entry.object+" ("+entry.asset+"): "+error.what());
                 }
             }
@@ -2196,6 +2609,8 @@ private:
         struct Opening { int& depth; ~Opening() { --depth; } };
         const Opening opening{++sceneOpenDepth_};
         ++sceneGeneration_;
+        resetGameplayInput();
+        approachResults_.clear();
         audio_.unloadScene();
         closeMenu();
         closePauseMenu();
@@ -2223,7 +2638,12 @@ private:
         buildPreview_.reset();
         queueNotices(prepared.notices);
         queueScriptEvents(scriptEvents_,prepared.scriptEvents);
-        if (prepared.music) audio_.transitionMusic(*prepared.music,prepared.musicFade,prepared.musicLoop);
+        closeNovel();
+        if (prepared.music) {
+            sceneMusic_=*prepared.music;
+            sceneMusicLoop_=prepared.musicLoop;
+            audio_.transitionMusic(sceneMusic_,prepared.musicFade,sceneMusicLoop_);
+        }
         worldTime_=0.;
         strikeRequested_=false;
         inventoryOpen_=false;
@@ -2231,7 +2651,6 @@ private:
         background_=std::move(prepared.background);
         worldPress_.reset();
         syncAudio();
-        closeNovel();
         hover_.clear();
         press_.clear();
         block_.clear();
@@ -2360,6 +2779,7 @@ private:
 
     void reloadUi() {
         uiNovel_.clear();
+        novelReading_={};
         if (ui_) { ui_->clear(); ui_->setLanguage(language_); }
         if (ui_ || !openCanvases_.empty()) ui().setVariables(session_.gameVariables,session_.sceneVariables.at(level_.id));
         bool modalBelow=false;
@@ -2576,47 +2996,207 @@ private:
         state.hasSaveMenu=!saveLayout_.empty();
         state.hasSettingsMenu=!settingsLayout_.empty();
         state.hasHistoryMenu=!historyLayout_.empty();
+        state.hasNovelEndings=!endingTitles_.empty();
+        state.hasNovelRoutes=project_.data.value("trackNovelRoutes",false);
+        state.novelRouteMap=menu_==Menu::Routes;
+        if (state.novelRouteMap) {
+            for (const auto& [key,edge]:novelRoutes_.items())
+                state.rows.push_back({key,edge.value("menu",std::string{}),edge.value("caption",std::string{}),{},
+                                      edge.value("target",std::string{})});
+        }
+        if (menu_==Menu::Endings) {
+            state.novelEndingsTotal=static_cast<int>(endingTitles_.size());
+            state.novelCompletedRuns=static_cast<int>(endingRuns_.size());
+            for (const auto& [id,title]:endingTitles_) {
+                const bool unlocked=seenEndings_.contains(id);
+                if (unlocked) ++state.novelEndingsSeen;
+                state.rows.push_back({id,unlocked?translateKey("ending."+id,title):translate("Locked ending"),{},{},{},{},!unlocked,{}});
+            }
+        }
         state.textSize=textSize_;
         state.masterVolume=masterVolume_;
+        state.novelInstantText=novelInstantText_;
+        state.novelChoiceCountdown=static_cast<int>(std::ceil(novelChoiceTime_));
         if (textNovel_) {
             const auto& frame=textNovel_->frame();
             const cn::NovelCast emptyCast;
             const auto& cast=novel->cast?*novel->cast:emptyCast;
             const auto translate=[this](const std::string& text){ return translateNovel(text); };
-            cn::applyNovelFrame(state,project_,frame,novel->mode,translate,cast);
+            cn::applyNovelFrame(state,project_,frame,novel->mode,translate,cast,
+                [this](const auto& source,const auto& id){ return novelMarkup(source,id,novelArguments(source)); });
+            applyNovelBackgroundMix(state);
+            applyNovelActorAnimations(state,cast);
             state.novelLeftLift=spriteLift(0);
             state.novelCenterLift=spriteLift(1);
             state.novelRightLift=spriteLift(2);
             constexpr std::size_t recentMessages=4;
             const auto count=std::min(history_.size(),recentMessages);
             for (auto line=history_.end()-count;line!=history_.end();++line)
-                state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,*line,translate));
+                state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,*line,translate,
+                    [this](const auto& entry){ return historyText(entry); }));
             if (state.novelMessages.empty() && frame.wait==cn::NovelFrame::Wait::Line)
                 state.novelMessages.push_back(cn::novelMessage(project_,cast,*novel->program,
-                    {frame.speaker,frame.text,false,frame.speakerId},translate));
+                    {frame.speaker,frame.text,false,frame.speakerId},translate,
+                    [this,&frame](const auto& entry){ return novelMarkup(entry.text,frame.textKey,novelArguments(entry.text)); }));
         } else if (document) {
             const auto& lines=novelLines_;
             if (line_<int(lines.size())) {
                 const auto& line=lines.at(line_);
                 state.speaker=translateNovel(line.value("speaker",std::string{}));
                 state.text=translateNovel(line.at("text"));
+                state.novelTextRml=cn::formatNovelLiteral(state.text).rml;
                 const auto portrait=line.value("portrait",std::string{});
                 if (!portrait.empty()) state.portrait=project_.asset(portrait).generic_string();
                 state.canContinue=true;
             } else {
                 const auto options=choices(*novel);
-                for (std::size_t i=0;i<options.size();++i)
-                    state.choices.push_back({int(i),translateNovel(options[i]->at("text"))});
+                for (std::size_t i=0;i<options.size();++i) {
+                    auto text=cn::formatNovelLiteral(translateNovel(options[i]->at("text")));
+                    state.choices.push_back({int(i),std::move(text.plain),std::move(text.rml)});
+                }
                 state.canContinue=options.empty();
             }
         }
-        ui_->setState(state);
         int width=0,height=0;
         SDL_GetRenderOutputSize(renderer_.get(),&width,&height);
         if (width<=0 || height<=0) return false;
         SDL_SetRenderLogicalPresentation(renderer_.get(),0,0,SDL_LOGICAL_PRESENTATION_DISABLED);
-        ui_->render(width,height,window_?SDL_GetWindowDisplayScale(window_.get()):1.f,profile);
+        const auto density=window_?SDL_GetWindowDisplayScale(window_.get()):1.f;
+        if (textNovel_ && textNovel_->frame().wait==cn::NovelFrame::Wait::Line && !state.novelRadio && !state.novelTitleCard)
+            applyNovelPage(state,width,height,density);
+        ui_->setState(state);
+        ui_->render(width,height,density,profile);
+        for (const auto& issue:ui_->takeDiagnostics()) SDL_LogWarn(SDL_LOG_CATEGORY_RENDER,"%s",issue.c_str());
+        if (focusNovelInput_ && menu_==Menu::None && !pauseMenuOpen_) {
+            ui_->focusNovelInput();
+            focusNovelInput_=false;
+        }
         return true;
+    }
+
+    void applyNovelPage(cn::UiState& state,int width,int height,float density) {
+        auto& reading=novelReading_;
+        if (reading.width!=width || reading.height!=height || reading.density!=density || reading.textSize!=textSize_ ||
+            reading.text.plain!=state.text || reading.text.rml!=state.novelTextRml) {
+            const auto& frame=textNovel_->frame();
+            auto text=novelMarkup(frame.text,frame.textKey,novelArguments(frame.text));
+            ui_->setState(state);
+            auto pages=ui_->novelPageBoundaries(text,width,height,density);
+            reading={width,height,textSize_,density,std::move(text),std::move(pages)};
+        }
+        std::size_t start=0,finish=reading.text.plain.size();
+        if (reading.pages.size()>2) {
+            const auto first=std::ranges::upper_bound(reading.pages,novelPageOffset_);
+            const auto end=std::min(first,reading.pages.end()-1);
+            start=*(end-1);
+            finish=*end;
+            auto page=reading.text.slice(start,finish);
+            state.text=std::move(page.plain);
+            state.novelTextRml=std::move(page.rml);
+        }
+        auto& reveal=novelReveal_;
+        if (!reveal.complete && (reveal.graphemes.empty() || start!=reveal.start || finish!=reveal.finish)) {
+            const auto prior=reveal.graphemes.empty()?start:reveal.start+reveal.graphemes[reveal.shown];
+            const auto fraction=reveal.progress-std::floor(reveal.progress);
+            reveal.start=start;
+            reveal.finish=finish;
+            reveal.graphemes=cn::novelTextBoundaries(reading.text,start,finish);
+            const auto pageOffset=std::clamp(prior,start,finish)-start;
+            reveal.shown=static_cast<std::size_t>(std::ranges::upper_bound(reveal.graphemes,pageOffset)-reveal.graphemes.begin()-1);
+            reveal.progress=float(reveal.shown)+fraction;
+        }
+        if (reveal.active()) {
+            const auto visible=start+reveal.graphemes[reveal.shown];
+            auto settled=reveal.shown;
+            if (reveal.animating()) {
+                const auto settledProgress=std::max(0.f,reveal.progress-reveal.delivery.duration*reveal.delivery.cps);
+                settled=std::min(settled,static_cast<std::size_t>(settledProgress));
+            }
+            auto output=reading.text.slice(start,start+reveal.graphemes[settled]).rml;
+            for (auto index=settled;index<reveal.shown;++index) {
+                const auto age=(reveal.progress-float(index+1))/(reveal.delivery.duration*reveal.delivery.cps);
+                const auto phase=std::clamp(age,0.f,1.f);
+                const bool bounce=reveal.delivery.effect==cn::NovelDelivery::Effect::Bounce;
+                const auto offset=phase<.66f?
+                    -reveal.delivery.height*(1.f-std::pow(phase/.66f,2.f)):
+                    -reveal.delivery.height*.22f*std::sin((phase-.66f)*3.14159265f/.34f);
+                const auto style=bounce?"display:inline-block;transform:translateY("+std::to_string(offset)+"dp)":
+                    "opacity:"+std::to_string(phase);
+                output+="<span style=\""+style+"\">"+
+                    reading.text.slice(start+reveal.graphemes[index],start+reveal.graphemes[index+1],
+                                       (1.f-phase)*reveal.delivery.accentFlash).rml+"</span>";
+            }
+            state.novelTextRml=std::move(output);
+            if (visible<finish) state.novelTextRml+="<span style=\"visibility:hidden\">"+
+                reading.text.slice(visible,finish).rml+"</span>";
+            if (!state.novelMessages.empty()) state.novelMessages.back().rml=state.novelTextRml;
+        }
+    }
+
+    void finishNovelReveal() {
+        novelReveal_.complete=true;
+        audio_.stopNovelTyping();
+    }
+
+    void updateNovelReveal(float elapsed) {
+        auto& reveal=novelReveal_;
+        if (!reveal.active()) return;
+        reveal.progress+=elapsed*reveal.delivery.cps;
+        const auto next=static_cast<std::size_t>(std::min(reveal.progress,float(reveal.graphemes.size()-1)));
+        bool sound=false;
+        if (!reveal.delivery.sound.empty() && novelVoiceFile_.empty()) {
+            const std::string_view text(novelReading_.text.plain);
+            for (auto index=reveal.shown;index<next;++index) {
+                if (!cn::novelGraphemeHasSpeechSound(text.substr(reveal.start+reveal.graphemes[index],
+                    reveal.graphemes[index+1]-reveal.graphemes[index]))) continue;
+                sound=(++reveal.voiced%static_cast<std::size_t>(reveal.delivery.soundEvery)==0) || sound;
+            }
+        }
+        reveal.shown=next;
+        const auto settling=reveal.delivery.effect==cn::NovelDelivery::Effect::Type?0.f:reveal.delivery.duration*reveal.delivery.cps;
+        if (reveal.progress>=float(reveal.graphemes.size()-1)+settling) reveal.complete=true;
+        if (sound) {
+            const auto variation=static_cast<std::uint32_t>(reveal.voiced)*2654435761u;
+            const auto signedRatio=2.f*float(variation>>16)/65535.f-1.f;
+            audio_.playNovelTyping(project_.asset(reveal.delivery.sound),reveal.delivery.soundGain,
+                                   1.f+signedRatio*reveal.delivery.pitchVariation);
+        }
+    }
+
+    bool lastNovelPage() const {
+        const auto& pages=novelReading_.pages;
+        return pages.size()<3 || novelPageOffset_>=pages[pages.size()-2];
+    }
+
+    void applyNovelBackgroundMix(cn::UiState& state) const {
+        const auto& mix=novelBackgroundMix_;
+        if (mix.transition.mode==cn::NovelTransition::Mode::Cut) return;
+        const auto progress=std::clamp(mix.elapsed/mix.transition.seconds,0.f,1.f);
+        state.novelPreviousBackground=cn::novelImage(project_,mix.previous);
+        if (mix.transition.mode==cn::NovelTransition::Mode::Crossfade) {
+            state.novelPreviousBackgroundOpacity=1.f-progress;
+        } else {
+            state.novelPreviousBackgroundOpacity=progress<.5f?1.f:0.f;
+            state.novelBackgroundShade=1.f-std::abs(2.f*progress-1.f);
+        }
+    }
+
+    void applyNovelActorAnimations(cn::UiState& state,const cn::NovelCast& cast) const {
+        for (auto& actor:state.novelActors) {
+            if (const auto fade=novelActorFades_.find(actor.id);fade!=novelActorFades_.end() && fade->second.fade.entering)
+                actor.opacity=1.f-fade->second.remaining/fade->second.fade.seconds;
+            if (const auto hop=novelPlacedHops_.find(actor.id);hop!=novelPlacedHops_.end()) {
+                const auto phase=hop->second/hopDuration;
+                actor.lift=132.f*phase*(1.f-phase);
+            }
+        }
+        for (const auto& [id,fade]:novelActorFades_) {
+            if (fade.fade.entering) continue;
+            auto actor=cn::novelActor(project_,fade.fade.actor,cast);
+            actor.opacity=fade.remaining/fade.fade.seconds;
+            state.novelActors.push_back(std::move(actor));
+        }
+        if (!novelActorFades_.empty()) std::ranges::stable_sort(state.novelActors,{},&cn::UiNovelActor::layer);
     }
 
     bool runUiActions() {
@@ -2628,6 +3208,7 @@ private:
                     if (language=="en" || !cn::uiTranslations(project_.root(),language).empty()) {
                         const auto strings=cn::uiTranslations(project_.root(),language,defaultLanguage_);
                         language_=language;
+                        if (!novelRevealEnabled()) finishNovelReveal();
                         strings_=strings;
                         const bool restorePause=pauseMenuOpen_;
                         const auto restoreMenu=menu_;
@@ -2658,6 +3239,10 @@ private:
             } else if (command=="novel.auto") toggleNovelPlayback(Playback::Auto);
             else if (command=="novel.skip") toggleNovelPlayback(Playback::Skip);
             else if (command=="novel.rollback") rollbackNovel();
+            else if (command.starts_with("novel.edit ")) {
+                if (textNovel_ && menu_==Menu::None && !pauseMenuOpen_) textNovel_->editInput(command.substr(11));
+            } else if (command.starts_with("novel.submit ")) submitNovelInput(command.substr(13));
+            else if (command=="novel.cancel_input") submitNovelInput(std::nullopt);
             else if (command=="ui.continue") nextLine();
             else if (command.starts_with("ui.choose ")) {
                 const auto index=std::string_view(command).substr(10);
@@ -2698,9 +3283,15 @@ private:
             {"game",session_.gameVariables},{"scenes",session_.sceneVariables},{"mapState",saveMapProgress(session_.mapProgress)},{"health",session_.health},
             {"inventory",session_.inventory.save()},{"speedBoost",speedBoost_}};
         if (!gameId_.empty()) save["gameId"]=gameId_;
+        if (!endingTitles_.empty()) save["novelRunId"]=novelRunId_;
         if (const auto* novel=activeNovel(); level_.saveNovel && novel) {
             save["novel"]={{"id",novel_},{"block",block_},{"line",line_}};
             if (textNovel_) save["novel"]["session"]=textNovel_->snapshot(*novel->program);
+            if (novelPageOffset_) save["novel"]["pageOffset"]=novelPageOffset_;
+            if (novelChoiceTime_>0.f) save["novel"]["choiceTime"]=novelChoiceTime_;
+            if (novelRouteStart_)
+                save["novel"]["routeStart"]={{"file",novelRouteStart_->file},{"menu",novelRouteStart_->menu},
+                    {"choice",novelRouteStart_->choice},{"caption",novelRouteStart_->caption},{"line",novelRouteStart_->line}};
         }
         if (!historyLayout_.empty() || !history_.empty()) save["novelHistory"]=historyData();
         if (!session_.mapProps.empty()) save["mapObjects"]=session_.mapProps;
@@ -2719,6 +3310,8 @@ private:
         for (const auto& entry:history_) {
             Json item={{"speaker",entry.speaker},{"text",entry.text},{"choice",entry.choice}};
             if (!entry.speakerId.empty()) item["speakerId"]=entry.speakerId;
+            if (!entry.textKey.empty()) item["textKey"]=entry.textKey;
+            if (!entry.arguments.empty()) item["arguments"]=entry.arguments;
             result.push_back(std::move(item));
         }
         return result;
@@ -2728,11 +3321,17 @@ private:
         auto scripts=session_.scriptState;
         for (auto& entry:gameplay_) {
             if (!entry.script || !entry.script->has(LuaGameplay::Callback::Save)) continue;
-            const auto changes=entry.script->run(LuaGameplay::Callback::Save,session_.gameVariables,session_.sceneVariables.at(level_.id),
-                {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock});
-            if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
-                throw std::runtime_error("on_save may only change script save data: "+entry.object);
-            if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;
+            try {
+                const auto changes=entry.script->run(LuaGameplay::Callback::Save,session_.gameVariables,session_.sceneVariables.at(level_.id),
+                    {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock,
+                     .settings=scriptSettings(level_,entry.object)});
+                if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
+                    throw std::runtime_error("on_save may only change script save data: "+entry.object);
+                if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;
+            } catch (const std::exception& error) {
+                reportScriptIssue("script.runtime",level_.id,entry.object,entry.asset,error.what(),"on_save");
+                throw;
+            }
         }
         auto data=saveData(scripts);
         if (caption) {
@@ -2775,7 +3374,8 @@ private:
                 if (!entries.is_array()) throw std::runtime_error("Invalid novel history");
                 for (const auto& entry:entries)
                     history.push_back({entry.at("speaker"),entry.at("text"),entry.at("choice"),
-                                       entry.value("speakerId",std::string{})});
+                                       entry.value("speakerId",std::string{}),entry.value("textKey",std::string{}),
+                                       entry.value("arguments",Json::object())});
             }
             const auto scene = save.at("scene").get<std::string>();
             SceneState state;
@@ -2830,6 +3430,9 @@ private:
             std::optional<cn::NovelSession> restored;
             std::string novelId,entry;
             int legacyLine=0;
+            std::size_t pageOffset=0;
+            std::optional<float> choiceTime;
+            std::optional<NovelRouteStart> routeStart;
             if (candidate.saveNovel && save.contains("novel")) {
                 const auto& novel=save.at("novel");
                 novelId=novel.at("id");
@@ -2841,6 +3444,17 @@ private:
                     cn::validateNovel(*binding->program,project_,binding->mode,prepared.state.game,
                                       prepared.state.variables.at(scene),entry);
                     restored=cn::NovelSession::restore(*binding->program,novel.at("session"));
+                    if (const auto offset=novel.find("pageOffset");offset!=novel.end()) {
+                        if (!offset->is_number_unsigned()) throw std::runtime_error("Invalid novel page offset");
+                        pageOffset=offset->get<std::size_t>();
+                    }
+                    if (const auto time=novel.find("choiceTime");time!=novel.end()) {
+                        choiceTime=time->get<float>();
+                        if (!std::isfinite(*choiceTime) || *choiceTime<=0.f || *choiceTime>restored->frame().seconds)
+                            throw std::runtime_error("Invalid novel choice timer");
+                    }
+                    if (const auto route=novel.find("routeStart");route!=novel.end())
+                        routeStart=NovelRouteStart{route->at("file"),route->at("menu"),route->at("choice"),route->at("caption"),route->at("line")};
                     const auto validateAsset=[this](const std::string& path) {
                         if (!path.empty() && !fs::is_regular_file(project_.asset(path)))
                             throw std::runtime_error("Missing saved novel asset: "+path);
@@ -2849,7 +3463,9 @@ private:
                     validateAsset(frame.background);
                     validateAsset(frame.portrait);
                     validateAsset(frame.voice);
+                    if (frame.music) validateAsset(*frame.music);
                     for (const auto& sprite:frame.sprites) validateAsset(sprite);
+                    for (const auto& actor:frame.placedActors) validateAsset(actor.image);
                 } else if (binding!=candidate.novels.end() && !binding->program && candidate.autoplay==novelId) {
                     const auto& block=binding->script.contains("blocks")?binding->script.at("blocks").at(entry):binding->script;
                     if (!block.at("lines").is_array()) throw std::runtime_error("Invalid saved novel block");
@@ -2859,12 +3475,14 @@ private:
             session_.inventory=std::move(inventory);
             speedBoost_=boost;
             history_=std::move(history);
+            novelRunId_=save.value("novelRunId",novelRunId());
             enterScene(std::move(prepared),false,!restored);
             if (restored) {
                 novel_=std::move(novelId);
                 block_=std::move(entry);
                 textNovel_=std::move(restored);
-                presentTextNovel(*activeNovel(),save.contains("novelHistory")?NovelPresentation::Restore:NovelPresentation::Advance);
+                novelRouteStart_=std::move(routeStart);
+                presentTextNovel(*activeNovel(),save.contains("novelHistory")?NovelPresentation::Restore:NovelPresentation::Advance,pageOffset,choiceTime);
             } else if (activeNovel() && novelId==novel_ && !textNovel_) {
                 block_=std::move(entry);
                 filterNovelLines(story(*activeNovel()));
@@ -2894,7 +3512,91 @@ private:
     }
 
     bool novelPlaybackAvailable() const {
-        return !historyLayout_.empty() && textNovel_ && novelPausesWorld();
+        return textNovel_ && novelPausesWorld();
+    }
+
+    void readNovelProfile() {
+        if (profile_.empty() || novelProfile_.empty()) return;
+        try {
+            const auto file=profile_/"novel-flags.json";
+            if (fs::is_regular_file(file)) novelProfile_=restoreVariables(novelProfile_,cn::readJson(file));
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot read novel profile: %s",error.what());
+        }
+    }
+
+    void writeNovelProfile() {
+        if (profile_.empty() || !persistNovelProfile_) return;
+        try {
+            fs::create_directories(profile_);
+            cn::writeJson(profile_/"novel-flags.json",novelProfile_);
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot write novel profile: %s",error.what());
+        }
+    }
+
+    void readNovelEndings() {
+        if (profile_.empty() || endingTitles_.empty()) return;
+        const auto file=profile_/"novel-endings.json";
+        try {
+            if (!fs::is_regular_file(file)) return;
+            using Runs=decltype(endingRuns_);
+            const auto saved=cn::readJson(file).at("runs").get<Runs>();
+            for (const auto& [run,endings]:saved) {
+                if (endings.empty()) continue;
+                endingRuns_[run].insert(endings.begin(),endings.end());
+                seenEndings_.insert(endings.begin(),endings.end());
+            }
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot read novel endings: %s",error.what());
+        }
+    }
+
+    void readNovelRoutes() {
+        if (profile_.empty() || !project_.data.value("trackNovelRoutes",false)) return;
+        const auto file=profile_/"novel-routes.json";
+        try {
+            if (!fs::is_regular_file(file)) return;
+            const auto links=cn::readJson(file).at("links");
+            if (!links.is_object()) throw std::runtime_error("Invalid novel route map");
+            for (const auto& [key,edge]:links.items())
+                if (edge.is_object()) novelRoutes_[key]=edge;
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot read novel routes: %s",error.what());
+        }
+    }
+
+    void recordNovelRoute(std::string target) {
+        if (!novelRouteStart_ || !project_.data.value("trackNovelRoutes",false)) return;
+        auto start=std::exchange(novelRouteStart_,std::nullopt);
+        const auto key=Json::array({start->file,start->menu,start->choice,target}).dump();
+        if (novelRoutes_.contains(key)) return;
+        if (persistNovelProfile_) readNovelRoutes();
+        novelRoutes_[key]={{"file",start->file},{"line",start->line},{"menu",start->menu},{"choice",start->choice},
+                           {"caption",std::move(start->caption)},{"target",std::move(target)}};
+        if (profile_.empty() || !persistNovelProfile_) return;
+        try {
+            fs::create_directories(profile_);
+            cn::writeJson(profile_/"novel-routes.json",{{"version",1},{"links",novelRoutes_}});
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot save novel routes: %s",error.what());
+        }
+    }
+
+    void recordNovelEndings(const std::vector<std::string>& endings) {
+        if (endings.empty()) return;
+        if (persistNovelProfile_) readNovelEndings();
+        auto& current=endingRuns_[novelRunId_];
+        const auto previous=current.size();
+        current.insert(endings.begin(),endings.end());
+        seenEndings_.insert(endings.begin(),endings.end());
+        if (current.size()==previous || profile_.empty() || !persistNovelProfile_) return;
+        try {
+            fs::create_directories(profile_);
+            cn::writeJson(profile_/"novel-endings.json",{{"version",1},{"runs",endingRuns_}});
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot save novel endings: %s",error.what());
+        }
     }
 
     void readNovelProgress() {
@@ -2926,6 +3628,21 @@ private:
     }
 
     void closeNovel() {
+        novelRouteStart_.reset();
+        novelReading_={};
+        novelPageOffset_=0;
+        novelTitleTime_=0.f;
+        novelChoiceTime_=0.f;
+        novelVoiceFile_.clear();
+        novelBackgroundMix_={};
+        finishNovelReveal();
+        novelActorFades_.clear();
+        novelPlacedHops_.clear();
+        if (textNovel_ && textNovel_->frame().wait==cn::NovelFrame::Wait::Input && window_ && !debugOpen_)
+            SDL_StopTextInput(window_.get());
+        if (novelMusicActive_) audio_.transitionMusic(sceneMusic_,0.f,sceneMusicLoop_);
+        novelMusicActive_=false;
+        focusNovelInput_=false;
         novel_.clear();
         textNovel_.reset();
         novelRollback_.clear();
@@ -3133,7 +3850,7 @@ private:
                 strikeRequested_=false;
             }
             if (sourceLine) {
-                textNovel_->seek(*target->program,session_.gameVariables,session_.sceneVariables.at(level_.id),sourceLine);
+                textNovel_->seek(*target->program,session_.gameVariables,session_.sceneVariables.at(level_.id),sourceLine,novelProfile_);
                 syncWorld();
                 presentTextNovel(*target,still?NovelPresentation::Still:NovelPresentation::Advance);
             } else advanceTextNovel(*target);
@@ -3152,8 +3869,20 @@ private:
 
     void advanceTextNovel(const Novel& novel) {
         const auto actors=textNovel_->frame().actors;
-        textNovel_->advance(*novel.program,session_.gameVariables,session_.sceneVariables.at(level_.id));
+        const auto previousBackground=textNovel_->frame().background;
+        const auto previousProfile=novelProfile_;
+        textNovel_->advance(*novel.program,session_.gameVariables,session_.sceneVariables.at(level_.id),&novelProfile_);
+        if (novelProfile_!=previousProfile) writeNovelProfile();
         const auto& frame=textNovel_->frame();
+        recordNovelEndings(frame.endings);
+        if (!frame.endings.empty()) recordNovelRoute("ending:"+frame.endings.front());
+        else if (!frame.menuKey.empty()) recordNovelRoute(frame.menuKey);
+        else if (frame.wait==cn::NovelFrame::Wait::LoadScene) recordNovelRoute("scene:"+frame.scene);
+        else if (frame.wait==cn::NovelFrame::Wait::End) recordNovelRoute("end");
+        if (frame.backgroundTransition && previousBackground!=frame.background) {
+            novelBackgroundMix_=playback_==Playback::Skip || frame.backgroundTransition->mode==cn::NovelTransition::Mode::Cut?
+                NovelBackgroundMix{}:NovelBackgroundMix{previousBackground,*frame.backgroundTransition};
+        }
         for (std::size_t i=0;i<novelHops_.size();++i)
             if (actors[i]!=frame.actors[i] || frame.sprites[i].empty()) novelHops_[i]=0.f;
         for (const auto& [operation,id]:frame.canvases) {
@@ -3165,16 +3894,21 @@ private:
     }
 
     float autoLineDelay(const cn::NovelFrame& frame) const {
-        const auto length=std::ranges::count_if(translateNovel(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
+        const auto length=std::ranges::count_if(novelText(frame.text,frame.textKey),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
         return frame.seconds>0.f?frame.seconds:std::clamp(.85f+float(length)*.021f,1.3f,6.f);
+    }
+
+    bool novelRevealEnabled() const {
+        // Per-grapheme spans interrupt joins and change the order of right-to-left text.
+        return novelReveal_.delivery.cps>0.f && !novelInstantText_ && !cn::novelUsesRightToLeftLayout(language_);
     }
 
     void prepareNovelPlayback(const Novel& novel,bool recordHistory) {
         const auto& frame=textNovel_->frame();
         canSkipLine_=false;
         readLineKey_.clear();
-        if (recordHistory && frame.wait==cn::NovelFrame::Wait::Line && (novelPlaybackAvailable() || novel.cast))
-            history_.push_back({frame.speaker,frame.text,false,frame.speakerId});
+        if (recordHistory && frame.wait==cn::NovelFrame::Wait::Line && !frame.titleCard && (novelPlaybackAvailable() || novel.cast))
+            history_.push_back({frame.speaker,frame.text,false,frame.speakerId,frame.textKey,novelArguments(frame.text)});
         if (frame.wait!=cn::NovelFrame::Wait::Line || !novelPlaybackAvailable()) {
             stopNovelPlayback();
             return;
@@ -3196,13 +3930,20 @@ private:
         }
         playback_=mode;
         playbackDelay_=mode==Playback::Auto?autoLineDelay(textNovel_->frame()):.10f;
-        if (mode==Playback::Skip) audio_.stopDialogue();
+        if (mode==Playback::Skip) {
+            audio_.stopDialogue();
+            finishNovelReveal();
+            novelBackgroundMix_={};
+            novelActorFades_.clear();
+            novelPlacedHops_.clear();
+        }
     }
 
     void rememberNovelPosition() {
         if (!novelPlaybackAvailable() || level_.map()) return;
         constexpr std::size_t limit=128;
-        novelRollback_.push_back({*textNovel_,session_.gameVariables,session_.sceneVariables.at(level_.id),history_.size(),novelHops_});
+        novelRollback_.push_back({*textNovel_,session_.gameVariables,session_.sceneVariables.at(level_.id),history_.size(),
+                                  novelHops_,novelPageOffset_,novelChoiceTime_,novelRouteStart_});
         if (novelRollback_.size()>limit) novelRollback_.pop_front();
     }
 
@@ -3215,18 +3956,59 @@ private:
         session_.sceneVariables.at(level_.id)=std::move(point.scene);
         history_.resize(point.historySize);
         novelHops_=point.hops;
+        novelRouteStart_=std::move(point.route);
         stopNovelPlayback();
         syncWorld();
-        presentTextNovel(*activeNovel(),NovelPresentation::Restore);
+        presentTextNovel(*activeNovel(),NovelPresentation::Restore,point.pageOffset,point.choiceTime);
         checkpoint();
     }
 
-    void presentTextNovel(const Novel& novel,NovelPresentation presentation=NovelPresentation::Advance) {
+    void presentTextNovel(const Novel& novel,NovelPresentation presentation=NovelPresentation::Advance,std::size_t pageOffset=0,
+                         std::optional<float> choiceTime={}) {
         using Wait=cn::NovelFrame::Wait;
         const auto& frame=textNovel_->frame();
+        novelReading_={};
+        novelPageOffset_=frame.wait==Wait::Line?pageOffset:0;
+        novelTitleTime_=frame.titleCard?frame.seconds:0.f;
+        novelChoiceTime_=frame.wait==Wait::Choice?choiceTime.value_or(frame.seconds):0.f;
+        novelVoiceFile_=frame.voice.empty() && frame.wait==Wait::Line && !frame.titleCard?
+            cn::novelAutoVoice(project_.data,frame.textKey,language_,defaultLanguage_):frame.voice;
         const bool still=presentation==NovelPresentation::Still;
         const bool restoring=presentation==NovelPresentation::Restore;
+        audio_.stopNovelTyping();
+        novelReveal_={};
+        const auto source=novel.program->file.lexically_relative(project_.root()).generic_string();
+        novelReveal_.delivery=cn::novelDelivery(project_.data,source,frame.speakerId,frame.textKey);
+        novelReveal_.complete=still || restoring || !novelRevealEnabled() || playback_==Playback::Skip ||
+            novel.mode==cn::NovelMode::Overlay || frame.wait!=Wait::Line || frame.titleCard;
+        if (still || restoring) novelBackgroundMix_={};
+        if (still || restoring || frame.stageCleared) {
+            novelActorFades_.clear();
+            novelPlacedHops_.clear();
+        }
+        if (!still && !restoring && playback_!=Playback::Skip) {
+            const auto onStage=[&](std::string_view id) { return std::ranges::find(frame.placedActors,id,&cn::NovelPlacedActor::id)!=frame.placedActors.end(); };
+            std::erase_if(novelActorFades_,[&](const auto& item) { return item.second.fade.entering!=onStage(item.first); });
+            std::erase_if(novelPlacedHops_,[&](const auto& item) { return !onStage(item.first); });
+            for (const auto& fade:frame.actorFades)
+                novelActorFades_.insert_or_assign(fade.actor.id,NovelActorAnimation{fade,fade.seconds});
+            for (const auto& id:frame.placedHops) novelPlacedHops_[id]=hopDuration;
+        }
         line_=frame.line;
+        focusNovelInput_=frame.wait==Wait::Input && !still;
+        if (window_ && !debugOpen_) {
+            if (focusNovelInput_ && !SDL_TextInputActive(window_.get())) SDL_StartTextInput(window_.get());
+            else if (!focusNovelInput_ && SDL_TextInputActive(window_.get())) SDL_StopTextInput(window_.get());
+        }
+        if (!still && frame.music) {
+            audio_.transitionMusic(frame.music->empty()?fs::path{}:project_.asset(*frame.music),0.f);
+            novelMusicActive_=true;
+        } else if (novelMusicActive_ && !frame.music) {
+            audio_.transitionMusic(sceneMusic_,0.f,sceneMusicLoop_);
+            novelMusicActive_=false;
+        }
+        if (!still && !restoring && playback_!=Playback::Skip)
+            for (const auto& sound:frame.sounds) audio_.playSceneSound(project_.asset(sound));
         if (frame.wait != Wait::LoadScene) audio_.stopDialogue();
         toastTimeout_=0.f;
         if (!restoring)
@@ -3243,9 +4025,11 @@ private:
         } else if (frame.wait==Wait::End) {
             closeNovel();
         } else if (frame.wait==Wait::Line) {
-            if (!still && playback_!=Playback::Skip && !frame.voice.empty()) audio_.playDialogue(project_.asset(frame.voice));
+            const bool replayLegacyVoice=!frame.voice.empty() && !novelReveal_.delivery.configured;
+            if (!still && (!restoring || replayLegacyVoice) && playback_!=Playback::Skip && !novelVoiceFile_.empty())
+                audio_.playDialogue(project_.asset(novelVoiceFile_));
             if (novel.mode==cn::NovelMode::Overlay) {
-                const auto length=std::ranges::count_if(translateNovel(frame.text),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
+                const auto length=std::ranges::count_if(novelText(frame.text,frame.textKey),[](unsigned char ch){ return (ch&0xc0)!=0x80; });
                 toastTimeout_=frame.seconds>0.f?frame.seconds:std::clamp(1.3f+float(length)*.045f,2.f,8.f);
             }
         }
@@ -3256,10 +4040,17 @@ private:
         if (!novel) return false;
         if (textNovel_) {
             const auto& options=textNovel_->frame().choices;
-            if (textNovel_->frame().wait!=cn::NovelFrame::Wait::Choice || index>=options.size()) return false;
+            if (textNovel_->frame().wait!=cn::NovelFrame::Wait::Choice || index>=options.size() ||
+                !textNovel_->frame().choiceEnabled[index]) return false;
             rememberNovelPosition();
             if (!textNovel_->choose(index)) return false;
-            if (novelPlaybackAvailable() || novel->cast) history_.push_back({{},options[index],true});
+            const auto& frame=textNovel_->frame();
+            if (!frame.menuKey.empty() && project_.data.value("trackNovelRoutes",false))
+                novelRouteStart_=NovelRouteStart{novel->program->file.lexically_relative(project_.root()).generic_string(),
+                    frame.menuKey,frame.choiceIds[index],options[index].empty()?frame.choiceAlts[index]:novelText(options[index],frame.choiceKeys[index]),
+                    frame.line};
+            if (novelPlaybackAvailable() || novel->cast)
+                history_.push_back({{},options[index],true,{},textNovel_->frame().choiceKeys.at(index),novelArguments(options[index])});
             advanceTextNovel(*novel);
             return true;
         }
@@ -3271,11 +4062,45 @@ private:
         return true;
     }
 
-    void nextLine() {
+    void submitNovelInput(std::optional<std::string> value) {
+        const auto* novel=activeNovel();
+        if (!novel || !textNovel_ || textNovel_->frame().wait!=cn::NovelFrame::Wait::Input ||
+            menu_!=Menu::None || pauseMenuOpen_ || (value && value->size()>4096)) return;
+        if (value) textNovel_->editInput(std::move(*value));
+        rememberNovelPosition();
+        textNovel_->submitInput(*novel->program,session_.gameVariables,session_.sceneVariables.at(level_.id),value.has_value());
+        if (window_ && !debugOpen_) SDL_StopTextInput(window_.get());
+        syncWorld();
+        advanceTextNovel(*novel);
+        checkpoint();
+    }
+
+    void nextLine(bool bypassPages=false) {
         const auto* novel = activeNovel();
         if (!novel) return;
         if (textNovel_) {
             if (textNovel_->frame().wait==cn::NovelFrame::Wait::Line) {
+                if (!bypassPages && playback_!=Playback::Skip && novel->mode!=cn::NovelMode::Overlay && !textNovel_->frame().titleCard) {
+                    if (novelReading_.width==0 && drawUi()) restoreWorldPresentation();
+                    if (novelReveal_.active()) {
+                        finishNovelReveal();
+                        return;
+                    }
+                    const auto& pages=novelReading_.pages;
+                    const auto next=std::ranges::upper_bound(pages,novelPageOffset_);
+                    if (next!=pages.end() && next+1!=pages.end()) {
+                        rememberNovelPosition();
+                        novelPageOffset_=*next;
+                        audio_.stopNovelTyping();
+                        novelReveal_.graphemes.clear();
+                        novelReveal_.progress=0.f;
+                        novelReveal_.complete=!novelRevealEnabled();
+                        if (playback_==Playback::Auto) playbackDelay_=autoLineDelay(textNovel_->frame());
+                        checkpoint();
+                        return;
+                    }
+                    if (novelReveal_.delivery.waitVoice && audio_.dialogueState()==AudioSystem::State::Playing) return;
+                }
                 rememberNovelPosition();
                 markNovelLineRead();
                 advanceTextNovel(*novel);
@@ -3317,6 +4142,7 @@ private:
                 return;
             }
             history_.clear();
+            novelRunId_=novelRunId();
             session_.inventory={};
             speedBoost_=0.f;
             enterScene(std::move(*prepared),true,true);
@@ -3503,7 +4329,7 @@ private:
             if (!position && combat) position=combat->actorPosition(id);
             if (!position && entity) position=entity->position;
             if (!position && !entity) return Json(nullptr);
-            Json item={{"id",id},{"tag",entity?entity->tag:"Untagged"}};
+            Json item={{"id",id},{"tag",entity?entity->tag:"Untagged"},{"rotation",entity?entity->rotation:0.f}};
             if (position) {
                 item["x"]=position->x;
                 item["y"]=position->y;
@@ -3522,6 +4348,11 @@ private:
             for (const auto& [id,prop]:level.map()->props)
                 if (!level.entities.contains(id)) entities.push_back(find(id,nullptr));
         return entities;
+    }
+
+    static const Json* scriptSettings(const SceneInstance& level,std::string_view object) {
+        const auto settings=level.scriptSettings.find(object);
+        return settings==level.scriptSettings.end()?nullptr:&settings->second;
     }
 
     void rebuildObjectStates(SceneInstance& level,const Json& game,const Json& local,const Json& requested,const Json& props,
@@ -3642,6 +4473,7 @@ private:
             !cn::canWalk(*level_.map(),playerBody(point.x,point.y)) ||
             (level_.combat() && !level_.combat()->playerCanMove(point,point))) return false;
         grabbedProp_.clear();
+        finishApproach("cancelled");
         level_.player=point;
         level_.walkTime=0.f;
         return true;
@@ -4373,7 +5205,7 @@ private:
         return lights;
     }
 
-    void gamepadButton(SDL_GamepadButton button,bool pressed) {
+    void gamepadButton(SDL_GamepadButton button,bool pressed,SDL_JoystickID device=std::numeric_limits<SDL_JoystickID>::max()) {
         const auto binding=playerInput_.padmap.find(button);
         auto key=binding==playerInput_.padmap.end()?SDL_SCANCODE_UNKNOWN:binding->second;
         SDL_Keymod modifier=SDL_KMOD_NONE;
@@ -4408,17 +5240,21 @@ private:
                     if (level_.elements[focus_].tag=="button" && visible(level_.elements[focus_])) break;
                 }
             }
-        } else handle(virtualKey,true);
+        } else handle(virtualKey,PlayerInput::Source{device,int(button)});
     }
 
-    void handle(const SDL_Event& original,bool gamepad=false) {
+    void handle(const SDL_Event& original,std::optional<PlayerInput::Source> gamepad={}) {
         if (original.type==SDL_EVENT_GAMEPAD_ADDED) { playerInput_.add(original.gdevice.which); return; }
-        if (original.type==SDL_EVENT_GAMEPAD_REMOVED) { playerInput_.devices.erase(original.gdevice.which); return; }
+        if (original.type==SDL_EVENT_GAMEPAD_REMOVED) { playerInput_.disconnect(original.gdevice.which); return; }
         if (original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN || original.type==SDL_EVENT_GAMEPAD_BUTTON_UP) {
-            gamepadButton(static_cast<SDL_GamepadButton>(original.gbutton.button),original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            gamepadButton(static_cast<SDL_GamepadButton>(original.gbutton.button),original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                          original.gbutton.which);
             return;
         }
         auto event=original;
+        if (event.type==SDL_EVENT_WINDOW_FOCUS_LOST) resetGameplayInput();
+        if (event.type==SDL_EVENT_KEY_UP)
+            playerInput_.updateHeld(gamepad.value_or(PlayerInput::Source{0,int(original.key.scancode)}));
         if (!gamepad && !debugOpen_ && (event.type==SDL_EVENT_KEY_DOWN || event.type==SDL_EVENT_KEY_UP) &&
             !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
             if (const auto binding=playerInput_.keymap.find(event.key.scancode);binding!=playerInput_.keymap.end())
@@ -4553,6 +5389,7 @@ private:
             return;
         }
         if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return;
+        playerInput_.press(gamepad.value_or(PlayerInput::Source{0,int(original.key.scancode)}));
         const auto key = event.key.scancode;
         if (key == SDL_SCANCODE_ESCAPE) {
             if (const auto* novel=activeNovel(); novel && !textNovel_ && novel->script.value("closeOnEscape",false)) closeNovel();
@@ -4617,7 +5454,7 @@ private:
         }
         if (key == SDL_SCANCODE_E) {
             if (novelBlocksGameplay()) { nextLine(); return; }
-            interact();
+            if (!hasInputHandler()) interact();
         }
         if (key==SDL_SCANCODE_DELETE && level_.map() && session_.health>0 && !novelBlocksGameplay())
             demolishConstruction();
@@ -4634,6 +5471,92 @@ private:
     bool walk(float x, float y) const {
         return cn::canWalk(*level_.map(), playerBody(x,y)) &&
             (!level_.combat() || level_.combat()->playerCanMove(level_.player,{x,y}));
+    }
+
+    bool playerRouteSegment(SDL_FPoint from,SDL_FPoint to) const {
+        return cn::clearPlayerRoute(*level_.map(),from,to) &&
+            (!level_.combat() || level_.combat()->playerCanMove(from,to));
+    }
+
+    std::vector<SDL_FPoint> playerRoute(SDL_FPoint goal) const {
+        const auto* map=level_.map();
+        if (!map || map->playerSpeed<=0.f || !grabbedProp_.empty() || session_.health<=0) return {};
+        return cn::findRoute(*map,level_.player,goal,[this](SDL_FPoint from,SDL_FPoint to) {
+            return playerRouteSegment(from,to);
+        });
+    }
+
+    std::optional<float> playerRouteLength(SDL_FPoint goal) const {
+        const auto route=playerRoute(goal);
+        if (route.empty()) return std::nullopt;
+        auto point=level_.player;
+        float distance=0.f;
+        for (const auto next:route) {
+            distance+=std::hypot(next.x-point.x,next.y-point.y);
+            point=next;
+        }
+        return distance;
+    }
+
+    void finishApproach(std::string_view outcome) {
+        if (!approach_) return;
+        approachResults_[approach_->owner]=outcome;
+        approach_.reset();
+        level_.walkTime=0.f;
+    }
+
+    void resetGameplayInput() {
+        playerInput_.reset();
+        finishApproach("cancelled");
+    }
+
+    void applyPlayerCommand(const std::string& owner,cn::PlayerCommand command) {
+        using Kind=cn::PlayerCommand::Kind;
+        if (command.kind==Kind::Cancel) {
+            if (approach_ && approach_->owner==owner) finishApproach("cancelled");
+        } else if (command.kind==Kind::Face) {
+            if (!approach_) {
+                const auto [x,y]=command.point;
+                const auto threshold=std::max(std::abs(x),std::abs(y))*.41421356f;
+                level_.facing={(x>threshold)-(x<-threshold),(y>threshold)-(y<-threshold)};
+            }
+        } else if (approach_) {
+            if (approach_->owner!=owner) approachResults_[owner]="blocked";
+        } else {
+            auto route=playerRoute(command.point);
+            if (route.empty()) approachResults_[owner]="blocked";
+            else approach_=PlayerApproach{owner,std::move(route)};
+        }
+    }
+
+    void stepApproach(float distance,float dt) {
+        const auto generation=sceneGeneration_;
+        auto remaining=distance;
+        while (approach_ && remaining>0.f) {
+            if (approach_->next==approach_->points.size()) {
+                finishApproach("arrived");
+                return;
+            }
+            const auto goal=approach_->points[approach_->next];
+            const auto point=level_.player;
+            const auto gap=std::hypot(goal.x-point.x,goal.y-point.y);
+            if (gap<=.001f) {
+                ++approach_->next;
+                continue;
+            }
+            const auto step=std::min({gap,remaining,2.f});
+            const SDL_FPoint next{std::lerp(point.x,goal.x,step/gap),std::lerp(point.y,goal.y,step/gap)};
+            if (!playerRouteSegment(point,next)) { finishApproach("blocked"); return; }
+            if (move(next.x-point.x,next.y-point.y,dt*step/distance)) {
+                if (generation==sceneGeneration_) finishApproach("cancelled");
+                return;
+            }
+            if (std::hypot(level_.player.x-next.x,level_.player.y-next.y)>.001f) {
+                finishApproach("blocked");
+                return;
+            }
+            remaining-=step;
+        }
     }
 
     void grabProp() {
@@ -4766,9 +5689,30 @@ private:
         if (dispatchScriptEvents() || dispatchNotices()) return;
         if (pauseMenuOpen_ || menu_!=Menu::None) { worldTime_=0.; return; }
         const auto generation=sceneGeneration_;
+        if (novelChoiceTime_>0.f) {
+            if (novelChoiceTime_<=elapsed && textNovel_) {
+                rememberNovelPosition();
+                if (textNovel_->timeoutChoice()) {
+                    if (const auto* novel=activeNovel()) advanceTextNovel(*novel);
+                    return;
+                }
+                novelChoiceTime_=0.f;
+            } else novelChoiceTime_-=elapsed;
+        }
+        if (novelBackgroundMix_.transition.mode!=cn::NovelTransition::Mode::Cut) {
+            novelBackgroundMix_.elapsed+=elapsed;
+            if (novelBackgroundMix_.elapsed>=novelBackgroundMix_.transition.seconds) novelBackgroundMix_={};
+        }
         for (auto& remaining:novelHops_) remaining=std::max(0.f,remaining-elapsed);
-        if (playback_!=Playback::Manual && (playbackDelay_-=elapsed)<=0.f &&
-            (playback_==Playback::Skip || audio_.dialogueState()!=AudioSystem::State::Playing))
+        for (auto& [id,fade]:novelActorFades_) fade.remaining-=elapsed;
+        std::erase_if(novelActorFades_,[](const auto& row){return row.second.remaining<=0.f;});
+        for (auto& [id,remaining]:novelPlacedHops_) remaining-=elapsed;
+        std::erase_if(novelPlacedHops_,[](const auto& row){return row.second<=0.f;});
+        updateNovelReveal(elapsed);
+        if (novelTitleTime_>0.f && (novelTitleTime_-=elapsed)<=0.f)
+            nextLine();
+        else if (playback_!=Playback::Manual && !novelReveal_.active() && (playbackDelay_-=elapsed)<=0.f &&
+            (playback_==Playback::Skip || !lastNovelPage() || audio_.dialogueState()!=AudioSystem::State::Playing))
             nextLine();
         if (textNovel_ && toastTimeout_>0.f) {
             const auto voice = audio_.dialogueState();
@@ -4792,7 +5736,9 @@ private:
         }
         const auto input=worldInput();
         for (unsigned tick=0;tick<ticks;++tick) {
+            playerInput_.beginStep();
             stepWorld(static_cast<float>(step),input);
+            playerInput_.endStep();
             if (sceneGeneration_!=generation || !worldRunning()) { worldTime_=0.; break; }
         }
     }
@@ -4807,7 +5753,7 @@ private:
             performActions(pending.actions,pending.source,pending.onEnter);
             if (sceneGeneration_!=generation) return;
         }
-        if (!worldRunning()) return;
+        if (!worldRunning() || dispatchInteractionInput() || !worldRunning()) return;
         if (session_.clock.enabled()) {
             const auto previousDay=session_.clock.day();
             const auto previousPhase=session_.clock.phase();
@@ -4819,7 +5765,7 @@ private:
         ++level_.world->ticks;
         const auto viewport=level_.worldViewport();
         level_.world->effects.step(dt,activeWeather(),viewport.w,viewport.h);
-        stepAnimations();
+        if (stepAnimations() && (dispatchScriptEvents(true) || !worldRunning())) return;
         stepNpcs(dt);
         speedBoost_=std::max(0.f,speedBoost_-dt);
         if (level_.combat()) {
@@ -4836,15 +5782,18 @@ private:
                 syncWorld();
                 checkpoint();
             }
-            if (level_.combat()->lives()==0) { level_.walkTime=0; return; }
+            if (level_.combat()->lives()==0) { finishApproach("cancelled"); level_.walkTime=0; return; }
         }
         if (stepWorldItems(dt)) checkpoint();
         const auto length=std::hypot(input.x,input.y);
-        if (length == 0) { level_.walkTime = 0; return; }
         const auto drag=(grabbedProp_.empty()?1.f:level_.portable.at(grabbedProp_).speedFactor)*
             (carriedStack()?level_.carry->speedFactor:1.f);
         const auto distance=dt*level_.map()->playerSpeed*(speedBoost_>0.f?1.25f:1.f)*(playerUpgrade("lightBoots")?1.1f:1.f)*drag;
-        move(input.x/length*distance,input.y/length*distance,dt);
+        if (length>0.f) {
+            finishApproach("cancelled");
+            move(input.x/length*distance,input.y/length*distance,dt);
+        } else if (approach_ && distance>0.f) stepApproach(distance,dt);
+        else level_.walkTime=0.f;
     }
 
     const cn::Weather* activeWeather() const {
@@ -4860,7 +5809,8 @@ private:
         return result;
     }
 
-    void stepAnimations() {
+    bool stepAnimations() {
+        bool immediate=false;
         for (auto& [id,animation]:level_.animations) {
             if (animation.clip.empty()) continue;
             const auto& clip=animation.data.clips.at(animation.clip);
@@ -4873,10 +5823,13 @@ private:
                 tick=0;
             }
             const auto& frame=clip.frames[index];
-            if (tick++==0 && !frame.event.empty() && scriptEvents_.size()<256)
+            if (tick++==0 && !frame.event.empty() && scriptEvents_.size()<256) {
                 scriptEvents_.push_back({frame.event,{{"object",id},{"clip",animation.clip},
                     {"frame",index},{"payload",frame.payload}}});
+                immediate|=frame.immediate;
+            }
         }
+        return immediate;
     }
 
     void submitAnimations(std::vector<std::string_view>& suppressed) {
@@ -5005,9 +5958,31 @@ private:
         return source.empty()?source:translateKey("novel."+novel_+"."+source,source);
     }
 
+    Json novelArguments(const std::string& source) const {
+        return cn::novelTextArguments(source,session_.gameVariables,session_.sceneVariables.at(level_.id));
+    }
+
+    cn::NovelText novelMarkup(const std::string& source,const std::string& id,const Json& arguments) const {
+        const auto text=id.empty()?translateNovel(source):translateKey("novel."+id,source);
+        try { return cn::formatNovelMarkup(text,arguments,novelStyles_); }
+        catch (const std::runtime_error&) {
+            try { return cn::formatNovelMarkup(source,arguments,novelStyles_); }
+            catch (const std::runtime_error&) { return cn::formatNovelLiteral(cn::formatNovelText(source,arguments)); }
+        }
+    }
+
+    std::string novelText(const std::string& source,const std::string& id) const {
+        return novelMarkup(source,id,novelArguments(source)).plain;
+    }
+
+    cn::NovelText historyText(const cn::UiNovelHistoryEntry& entry) const {
+        return novelMarkup(entry.text,entry.textKey,entry.arguments);
+    }
+
     std::vector<std::string> translatedChoices(const cn::NovelFrame& frame) const {
-        auto choices=frame.choices;
-        for (auto& choice:choices) choice=translateNovel(choice);
+        std::vector<std::string> choices;
+        for (std::size_t i=0;i<frame.choices.size();++i)
+            choices.push_back(novelText(frame.choices[i],frame.choiceKeys.at(i)));
         return choices;
     }
 

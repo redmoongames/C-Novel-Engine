@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "kind": "novel-screen",
+  "layout": "../UI/reading-portraits.ui",
+  "cast": "../Casts/window.novel-cast.json"
+}

@@ -16,7 +16,6 @@
 #include <libxml/tree.h>
 
 #include <algorithm>
-#include <charconv>
 #include <limits>
 #include <regex>
 #include <utility>
@@ -45,18 +44,6 @@ void visitObjects(const Json& value,const Visitor& visit) {
     if (value.is_object()) visit(value);
     if (value.is_structured())
         for (const auto& child:value) visitObjects(child,visit);
-}
-
-int luaLine(std::string_view message) {
-    const auto delimiter=message.find(": ");
-    if (delimiter==message.npos || delimiter==0) return 0;
-    const auto prefix=message.substr(0,delimiter);
-    const auto colon=prefix.rfind(':');
-    if (colon==prefix.npos) return 0;
-    const auto end=prefix.data()+prefix.size();
-    int line=0;
-    const auto number=std::from_chars(prefix.data()+colon+1,end,line);
-    return number.ptr==end && number.ec==std::errc{}?line:0;
 }
 
 class Preparation {
@@ -254,13 +241,17 @@ private:
             return;
         }
         try {
-            const auto program=compileNovel(text,path);
+            const auto program=compileProjectNovel(text,path,project_.data);
             using Kind=NovelInstruction::Kind;
             for (const auto& instruction:program.instructions) {
-                if (instruction.kind==Kind::Scene || instruction.kind==Kind::Show || instruction.kind==Kind::Pose ||
-                    instruction.kind==Kind::Portrait || instruction.kind==Kind::Voice) file(root_,instruction.text);
+                if (instruction.kind==Kind::Scene || instruction.kind==Kind::Background ||
+                    instruction.kind==Kind::Show || instruction.kind==Kind::Pose ||
+                    instruction.kind==Kind::Portrait || instruction.kind==Kind::Voice ||
+                    instruction.kind==Kind::Music || instruction.kind==Kind::Sound) file(root_,instruction.text);
                 else if (instruction.kind==Kind::LoadScene)
                     sceneReference(instruction.text,{},{},{{"field","load_scene"},{"line",instruction.line}});
+                else if (instruction.kind==Kind::Menu)
+                    for (const auto& option:instruction.options) file(root_,option.image);
             }
         } catch (const NovelSourceError&) {
             // Project::validate reports the source error with its scene and component.
@@ -332,7 +323,7 @@ private:
             auto& diagnostic=issues_.back();
             diagnostic["scene"]=scene;
             if (node.contains("id")) diagnostic["object"]=node.at("id");
-            if (const auto line=luaLine(error.what());line>0) diagnostic["line"]=line;
+            if (const auto line=LuaVm::sourceLine(error.what());line>0) diagnostic["line"]=line;
         }
     }
 
@@ -420,7 +411,21 @@ private:
 
     void collect() {
         source_=pathString(project_.manifest.filename());
-        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu"}) file(root_,string(project_.data,key));
+        for (const auto* key:{"pauseMenu","saveMenu","settingsMenu","historyMenu","endingsMenu"}) file(root_,string(project_.data,key));
+        for (const auto& sound:novelDeliveryAssets(project_.data)) file(root_,sound);
+        for (const auto& voice:novelAutoVoiceAssets(project_.data)) file(root_,voice);
+        const auto cast=readProjectNovelCast(project_);
+        for (const auto& [id,character]:cast.characters) {
+            file(root_,character.avatar);
+            file(root_,character.portrait);
+            for (const auto& [sprite,portrait]:character.poses) {
+                file(root_,sprite);
+                file(root_,portrait);
+            }
+            for (const auto& [name,sprite]:character.expressions) file(root_,sprite);
+        }
+        if (const auto application=project_.data.find("application");application!=project_.data.end() && application->is_object())
+            file(root_,string(*application,"icon"));
         if (const auto dependencies=project_.data.find("includeAssets");dependencies!=project_.data.end()) {
             if (!dependencies->is_array())
                 issue("dependency.invalid",pathString(project_.manifest.filename()),"includeAssets must be an array of project files");

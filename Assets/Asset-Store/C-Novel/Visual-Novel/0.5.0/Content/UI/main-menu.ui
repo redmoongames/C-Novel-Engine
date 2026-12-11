@@ -1,0 +1,15 @@
+<rml version="2" role="rpg" input="modal" focus="new-game">
+  <head>
+    <title>Main Menu</title>
+    <link type="text/rcss" href="menus.rcss" />
+  </head>
+  <body data-model="ui">
+    <div class="panel">
+      <h1 data-loc="Main Menu">Main Menu</h1>
+      <button id="new-game" data-action="new_game @start@" data-key="Return" data-loc="New Game">New Game</button>
+      <button id="load-game" data-action="saves.open load" data-attrif-disabled="!has_save_menu" data-loc="Load">Load</button>
+      <button id="open-settings" data-action="settings.open" data-attrif-disabled="!has_settings_menu" data-loc="Settings">Settings</button>
+      <button id="quit" data-action="quit" data-loc="Quit">Quit</button>
+    </div>
+  </body>
+</rml>

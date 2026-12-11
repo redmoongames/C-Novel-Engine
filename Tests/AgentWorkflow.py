@@ -181,7 +181,15 @@ def assert_preview(project):
     bad = agent(project, "edit-asset", "--revision", asset["revision"], data={"path": script, "text": "function("})
     expected = agent(project, "play", code="project.validation")["issues"]
     assert any(issue["code"] == "script.invalid" and issue["path"] == script and issue["line"] == 1 for issue in expected)
-    agent(project, "edit-asset", "--revision", bad["revision"], data={"path": script, "text": good + "-- Reviewed\n"})
+    broken = "return { on_start = function() error('preview audit') end }\n"
+    runtime = agent(project, "edit-asset", "--revision", bad["revision"], data={"path": script, "text": broken})
+    agent(project, "play")
+    wait_for(lambda: agent(project, "status")["studio"]["preview"]["phase"] == "failed",
+             "Lua startup failure in Studio")
+    failed = agent(project, "status")
+    assert any(issue["code"] == "script.runtime" and issue["path"] == script and issue["line"] == 1
+               for issue in failed["issues"]), failed
+    agent(project, "edit-asset", "--revision", runtime["revision"], data={"path": script, "text": good + "-- Reviewed\n"})
     revision = agent(project, "validate")["revision"]
     started = agent(project, "play")["preview"]
     assert started["revision"] == revision and started["phase"] == "starting", started
@@ -196,6 +204,62 @@ def assert_preview(project):
     agent(project, "save", "--confirm", plan["confirmation"], data=options)
     run = call("play", project, "--player", PLAYER, "--expect-scene", "startup", "--input", "activate:start-playing")
     assert run["state"]["sceneVariables"]["agent_test"] is True, run
+
+
+def assert_play_diagnostics(project):
+    script = project / "Assets/Scripts/agent-test.lua"
+    menu = project / "Assets/UI/start-menu.ui"
+    original_script = script.read_bytes()
+    original_menu = menu.read_bytes()
+    command = ("--player", PLAYER, "--expect-scene", "startup")
+    try:
+        script.write_text("function(", encoding="utf-8")
+        failed = call("play", project, *command, code="player.failed")
+        assert failed["issues"] and failed["issues"][0]["code"] == "script.invalid", failed
+        assert failed["issues"][0]["line"] == 1, failed
+        script.write_text("return { on_event = function() error('Lua event failed') end }\n", encoding="utf-8")
+        menu.write_text(original_menu.decode("utf-8").replace("</body>",
+            '<button id="audit-event" data-action="script_event timeout-object audit">Audit</button></body>'),
+            encoding="utf-8")
+        replay = (*command, "--input", "activate:audit-event")
+        status = call("play", project, *replay)
+        expected = {"code": "script.runtime", "scene": "startup", "path": "Assets/Scripts/agent-test.lua",
+                    "object": "timeout-object", "event": "audit", "line": 1}
+        assert all(status["issues"][0][key] == value for key, value in expected.items()), status
+        log = project / ".cnovels/audit.log"
+        failed = call("play", project, *replay, "--strict", "--log", log, code="player.diagnostics")
+        assert failed["issues"] == status["issues"] and "Lua event failed" in log.read_text(encoding="utf-8"), failed
+        script.write_text("return { on_save = function() error('Lua save failed') end }\n", encoding="utf-8")
+        failed = call("play", project, *command, "--strict", code="player.diagnostics")
+        assert any(issue["event"] == "on_save" for issue in failed["issues"]), failed
+    finally:
+        script.write_bytes(original_script)
+        menu.write_bytes(original_menu)
+    replay = (*command, "--input", "activate:start-playing", "--strict")
+    mismatch = call("play", project, *replay, "--expect-state", "/sceneVariables/agent_test=false",
+                    code="player.assertion_failed")
+    assert mismatch["assertions"] == [{"path": "/sceneVariables/agent_test", "actual": True, "expected": False}]
+    profile = project / ".cnovels/audit-profile.json"
+    passed = call("play", project, *replay, "--expect-state", "/sceneVariables/agent_test=true",
+                  "--frames", "3", "--ticks", "3", "--profile-output", profile)
+    assert not passed["issues"] and passed["profile"]["frames"] == 3, passed
+    assert len(json.loads(profile.read_text(encoding="utf-8"))["frames"]) == 3
+
+
+def assert_asset_store(project):
+    command = ("--studio", STUDIO)
+    listed = call("assets", project, *command, "list", "--search", "Locked-Sprites")
+    assert any(package["id"] == "Redmoon-Games/Locked-Sprites" for package in listed["packages"]), listed
+    name = "Redmoon-Games/Locked-Sprites"
+    details = call("assets", project, *command, "show", name, "--version", "1.0.0")["package"]
+    relative = next(file for file in details["files"] if file.endswith("Map-Sprites/Redmoon-Idle.png"))
+    assert call("assets", project, *command, "install", name)["changed"]
+    assert (project / relative).is_file()
+    contents = project / details["folder"] / "author-notes.txt"
+    contents.write_text("Keep these notes", encoding="utf-8")
+    assert not call("assets", project, *command, "install", name)["changed"]
+    assert contents.read_text(encoding="utf-8") == "Keep these notes"
+    call("assets", project, *command, "show", name, "--version", "0.0.0", code="package.not_found")
 
 
 def assert_novel(project):
@@ -387,6 +451,8 @@ def main():
         assert agent(project, "status")["studio"]["phase"] == "disconnected" or os.name == "nt"
         with studio(project, "startup"):
             agent(project, "document", "--session", session, code="studio.session_changed")
+        assert_play_diagnostics(project)
+        assert_asset_store(project)
         assert_inspect(project)
         shared = root / "Shared"
         shutil.copytree(STARTER, shared, ignore=shutil.ignore_patterns(".cnovels", "Output"))

@@ -1538,6 +1538,29 @@ void InspectorPanel::setSelection(const Project* project,const Document* documen
         form.text(tr("Файл Lua"),"asset",data.value("asset",std::string{}),Form::InputKind::Script);
         if (scriptMode(data)==ScriptMode::Behavior && !node.contains("health"))
             form.row(tr("Запуск"),new QLabel(tr("Модуль поведения запускается у актёров с Health."),body));
+        if (!multiple && scriptMode(data)==ScriptMode::Gameplay)
+            form.button(tr("Параметры скрипта…"),[this,value=data.value("settings",Json::object()),
+                                                submit=form.submit("settings")] {
+                QDialog dialog(this);
+                dialog.setWindowTitle(tr("Параметры скрипта"));
+                dialog.resize(520,360);
+                QVBoxLayout layout(&dialog);
+                QPlainTextEdit json(string(value.dump(2)),&dialog);
+                layout.addWidget(&json);
+                QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog);
+                layout.addWidget(&buttons);
+                connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+                connect(&buttons,&QDialogButtonBox::accepted,&dialog,[&] {
+                    const auto settings=Json::parse(json.toPlainText().toStdString(),nullptr,false);
+                    if (!settings.is_object()) {
+                        QMessageBox::warning(&dialog,tr("Параметры скрипта"),tr("Укажите объект JSON."));
+                        return;
+                    }
+                    submit(settings);
+                    dialog.accept();
+                });
+                dialog.exec();
+            })->setObjectName("editScriptSettings");
         if (data.value("asset","").empty())
             form.button(tr("Создать из шаблона…"),[this,id=ids.front()]{ if (onCreateLua) onCreateLua(id); });
     });

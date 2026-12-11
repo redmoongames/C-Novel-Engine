@@ -26,7 +26,7 @@ struct AssetCatalog {
 
 enum class PackageState { Available, Imported, UpdateAvailable, Conflict };
 
-AssetCatalog assetCatalog(const fs::path& bundled, const fs::path& local);
+AssetCatalog assetCatalog(const fs::path& bundled,const fs::path& local,std::string_view version={});
 PackageState packageState(const Project& project, const AssetPackage& package);
 // The Studio caller holds its project save lock for additive updates.
 bool importAssetPackage(const Project& project, const AssetPackage& package);

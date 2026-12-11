@@ -29,21 +29,45 @@ NovelCast readNovelCast(const fs::path& projectRoot,const Json& data) {
             if (pose.empty() || picture.empty() || !view.poses.emplace(pose,picture).second)
                 throw std::runtime_error("Invalid or duplicate novel cast pose: "+sprite);
         }
+        const auto expressions=config.value("expressions",Json::object());
+        if (!expressions.is_object()) throw std::runtime_error("Novel cast expressions must be an object: "+id);
+        for (const auto& [name,expression]:expressions.items()) {
+            const auto sprite=image(expression.at("sprite").get<std::string>());
+            const auto portrait=image(expression.value("portrait",std::string{}));
+            if (name.empty() || sprite.empty()) throw std::runtime_error("Invalid novel expression: "+id+"."+name);
+            view.expressions.emplace(name,sprite);
+            if (!portrait.empty()) view.poses.insert_or_assign(sprite,portrait);
+        }
         result.characters.emplace(id,std::move(view));
     }
     return result;
 }
 
+NovelCast readProjectNovelCast(const Project& project) {
+    const auto characters=project.data.value("novelCharacters",Json::object());
+    return readNovelCast(project.root(),{{"schema",1},{"characters",characters}});
+}
+
 NovelCast readNovelView(const Project& project,const Json& canvas,const std::string* draft) {
-    if (!canvas.contains("novelView")) return {};
+    auto result=readProjectNovelCast(project);
+    if (!canvas.contains("novelView")) return result;
     if (sceneObjectType(canvas)!="Interface" || !canvas.at("novelView").is_object())
         throw std::runtime_error("Novel View requires a Canvas");
     const auto cast=canvas.at("novelView").value("cast",std::string{});
-    if (cast.empty()) return {};
+    if (cast.empty()) return result;
     const auto file=project.asset(cast);
     if (!cast.ends_with(novelCastSuffix))
         throw std::runtime_error("Novel View requires a .novel-cast.json file: "+cast);
-    return readNovelCast(project.root(),draft?Json::parse(*draft):readJson(file));
+    auto local=readNovelCast(project.root(),draft?Json::parse(*draft):readJson(file));
+    result.chatTitle=std::move(local.chatTitle);
+    for (auto& [id,view]:local.characters) {
+        auto& character=result.characters[id];
+        if (!view.avatar.empty()) character.avatar=std::move(view.avatar);
+        if (!view.portrait.empty()) character.portrait=std::move(view.portrait);
+        character.outgoing=view.outgoing;
+        for (auto& [sprite,portrait]:view.poses) character.poses.insert_or_assign(sprite,std::move(portrait));
+    }
+    return result;
 }
 
 }

@@ -1,0 +1,53 @@
+character mira "Мира"
+character nika "Ника"
+character driver "Водитель"
+character guard "Сторож"
+character passenger "Пассажир"
+image room "@package@/Art/room.png"
+image shadow "@package@/Art/shadow.png"
+image mira_waiting "@package@/Art/mira.png"
+image nika_waiting "@package@/Art/nika.png"
+image nika_surprised "@package@/Art/nika-surprised.png"
+
+# chapter: Последний автобус
+label start:
+    scene room
+    show driver mira_waiting at 13 78 layer 0
+    show guard nika_waiting at 28 76 layer 1
+    show passenger nika_waiting at 82 77 layer 1
+    show mira mira_waiting at 42 86 layer 2
+    show nika nika_waiting at 61 88 layer 3 with fade 0.3
+    bgm "@package@/Audio/window.wav"
+    "Последний автобус ушёл, и улица за окном опустела." id vn_window_arrival
+    input scene.player_name "Как к тебе обращаться?"
+    if scene.player_name == "":
+        set scene.player_name = "Саша"
+    voice "@package@/Audio/voice-ah.wav"
+    nika "А!" id vn_window_voice
+    nika "Привет, {scene.player_name}." id vn_window_greeting
+    mira "Мира подняла [style=wine]билет[/style] и осторожно разгладила его. На обороте кто-то начертил дорогу к остановке и поставил маленький крест у поворота. [page]Водитель знал эту дорогу, но посоветовал дождаться утра. Сторож тем временем проверил окно и показал нам на лампу. Её свет ещё можно было увидеть издалека." id vn_reading_ticket
+    background shadow with crossfade 0.3
+    pose nika nika_surprised
+    nika "Странно. Из коридора больше не видно окна." id vn_reading_corridor
+    menu id vn_reading_crossroads:
+        "Оставим свет, {scene.player_name}." id vn_window_stay:
+            set game.@light_flag@ = true
+        "Погасим лампу. Уже пора." id vn_window_leave:
+            set game.@light_flag@ = false
+        "Попросить водителя ещё раз назвать поворот, чтобы потом сверить его слова с отметкой на обороте билета и решить, стоит ли возвращаться к остановке утром." id vn_reading_route if game.@light_flag@:
+            driver "На первом повороте держитесь света." id vn_reading_driver
+        "Обсудить, кто стучал в дверь." id vn_reading_knock if profile.@ending_flag@ disable "Сначала пройдите сцену с погашенной лампой.":
+            mira "На этот раз посмотрим, кто там." id vn_reading_again
+            set game.@light_flag@ = false
+    if game.@light_flag@:
+        ending @story@_light_on
+        mira "Подожди. На улице пошёл снег." id vn_window_snow
+    else:
+        hide nika with fade 0.3
+        sfx "@package@/Audio/knock.wav"
+        bgm "@package@/Audio/depart.wav"
+        set profile.@ending_flag@ = true
+        ending @story@_light_out
+        nika "{scene.player_name}, кто-то стучит в дверь." id vn_window_knock
+    bgm stop
+    load_scene "@ending@"

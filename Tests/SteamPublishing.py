@@ -36,6 +36,9 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
     manifest_path = project / "project.cnproj"
     manifest = read(manifest_path)
     manifest["saveGame"] = True
+    manifest["profileVariables"] = {"returned": False}
+    manifest["novelEndings"] = {"first": "First ending"}
+    manifest["trackNovelRoutes"] = True
     achievements = {name: {"variable": f"earned_{name}"} for name in ("novel", "lua", "ui")}
     mappings = {name: f"ACH_{name.upper()}" for name in achievements}
     manifest["modules"] = {"achievements": {"version": 1, "entries": achievements}}
@@ -174,7 +177,10 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
     cloud = read(Path(report["autoCloudFile"]))
     assert {(rule["subdirectory"], rule["pattern"]) for rule in cloud["rootPaths"]} == {
         ("C-Novels/visual-novel-test", "save.json"), ("C-Novels/visual-novel-test/Saves", "slot-*.json"),
-        ("C-Novels/visual-novel-test", "read-novel-lines.json")}, cloud
+        ("C-Novels/visual-novel-test", "read-novel-lines.json"),
+        ("C-Novels/visual-novel-test", "novel-flags.json"),
+        ("C-Novels/visual-novel-test", "novel-endings.json"),
+        ("C-Novels/visual-novel-test", "novel-routes.json")}, cloud
     assert all(rule["osRestriction"] == "Cross-Platform" for rule in cloud["rootPaths"]), cloud
     assert {rule["newRoot"] for rule in cloud["rootOverrides"]} == {"MacAppSupport", "LinuxXdgDataHome"}, cloud
     assert not report["preflight"]["uploadConfigReady"] and len(report["preflight"]["blockers"]) == 2, report
