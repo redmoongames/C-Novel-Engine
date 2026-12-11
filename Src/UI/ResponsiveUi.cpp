@@ -908,7 +908,9 @@ void ResponsiveUi::open(std::string id,const UiDocument& document,bool takeFocus
     auto& ui=*impl_;
     const FileScope files(ui.root,ui.sources,ui.diagnostics);
     auto markup=renderableUiMarkup(document);
-    auto* loaded=ui.context->LoadDocumentFromMemory(markup,utf8(fs::weakly_canonical(document.path)));
+    // Match RmlUi's StreamFile path encoding when supplying a document from memory.
+    const auto source=Rml::StringUtilities::Replace(utf8(fs::weakly_canonical(document.path)),':','|');
+    auto* loaded=ui.context->LoadDocumentFromMemory(markup,source);
     if (!loaded) throw std::runtime_error("RmlUi could not open "+utf8(document.path));
     close(id);
     const auto focusDocument=takeFocus || ui.documents.empty() || document.modal;
