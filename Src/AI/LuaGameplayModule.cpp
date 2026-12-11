@@ -14,7 +14,7 @@ namespace {
 
 constexpr std::array callbackNames{"on_start","on_event","fixed_update","on_interact","on_enter_trigger","on_save","on_load",
                                    "on_item_added","on_item_removed","on_inventory_full","on_day_changed","on_phase_changed",
-                                   "on_quest_stage_changed","on_quest_completed"};
+                                   "on_quest_stage_changed","on_quest_completed","on_input"};
 
 void openLibraries(lua_State* state) {
     luaL_requiref(state,LUA_GNAME,luaopen_base,1);
@@ -29,6 +29,12 @@ void openLibraries(lua_State* state) {
     luaL_requiref(state,LUA_STRLIBNAME,luaopen_string,1);
     lua_pushnil(state);
     lua_setfield(state,-2,"dump");
+    lua_pop(state,1);
+    luaL_requiref(state,LUA_MATHLIBNAME,luaopen_math,1);
+    lua_pushnil(state);
+    lua_setfield(state,-2,"random");
+    lua_pushnil(state);
+    lua_setfield(state,-2,"randomseed");
     lua_pop(state,1);
 }
 

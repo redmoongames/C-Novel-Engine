@@ -9,6 +9,7 @@
   "startup": { "scene": "valley" },
   "scenes": {
     "valley": "Assets/Scenes/valley.scene",
+    "workshop": "Assets/Scenes/workshop.scene",
     "narrative_valley": "Assets/Scenes/narrative-valley.scene",
     "narrative_menu": "Assets/Scenes/narrative-menu.scene"
   },
@@ -17,6 +18,8 @@
     "herb_found": false,
     "errand_done": false
   },
+  "items": { "polishing-cloth": { "name": "Polishing cloth" } },
+  "containers": { "workshop-bag": { "capacity": 2 } },
   "modules": {
     "questLog": {
       "version": 1,

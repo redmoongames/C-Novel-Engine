@@ -7,7 +7,9 @@
 #include "Core/GameClock.hpp"
 #include "Core/Crafting.hpp"
 #include "Core/QuestBook.hpp"
+#include "Runtime/InputState.hpp"
 
+#include <SDL3/SDL_rect.h>
 #include <utility>
 
 namespace cn {
@@ -87,6 +89,13 @@ struct ScriptChanges {
     std::vector<ScriptEvent> events;
     std::vector<AudioEdit> audio;
     std::vector<std::pair<std::string,std::string>> animations;
+    bool handled=false;
+};
+
+struct PlayerCommand {
+    enum class Kind { Move, Cancel, Face };
+    Kind kind;
+    SDL_FPoint point{};
 };
 
 struct LuaGameplayOptions {
@@ -109,12 +118,17 @@ struct LuaGameplayOptions {
     std::function<bool(std::string_view)> audioSource;
     std::function<Json(std::string_view,bool)> entityQuery;
     std::function<bool(std::string_view,std::string_view)> animation;
+    std::function<std::optional<ActionState>(std::string_view)> input;
+    std::function<std::optional<float>(SDL_FPoint)> route;
+    std::function<std::string_view()> movement;
+    std::function<bool(PlayerCommand)> playerCommand;
+    const Json* settings=nullptr;
 };
 
 class LuaGameplay {
 public:
     enum class Callback { Start, Event, FixedUpdate, Interact, EnterTrigger, Save, Load, ItemAdded, ItemRemoved,
-                          InventoryFull, DayChanged, PhaseChanged, QuestStageChanged, QuestCompleted };
+                          InventoryFull, DayChanged, PhaseChanged, QuestStageChanged, QuestCompleted, Input };
 
     explicit LuaGameplay(const fs::path& path,const std::string* source=nullptr);
     bool has(Callback callback) const;
@@ -136,6 +150,7 @@ private:
     LuaEventEdit* events_=nullptr;
     LuaAudioEdit* audio_=nullptr;
     LuaAnimationEdit* animation_=nullptr;
+    const LuaGameplayOptions* options_=nullptr;
 };
 
 }

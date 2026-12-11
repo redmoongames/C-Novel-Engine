@@ -336,6 +336,10 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/Tests/PreviewTransport.py" "$<TARGET_FILE:cnovels_player>"
         "${cne_starter_project}" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
       set_tests_properties(cne_preview_transport PROPERTIES TIMEOUT 25)
+      add_test(NAME cne_top_down_work COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Tests/TopDownWork.py" "$<TARGET_FILE:cnovels_player>"
+        "${CMAKE_CURRENT_SOURCE_DIR}/Templates/Tutorials/TopDownRPG" "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Montserrat-Regular.ttf")
+      set_tests_properties(cne_top_down_work PROPERTIES TIMEOUT 60)
     endif()
     add_test(NAME cne_export_preparation COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/Tests/ExportPreparation.py"

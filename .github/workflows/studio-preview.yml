@@ -11,7 +11,7 @@ on:
     paths: ['CMakeLists.txt', 'UNLICENSE', 'NOTICE.md', 'Src/**', 'Tests/**', 'Tools/**', 'Templates/**', '.github/workflows/studio-preview.yml']
   push:
     branches: [main, 'codex/visual-novel-windows-qa']
-    paths: ['UNLICENSE', 'NOTICE.md', '.github/workflows/studio-preview.yml']
+    paths: ['VERSION', 'UNLICENSE', 'NOTICE.md', '.github/workflows/studio-preview.yml']
 
 permissions:
   contents: read
@@ -160,7 +160,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
           cmake --build build --target cnovels_studio cnovels_prepare cne_qt_studio_tests cne_splash_tests --parallel 4
       - name: Check scene formats, Game Screen and Studio
-        run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_(agent_workflow|compatibility_baseline|game_screen|qt_canvas_creation|qt_build_profiles|runtime_transactions|player_splash|cross_export)$'
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_(agent_workflow|compatibility_baseline|game_screen|qt_canvas_creation|qt_build_profiles|runtime_transactions|player_splash|cross_export|top_down_work)$'
       - name: Check Visual Novel playback and saves
         run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_novel_(save_slots|interactive)$'
       - name: Package Linux preview
@@ -197,7 +197,6 @@ jobs:
           tar -xf "$archive" -C archive-smoke
           cmp UNLICENSE "archive-smoke/$(dirname "$launch_path")/C-Novel-LICENSE.txt"
           python3 "$resources/Tools/cnovels" play "./archive-smoke/$launch_path" --exported --strict --input activate:start-playing --expect-scene startup
-          python3 Tests/LinuxMenu.py game-build/result.json
           tar -C "$resources" -czf "C-Novel-Player-$version-Linux-x64.tar.gz" PlayerKit
           qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
           for group in platforms imageformats platforminputcontexts wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do

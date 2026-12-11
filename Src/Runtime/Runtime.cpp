@@ -226,6 +226,67 @@ struct PlayerInput {
     std::map<SDL_JoystickID,std::unique_ptr<SDL_Gamepad,decltype(&SDL_CloseGamepad)>> devices;
     float deadzone=.22f;
 
+    using Source=std::pair<SDL_JoystickID,int>;
+    struct Action {
+        SDL_Scancode key;
+        SDL_GamepadButton button;
+        std::set<Source> held;
+        cn::ActionState pending,step;
+    };
+    std::array<Action,std::size(buttons)> actions{};
+
+    void press(Source source) {
+        for (auto& action:actions) {
+            if (source.second!=(source.first?int(action.button):int(action.key))) continue;
+            const auto first=action.held.empty();
+            if (action.held.insert(source).second && first) action.pending.pressed=true;
+        }
+    }
+
+    void updateHeld(Source source,bool disconnected=false) {
+        for (auto& action:actions) if (action.held.erase(source) && action.held.empty()) {
+            if (disconnected) action.pending={.cancelled=true};
+            else action.pending.released=true;
+        }
+    }
+
+    void disconnect(SDL_JoystickID device) {
+        for (const auto& action:actions) updateHeld({device,int(action.button)},true);
+        devices.erase(device);
+    }
+
+    void reset() {
+        for (auto& action:actions) {
+            const auto cancelled=!action.held.empty() || action.step.held || action.pending.cancelled;
+            action.held.clear();
+            action.pending={.cancelled=cancelled};
+            action.step={};
+        }
+    }
+
+    void beginStep() {
+        for (auto& action:actions) {
+            action.step=std::exchange(action.pending,{});
+            action.step.held=!action.held.empty();
+        }
+    }
+
+    void endStep() {
+        for (auto& action:actions) action.step={.held=!action.held.empty()};
+    }
+
+    std::optional<cn::ActionState> state(std::string_view name) const {
+        for (std::size_t index=0;index<actions.size();++index) {
+            if (buttons[index].name!=name) continue;
+            const auto& action=actions[index];
+            auto state=action.step;
+            state.held=!action.held.empty();
+            state.cancelled|=action.pending.cancelled;
+            return state;
+        }
+        return std::nullopt;
+    }
+
     void configure(const Json& manifest) {
         const auto config=manifest.value("input",Json::object());
         const auto keyboard=config.value("keyboard",Json::object());
@@ -244,16 +305,22 @@ struct PlayerInput {
             if (keyboard.contains(binding.name)) keymap.emplace(binding.key,SDL_SCANCODE_UNKNOWN);
         std::set<SDL_Scancode> assigned;
         std::set<SDL_GamepadButton> assignedPad;
-        for (const auto& binding:buttons) {
+        for (std::size_t index=0;index<actions.size();++index) {
+            const auto& binding=buttons[index];
+            auto& action=actions[index];
+            action.key=binding.key;
+            action.button=binding.button;
             if (keyboard.contains(binding.name)) {
                 const auto physical=key(keyboard.at(binding.name));
                 if (!assigned.insert(physical).second) throw std::runtime_error("Duplicate keyboard action binding");
                 keymap[physical]=binding.key;
+                action.key=physical;
             }
             if (gamepad.contains(binding.name)) {
                 const auto physical=button(gamepad.at(binding.name));
                 if (!assignedPad.insert(physical).second) throw std::runtime_error("Duplicate gamepad action binding");
                 padmap.emplace(physical,binding.key);
+                action.button=physical;
             }
         }
         for (const auto& binding:buttons)
@@ -408,7 +475,7 @@ struct SceneInstance : CameraView {
     std::map<std::string,std::set<std::string,std::less<>>,std::less<>> stateChoices;
     std::map<std::string,cn::VariableRef,std::less<>> stateVariables;
     Json objectStates=Json::object();
-    struct Entity { std::string tag; std::optional<SDL_FPoint> position; };
+    struct Entity { std::string tag; std::optional<SDL_FPoint> position; float rotation=0.f; };
     std::map<std::string,Entity,std::less<>> entities;
     struct Npc {
         cn::NpcRoutine routine;
@@ -433,6 +500,7 @@ struct SceneInstance : CameraView {
     Json combatNodes = Json::array();
     std::set<std::string,std::less<>> objectIds;
     std::vector<std::pair<std::string,std::string>> gameplayScripts;
+    std::map<std::string,Json,std::less<>> scriptSettings;
     std::vector<Trigger> triggers;
     struct Pickup { std::string id; SDL_FRect bounds; cn::ItemPickup item; };
     std::vector<Pickup> pickups;
@@ -767,7 +835,11 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
             if (const auto script=node.find("script");enabled && script!=node.end() &&
                 cn::scriptMode(*script)==cn::ScriptMode::Gameplay && script->value("enabled",true)) {
                 const auto asset=script->value("asset",std::string{});
-                if (!asset.empty()) level.gameplayScripts.emplace_back(id,asset);
+                if (!asset.empty()) {
+                    level.gameplayScripts.emplace_back(id,asset);
+                    if (const auto settings=script->find("settings");settings!=script->end())
+                        level.scriptSettings.emplace(id,*settings);
+                }
             }
             if (node.contains("children")) self(self,node.at("children"),enabled);
         }
@@ -791,7 +863,9 @@ SceneInstance load(const Project& project,const std::string& id,const cn::UiSour
             const auto position=node.contains("x") && node.contains("y")?
                 std::optional{SDL_FPoint{node.at("x"),node.at("y")}}:std::nullopt;
             const auto& id=node.at("id").get_ref<const std::string&>();
-            level.entities.emplace(id,SceneInstance::Entity{cn::objectTag(node),position});
+            const auto sprite=node.find("sprite");
+            const auto rotation=sprite!=node.end() && sprite->is_object()?sprite->value("rotation",0.f):0.f;
+            level.entities.emplace(id,SceneInstance::Entity{cn::objectTag(node),position,rotation});
             if (level.map() && node.contains("routine")) {
                 auto routine=cn::readNpcRoutine(node);
                 for (const auto& entry:routine.schedule)
@@ -1452,7 +1526,8 @@ public:
                     for (const auto& actor:story->placedActors)
                         placedActors.push_back({{"id",actor.id},{"image",actor.image},{"x",actor.position.x},{"y",actor.position.y},{"layer",actor.position.layer}});
                 cn::writeJson(opts.stateFile,{{"audioSources",audio},{"scene",level_.id},{"novel",novel_},{"frame",frame},
-                    {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},{"camera",{level_.width,level_.height}},
+                    {"paused",paused_},{"map",level_.mapId},{"pauseMenuOpen",pauseMenuOpen_},{"player",{level_.player.x,level_.player.y}},
+                    {"playerFacing",{level_.facing.x,level_.facing.y}},{"camera",{level_.width,level_.height}},
                     {"worldViewport",{viewport.x,viewport.y,viewport.w,viewport.h}},
                     {"novelBlock",block_},{"novelLine",line_},
                     {"novelText",story?novelText(story->text,story->textKey):std::string{}},
@@ -1653,6 +1728,13 @@ private:
     double worldTime_=0.;
     std::optional<std::uint32_t> simulationSeed_;
     PlayerInput playerInput_;
+    struct PlayerApproach {
+        std::string owner;
+        std::vector<SDL_FPoint> points;
+        std::size_t next=0;
+    };
+    std::optional<PlayerApproach> approach_;
+    std::map<std::string,std::string_view,std::less<>> approachResults_;
     std::string grabbedProp_;
     bool debugEnabled_=false,debugOpen_=false,debugMapGeometry_=false;
     std::string debugInput_,debugResult_;
@@ -1704,6 +1786,7 @@ private:
     void setPaused(bool paused) {
         if (paused_ == paused) return;
         paused_ = paused;
+        if (paused) resetGameplayInput();
         audio_.setPaused(AudioSystem::PauseReason::Studio, paused);
         if (paused) {
             if (previewHost_) previewHost_->clearKeys();
@@ -1726,6 +1809,7 @@ private:
         layout.order=std::numeric_limits<int>::max()-1;
         ui().open("pause",layout);
         pauseMenuOpen_=true;
+        resetGameplayInput();
         audio_.setPaused(AudioSystem::PauseReason::GameMenu, true);
         if (previewHost_) previewHost_->clearKeys();
         hover_.clear();
@@ -2129,10 +2213,11 @@ button:hover, button:focus { background-color: #487483; }
 
     bool runGameplay(GameplayInstance& instance,LuaGameplay::Callback callback,
                      std::string_view event={},float dt=0.f,const Json& payload=nullptr,
-                     std::string_view source={}) {
+                     std::string_view source={},bool* handled=nullptr) {
         if (!instance.script || !instance.script->has(callback)) return false;
         std::optional<PreparedScene> next;
         try {
+            std::vector<cn::PlayerCommand> commands;
             auto& local=session_.sceneVariables.at(level_.id);
             cn::MapPropEdit world(project_,level_.map()?&*level_.map():nullptr,level_.objectIds,level_.player,level_.combat());
             const auto changes=instance.script->run(callback,session_.gameVariables,local,{
@@ -2146,12 +2231,29 @@ button:hover, button:focus { background-color: #487483; }
                 .inventory=&session_.containers,.clock=&session_.clock,.timers=&instance.timers,.crafting=&session_.crafting,.quests=&session_.quests,
                 .eventsAvailable=true,.audioSource=[this](std::string_view id) { return level_.audioSources.contains(std::string(id)); },
                 .entityQuery=[this,&world](std::string_view selector,bool tag) { return queryEntities(level_,selector,tag,&world,level_.combat()); },
-                .animation=[this](std::string_view id,std::string_view clip) { return hasAnimation(level_,id,clip); }
+                .animation=[this](std::string_view id,std::string_view clip) { return hasAnimation(level_,id,clip); },
+                .input=[this](std::string_view name) { return playerInput_.state(name); },
+                .route=[this](SDL_FPoint point) { return playerRouteLength(point); },
+                .movement=[this,&instance]() -> std::string_view {
+                    if (approach_ && approach_->owner==instance.object) return "moving";
+                    const auto result=approachResults_.find(instance.object);
+                    return result==approachResults_.end()?"idle":result->second;
+                },
+                .playerCommand=[this,&commands](cn::PlayerCommand command) {
+                    if (!level_.map() || commands.size()>=4) return false;
+                    if (command.kind==cn::PlayerCommand::Kind::Move && (approach_ ||
+                        std::ranges::any_of(commands,[](const auto& queued) {
+                            return queued.kind==cn::PlayerCommand::Kind::Move;
+                        }))) return false;
+                    commands.push_back(command);
+                    return true;
+                },
+                .settings=scriptSettings(level_,instance.object)
             });
             const bool worldChanged=world.changed();
             const bool variablesChanged=!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty();
             if (!changes.loadScene.empty()) {
-                if (changes.slot || changes.entityState || !changes.animations.empty())
+                if (changes.slot || changes.entityState || !changes.animations.empty() || !commands.empty())
                     throw std::runtime_error("A Lua callback cannot combine a scene transition with a slot, state or animation change");
                 auto state=sceneState();
                 applyScriptVariables(changes,state.game,state.variables.at(level_.id));
@@ -2197,10 +2299,12 @@ button:hover, button:focus { background-color: #487483; }
                 if (variablesChanged || worldChanged || changes.entityState) syncWorld();
                 for (const auto& [id,clip]:changes.animations) playAnimation(level_,id,clip);
                 for (const auto& edit:changes.audio) applyAudioEdit(edit);
+                for (const auto command:commands) applyPlayerCommand(instance.object,command);
                 if (changes.slot && runSlotRequest(*changes.slot)) return true;
                 if ((variablesChanged || worldChanged || changes.scriptState || changes.entityState || changes.inventory || changes.clock) &&
                     callback!=LuaGameplay::Callback::FixedUpdate && source.empty()) checkpoint();
             }
+            if (handled) *handled=changes.handled;
         } catch (const std::exception& error) {
             reportScriptIssue("script.runtime",level_.id,instance.object,instance.asset,error.what(),event);
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,"%s (%s): %s",instance.object.c_str(),instance.asset.c_str(),error.what());
@@ -2256,6 +2360,24 @@ button:hover, button:focus { background-color: #487483; }
         return false;
     }
 
+    bool hasInputHandler() const {
+        return std::ranges::any_of(gameplay_,[](const auto& entry) {
+            return entry.script && entry.script->has(LuaGameplay::Callback::Input);
+        });
+    }
+
+    bool dispatchInteractionInput() {
+        if (!playerInput_.state("interact")->pressed || novelBlocksGameplay() || !hasInputHandler()) return false;
+        const auto generation=sceneGeneration_;
+        for (auto& entry:gameplay_) {
+            bool handled=false;
+            if (runGameplay(entry,LuaGameplay::Callback::Input,"interact",0.f,nullptr,{},&handled)) return true;
+            if (handled || !worldRunning()) return false;
+        }
+        interact();
+        return sceneGeneration_!=generation;
+    }
+
     void queueNotices(const std::vector<GameplayNotice>& events) {
         for (const auto& event:events) {
             if (notices_.size()>=256) break;
@@ -2288,9 +2410,9 @@ button:hover, button:focus { background-color: #487483; }
         }
     }
 
-    bool dispatchScriptEvents() {
-        const auto count=std::min<std::size_t>(scriptEvents_.size(),64);
-        for (std::size_t i=0;i<count;++i) {
+    bool dispatchScriptEvents(bool sameStep=false) {
+        const auto count=sameStep?64:std::min<std::size_t>(scriptEvents_.size(),64);
+        for (std::size_t i=0;i<count && !scriptEvents_.empty();++i) {
             const auto [name,payload,scope]=std::move(scriptEvents_.front());
             scriptEvents_.pop_front();
             if (questAction(name,false)) { syncWorld(); checkpoint(); }
@@ -2342,7 +2464,8 @@ button:hover, button:focus { background-color: #487483; }
                         .entityQuery=[&](std::string_view selector,bool tag) {
                             return queryEntities(next,selector,tag,&world,next.combat());
                         },
-                        .animation=[&](std::string_view id,std::string_view clip) { return hasAnimation(next,id,clip); }
+                        .animation=[&](std::string_view id,std::string_view clip) { return hasAnimation(next,id,clip); },
+                        .settings=scriptSettings(next,entry.object)
                     });
                     if (restoring && !changes.loadScene.empty())
                         throw std::runtime_error("A Lua hook cannot change the scene while restoring a save");
@@ -2485,6 +2608,8 @@ button:hover, button:focus { background-color: #487483; }
         struct Opening { int& depth; ~Opening() { --depth; } };
         const Opening opening{++sceneOpenDepth_};
         ++sceneGeneration_;
+        resetGameplayInput();
+        approachResults_.clear();
         audio_.unloadScene();
         closeMenu();
         closePauseMenu();
@@ -3197,7 +3322,8 @@ button:hover, button:focus { background-color: #487483; }
             if (!entry.script || !entry.script->has(LuaGameplay::Callback::Save)) continue;
             try {
                 const auto changes=entry.script->run(LuaGameplay::Callback::Save,session_.gameVariables,session_.sceneVariables.at(level_.id),
-                    {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock});
+                    {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock,
+                     .settings=scriptSettings(level_,entry.object)});
                 if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
                     throw std::runtime_error("on_save may only change script save data: "+entry.object);
                 if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;
@@ -4202,7 +4328,7 @@ button:hover, button:focus { background-color: #487483; }
             if (!position && combat) position=combat->actorPosition(id);
             if (!position && entity) position=entity->position;
             if (!position && !entity) return Json(nullptr);
-            Json item={{"id",id},{"tag",entity?entity->tag:"Untagged"}};
+            Json item={{"id",id},{"tag",entity?entity->tag:"Untagged"},{"rotation",entity?entity->rotation:0.f}};
             if (position) {
                 item["x"]=position->x;
                 item["y"]=position->y;
@@ -4221,6 +4347,11 @@ button:hover, button:focus { background-color: #487483; }
             for (const auto& [id,prop]:level.map()->props)
                 if (!level.entities.contains(id)) entities.push_back(find(id,nullptr));
         return entities;
+    }
+
+    static const Json* scriptSettings(const SceneInstance& level,std::string_view object) {
+        const auto settings=level.scriptSettings.find(object);
+        return settings==level.scriptSettings.end()?nullptr:&settings->second;
     }
 
     void rebuildObjectStates(SceneInstance& level,const Json& game,const Json& local,const Json& requested,const Json& props,
@@ -4341,6 +4472,7 @@ button:hover, button:focus { background-color: #487483; }
             !cn::canWalk(*level_.map(),playerBody(point.x,point.y)) ||
             (level_.combat() && !level_.combat()->playerCanMove(point,point))) return false;
         grabbedProp_.clear();
+        finishApproach("cancelled");
         level_.player=point;
         level_.walkTime=0.f;
         return true;
@@ -5072,7 +5204,7 @@ button:hover, button:focus { background-color: #487483; }
         return lights;
     }
 
-    void gamepadButton(SDL_GamepadButton button,bool pressed) {
+    void gamepadButton(SDL_GamepadButton button,bool pressed,SDL_JoystickID device=std::numeric_limits<SDL_JoystickID>::max()) {
         const auto binding=playerInput_.padmap.find(button);
         auto key=binding==playerInput_.padmap.end()?SDL_SCANCODE_UNKNOWN:binding->second;
         SDL_Keymod modifier=SDL_KMOD_NONE;
@@ -5107,17 +5239,21 @@ button:hover, button:focus { background-color: #487483; }
                     if (level_.elements[focus_].tag=="button" && visible(level_.elements[focus_])) break;
                 }
             }
-        } else handle(virtualKey,true);
+        } else handle(virtualKey,PlayerInput::Source{device,int(button)});
     }
 
-    void handle(const SDL_Event& original,bool gamepad=false) {
+    void handle(const SDL_Event& original,std::optional<PlayerInput::Source> gamepad={}) {
         if (original.type==SDL_EVENT_GAMEPAD_ADDED) { playerInput_.add(original.gdevice.which); return; }
-        if (original.type==SDL_EVENT_GAMEPAD_REMOVED) { playerInput_.devices.erase(original.gdevice.which); return; }
+        if (original.type==SDL_EVENT_GAMEPAD_REMOVED) { playerInput_.disconnect(original.gdevice.which); return; }
         if (original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN || original.type==SDL_EVENT_GAMEPAD_BUTTON_UP) {
-            gamepadButton(static_cast<SDL_GamepadButton>(original.gbutton.button),original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN);
+            gamepadButton(static_cast<SDL_GamepadButton>(original.gbutton.button),original.type==SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                          original.gbutton.which);
             return;
         }
         auto event=original;
+        if (event.type==SDL_EVENT_WINDOW_FOCUS_LOST) resetGameplayInput();
+        if (event.type==SDL_EVENT_KEY_UP)
+            playerInput_.updateHeld(gamepad.value_or(PlayerInput::Source{0,int(original.key.scancode)}));
         if (!gamepad && !debugOpen_ && (event.type==SDL_EVENT_KEY_DOWN || event.type==SDL_EVENT_KEY_UP) &&
             !(event.key.mod & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)))
             if (const auto binding=playerInput_.keymap.find(event.key.scancode);binding!=playerInput_.keymap.end())
@@ -5252,6 +5388,7 @@ button:hover, button:focus { background-color: #487483; }
             return;
         }
         if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) return;
+        playerInput_.press(gamepad.value_or(PlayerInput::Source{0,int(original.key.scancode)}));
         const auto key = event.key.scancode;
         if (key == SDL_SCANCODE_ESCAPE) {
             if (const auto* novel=activeNovel(); novel && !textNovel_ && novel->script.value("closeOnEscape",false)) closeNovel();
@@ -5316,7 +5453,7 @@ button:hover, button:focus { background-color: #487483; }
         }
         if (key == SDL_SCANCODE_E) {
             if (novelBlocksGameplay()) { nextLine(); return; }
-            interact();
+            if (!hasInputHandler()) interact();
         }
         if (key==SDL_SCANCODE_DELETE && level_.map() && session_.health>0 && !novelBlocksGameplay())
             demolishConstruction();
@@ -5333,6 +5470,92 @@ button:hover, button:focus { background-color: #487483; }
     bool walk(float x, float y) const {
         return cn::canWalk(*level_.map(), playerBody(x,y)) &&
             (!level_.combat() || level_.combat()->playerCanMove(level_.player,{x,y}));
+    }
+
+    bool playerRouteSegment(SDL_FPoint from,SDL_FPoint to) const {
+        return cn::clearPlayerRoute(*level_.map(),from,to) &&
+            (!level_.combat() || level_.combat()->playerCanMove(from,to));
+    }
+
+    std::vector<SDL_FPoint> playerRoute(SDL_FPoint goal) const {
+        const auto* map=level_.map();
+        if (!map || map->playerSpeed<=0.f || !grabbedProp_.empty() || session_.health<=0) return {};
+        return cn::findRoute(*map,level_.player,goal,[this](SDL_FPoint from,SDL_FPoint to) {
+            return playerRouteSegment(from,to);
+        });
+    }
+
+    std::optional<float> playerRouteLength(SDL_FPoint goal) const {
+        const auto route=playerRoute(goal);
+        if (route.empty()) return std::nullopt;
+        auto point=level_.player;
+        float distance=0.f;
+        for (const auto next:route) {
+            distance+=std::hypot(next.x-point.x,next.y-point.y);
+            point=next;
+        }
+        return distance;
+    }
+
+    void finishApproach(std::string_view outcome) {
+        if (!approach_) return;
+        approachResults_[approach_->owner]=outcome;
+        approach_.reset();
+        level_.walkTime=0.f;
+    }
+
+    void resetGameplayInput() {
+        playerInput_.reset();
+        finishApproach("cancelled");
+    }
+
+    void applyPlayerCommand(const std::string& owner,cn::PlayerCommand command) {
+        using Kind=cn::PlayerCommand::Kind;
+        if (command.kind==Kind::Cancel) {
+            if (approach_ && approach_->owner==owner) finishApproach("cancelled");
+        } else if (command.kind==Kind::Face) {
+            if (!approach_) {
+                const auto [x,y]=command.point;
+                const auto threshold=std::max(std::abs(x),std::abs(y))*.41421356f;
+                level_.facing={(x>threshold)-(x<-threshold),(y>threshold)-(y<-threshold)};
+            }
+        } else if (approach_) {
+            if (approach_->owner!=owner) approachResults_[owner]="blocked";
+        } else {
+            auto route=playerRoute(command.point);
+            if (route.empty()) approachResults_[owner]="blocked";
+            else approach_=PlayerApproach{owner,std::move(route)};
+        }
+    }
+
+    void stepApproach(float distance,float dt) {
+        const auto generation=sceneGeneration_;
+        auto remaining=distance;
+        while (approach_ && remaining>0.f) {
+            if (approach_->next==approach_->points.size()) {
+                finishApproach("arrived");
+                return;
+            }
+            const auto goal=approach_->points[approach_->next];
+            const auto point=level_.player;
+            const auto gap=std::hypot(goal.x-point.x,goal.y-point.y);
+            if (gap<=.001f) {
+                ++approach_->next;
+                continue;
+            }
+            const auto step=std::min({gap,remaining,2.f});
+            const SDL_FPoint next{std::lerp(point.x,goal.x,step/gap),std::lerp(point.y,goal.y,step/gap)};
+            if (!playerRouteSegment(point,next)) { finishApproach("blocked"); return; }
+            if (move(next.x-point.x,next.y-point.y,dt*step/distance)) {
+                if (generation==sceneGeneration_) finishApproach("cancelled");
+                return;
+            }
+            if (std::hypot(level_.player.x-next.x,level_.player.y-next.y)>.001f) {
+                finishApproach("blocked");
+                return;
+            }
+            remaining-=step;
+        }
     }
 
     void grabProp() {
@@ -5512,7 +5735,9 @@ button:hover, button:focus { background-color: #487483; }
         }
         const auto input=worldInput();
         for (unsigned tick=0;tick<ticks;++tick) {
+            playerInput_.beginStep();
             stepWorld(static_cast<float>(step),input);
+            playerInput_.endStep();
             if (sceneGeneration_!=generation || !worldRunning()) { worldTime_=0.; break; }
         }
     }
@@ -5527,7 +5752,7 @@ button:hover, button:focus { background-color: #487483; }
             performActions(pending.actions,pending.source,pending.onEnter);
             if (sceneGeneration_!=generation) return;
         }
-        if (!worldRunning()) return;
+        if (!worldRunning() || dispatchInteractionInput() || !worldRunning()) return;
         if (session_.clock.enabled()) {
             const auto previousDay=session_.clock.day();
             const auto previousPhase=session_.clock.phase();
@@ -5539,7 +5764,7 @@ button:hover, button:focus { background-color: #487483; }
         ++level_.world->ticks;
         const auto viewport=level_.worldViewport();
         level_.world->effects.step(dt,activeWeather(),viewport.w,viewport.h);
-        stepAnimations();
+        if (stepAnimations() && (dispatchScriptEvents(true) || !worldRunning())) return;
         stepNpcs(dt);
         speedBoost_=std::max(0.f,speedBoost_-dt);
         if (level_.combat()) {
@@ -5556,15 +5781,18 @@ button:hover, button:focus { background-color: #487483; }
                 syncWorld();
                 checkpoint();
             }
-            if (level_.combat()->lives()==0) { level_.walkTime=0; return; }
+            if (level_.combat()->lives()==0) { finishApproach("cancelled"); level_.walkTime=0; return; }
         }
         if (stepWorldItems(dt)) checkpoint();
         const auto length=std::hypot(input.x,input.y);
-        if (length == 0) { level_.walkTime = 0; return; }
         const auto drag=(grabbedProp_.empty()?1.f:level_.portable.at(grabbedProp_).speedFactor)*
             (carriedStack()?level_.carry->speedFactor:1.f);
         const auto distance=dt*level_.map()->playerSpeed*(speedBoost_>0.f?1.25f:1.f)*(playerUpgrade("lightBoots")?1.1f:1.f)*drag;
-        move(input.x/length*distance,input.y/length*distance,dt);
+        if (length>0.f) {
+            finishApproach("cancelled");
+            move(input.x/length*distance,input.y/length*distance,dt);
+        } else if (approach_ && distance>0.f) stepApproach(distance,dt);
+        else level_.walkTime=0.f;
     }
 
     const cn::Weather* activeWeather() const {
@@ -5580,7 +5808,8 @@ button:hover, button:focus { background-color: #487483; }
         return result;
     }
 
-    void stepAnimations() {
+    bool stepAnimations() {
+        bool immediate=false;
         for (auto& [id,animation]:level_.animations) {
             if (animation.clip.empty()) continue;
             const auto& clip=animation.data.clips.at(animation.clip);
@@ -5593,10 +5822,13 @@ button:hover, button:focus { background-color: #487483; }
                 tick=0;
             }
             const auto& frame=clip.frames[index];
-            if (tick++==0 && !frame.event.empty() && scriptEvents_.size()<256)
+            if (tick++==0 && !frame.event.empty() && scriptEvents_.size()<256) {
                 scriptEvents_.push_back({frame.event,{{"object",id},{"clip",animation.clip},
                     {"frame",index},{"payload",frame.payload}}});
+                immediate|=frame.immediate;
+            }
         }
+        return immediate;
     }
 
     void submitAnimations(std::vector<std::string_view>& suppressed) {

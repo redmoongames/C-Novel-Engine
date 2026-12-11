@@ -151,6 +151,7 @@ struct Context {
     LuaEventEdit** events;
     LuaAudioEdit** audio;
     LuaAnimationEdit** animation;
+    const LuaGameplayOptions** activeOptions;
 };
 
 MapPropEdit* activeWorld(lua_State* state) {
@@ -298,7 +299,64 @@ int invoke(lua_State* state) {
     lua_setfield(state,-2,"audio");
     LuaAnimationEdit::push(state,context.animation);
     lua_setfield(state,-2,"animation");
+    lua_createtable(state,0,1);
+    lua_pushlightuserdata(state,context.activeOptions);
+    lua_pushcclosure(state,[](lua_State* state) {
+        const auto* options=*static_cast<const LuaGameplayOptions**>(lua_touserdata(state,lua_upvalueindex(1)));
+        const auto name=stringArgument(state,1);
+        const auto input=options && options->input?options->input(name):std::nullopt;
+        if (!input) { lua_pushnil(state); return 1; }
+        lua_createtable(state,0,4);
+        lua_pushboolean(state,input->pressed); lua_setfield(state,-2,"pressed");
+        lua_pushboolean(state,input->held); lua_setfield(state,-2,"held");
+        lua_pushboolean(state,input->released); lua_setfield(state,-2,"released");
+        lua_pushboolean(state,input->cancelled); lua_setfield(state,-2,"cancelled");
+        return 1;
+    },1);
+    lua_setfield(state,-2,"action");
+    lua_setfield(state,-2,"input");
+    lua_createtable(state,0,5);
+    const auto playerMethod=[&](const char* name,lua_CFunction callback) {
+        lua_pushlightuserdata(state,context.activeOptions);
+        lua_pushcclosure(state,callback,1);
+        lua_setfield(state,-2,name);
+    };
+    playerMethod("route",[](lua_State* state) {
+        const auto* options=*static_cast<const LuaGameplayOptions**>(lua_touserdata(state,lua_upvalueindex(1)));
+        const auto point=pointArgument(state,1);
+        const auto distance=options && options->route?options->route(point):std::nullopt;
+        if (distance) lua_pushnumber(state,*distance);
+        else lua_pushnil(state);
+        return 1;
+    });
+    playerMethod("movement",[](lua_State* state) {
+        const auto* options=*static_cast<const LuaGameplayOptions**>(lua_touserdata(state,lua_upvalueindex(1)));
+        const auto status=options && options->movement?options->movement():std::string_view("idle");
+        lua_pushlstring(state,status.data(),status.size());
+        return 1;
+    });
+    const std::pair<const char*,PlayerCommand::Kind> commands[]={{"move_to",PlayerCommand::Kind::Move},
+        {"cancel",PlayerCommand::Kind::Cancel},{"face",PlayerCommand::Kind::Face}};
+    for (const auto& [name,kind]:commands) {
+        lua_pushlightuserdata(state,context.activeOptions);
+        lua_pushinteger(state,static_cast<int>(kind));
+        lua_pushcclosure(state,[](lua_State* state) {
+            const auto* options=*static_cast<const LuaGameplayOptions**>(lua_touserdata(state,lua_upvalueindex(1)));
+            const auto kind=static_cast<PlayerCommand::Kind>(lua_tointeger(state,lua_upvalueindex(2)));
+            const auto point=kind==PlayerCommand::Kind::Cancel?SDL_FPoint{}:pointArgument(state,1);
+            const bool valid=std::isfinite(point.x) && std::isfinite(point.y) &&
+                (kind!=PlayerCommand::Kind::Face || point.x!=0.f || point.y!=0.f);
+            lua_pushboolean(state,valid && options && options->playerCommand && options->playerCommand({kind,point}));
+            return 1;
+        },2);
+        lua_setfield(state,-2,name);
+    }
+    lua_setfield(state,-2,"player");
     const auto& options=context.options;
+    if (options.settings) {
+        pushJson(state,*options.settings);
+        lua_setfield(state,-2,"settings");
+    }
     if (!options.source.empty()) {
         lua_pushlstring(state,options.source.data(),options.source.size());
         lua_setfield(state,-2,"event_source");
@@ -412,7 +470,7 @@ std::vector<std::pair<std::string,std::string>> readModuleActions(lua_State* sta
     return actions;
 }
 
-ScriptChanges readChanges(lua_State* state) {
+ScriptChanges readChanges(lua_State* state,LuaGameplay::Callback callback) {
     ScriptChanges changes;
     if (lua_isnil(state,1)) return changes;
     if (!lua_istable(state,1)) throw std::runtime_error("A Lua callback must return a table or nil");
@@ -422,6 +480,8 @@ ScriptChanges readChanges(lua_State* state) {
         if (key=="game") changes.game=readVariables(state,lua_gettop(state));
         else if (key=="scene") changes.scene=readVariables(state,lua_gettop(state));
         else if (key=="actions") changes.actions=readModuleActions(state,lua_gettop(state));
+        else if (key=="handled" && callback==LuaGameplay::Callback::Input && lua_isboolean(state,-1))
+            changes.handled=lua_toboolean(state,-1);
         else if (key=="load_scene") {
             changes.loadScene=readString(state,-1);
             if (changes.loadScene.empty()) throw std::runtime_error("load_scene requires a scene ID");
@@ -926,8 +986,9 @@ ScriptChanges LuaGameplay::run(Callback callback,const Json& game,const Json& sc
     events_=&events;
     audio_=&audio;
     animation_=&animation;
+    options_=&options;
     const Context context{game,scene,options,&world_,&canvas_,&save_,&entities_,&inventory_,&time_,&timers_,
-                          &crafting_,&quests_,&events_,&audio_,&animation_};
+                          &crafting_,&quests_,&events_,&audio_,&animation_,&options_};
     auto* state=vm_.state();
     struct ResetContext {
         lua_State* state;
@@ -943,6 +1004,7 @@ ScriptChanges LuaGameplay::run(Callback callback,const Json& game,const Json& sc
         LuaEventEdit*& events;
         LuaAudioEdit*& audio;
         LuaAnimationEdit*& animation;
+        const LuaGameplayOptions*& options;
         ~ResetContext() {
             lua_settop(state,0);
             world=nullptr;
@@ -957,16 +1019,17 @@ ScriptChanges LuaGameplay::run(Callback callback,const Json& game,const Json& sc
             events=nullptr;
             audio=nullptr;
             animation=nullptr;
+            options=nullptr;
         }
     };
-    const ResetContext reset{state,world_,canvas_,save_,entities_,inventory_,time_,timers_,crafting_,quests_,events_,audio_,animation_};
+    const ResetContext reset{state,world_,canvas_,save_,entities_,inventory_,time_,timers_,crafting_,quests_,events_,audio_,animation_,options_};
     lua_pushcfunction(state,invoke);
     lua_pushlightuserdata(state,const_cast<Context*>(&context));
     lua_pushinteger(state,static_cast<lua_Integer>(callback));
     lua_pushinteger(state,module_.callbacks.at(static_cast<size_t>(callback)));
     lua_pushinteger(state,module_.self);
     if (LuaVm::call(state,4,1)!=LUA_OK) throw std::runtime_error(LuaVm::error(state));
-    auto changes=readChanges(state);
+    auto changes=readChanges(state,callback);
     changes.canvases=std::move(canvas.changes);
     changes.scriptState=std::move(save.changed);
     changes.slot=save.request;
