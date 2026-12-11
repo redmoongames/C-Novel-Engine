@@ -1,4 +1,13 @@
 {
+  "Оформление игры…": "Apparence du jeu…",
+  "Оформление игры": "Apparence du jeu",
+  "Отображаемое имя": "Nom affiché",
+  "Издатель": "Éditeur",
+  "Номер сборки": "Numéro de build",
+  "По версии игры": "Utiliser la version du jeu",
+  "Иконка приложения": "Icône de l’application",
+  "Выберите иконку приложения": "Choisir une icône d’application",
+  "Изображения PNG (*.png)": "Images PNG (*.png)",
   "Рэдмун-тян": "Redmoon-tan",
   "        Источники и тени": "        Lumières et ombres",
   "        Композиция света": "        Composition de l’éclairage",

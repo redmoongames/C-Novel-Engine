@@ -2,6 +2,11 @@ name: Build Studio desktop previews
 
 on:
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: Run only the Linux job
+        type: boolean
+        default: false
   pull_request:
     paths: ['CMakeLists.txt', 'UNLICENSE', 'NOTICE.md', 'Src/**', 'Tests/**', 'Tools/**', 'Templates/**', '.github/workflows/studio-preview.yml']
   push:
@@ -13,6 +18,7 @@ permissions:
 
 jobs:
   windows:
+    if: ${{ !inputs.linux_only }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -221,6 +227,10 @@ jobs:
           python3 "$resources/Tools/cnovels" play Templates/Starter --strict --input activate:start-playing --expect-scene startup
           python3 "$resources/Tools/cnovels" assets Templates/Starter show Redmoon-Games/Locked-Sprites
           tar -czf "C-Novel-Studio-$version-Linux-x64.tar.gz" "$package"
+      - name: Check Linux x64 application menu
+        run: |
+          test "$(uname -m)" = x86_64
+          python3 Tests/LinuxMenu.py game-build/result.json
       - uses: actions/upload-artifact@v4
         with:
           name: studio-linux-x64

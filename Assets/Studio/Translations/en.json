@@ -1,4 +1,13 @@
 {
+  "Оформление игры…": "Game Appearance…",
+  "Оформление игры": "Game Appearance",
+  "Отображаемое имя": "Display Name",
+  "Издатель": "Publisher",
+  "Номер сборки": "Build Number",
+  "По версии игры": "Use Game Version",
+  "Иконка приложения": "Application Icon",
+  "Выберите иконку приложения": "Choose an application icon",
+  "Изображения PNG (*.png)": "PNG Images (*.png)",
   "Настроить Steam": "Configure Steam",
   "Настроить достижения": "Configure Achievements",
   "Добавьте игровые достижения в одноимённом ассете.": "Add game achievements in the Achievements asset.",

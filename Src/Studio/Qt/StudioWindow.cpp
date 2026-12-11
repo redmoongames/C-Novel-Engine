@@ -59,6 +59,7 @@
 #include <QLockFile>
 #include <QHeaderView>
 #include <QImage>
+#include <QPixmap>
 #include <QRegularExpression>
 #include <QTableWidget>
 #include <QPushButton>
