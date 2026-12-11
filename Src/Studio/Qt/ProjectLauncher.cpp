@@ -584,7 +584,7 @@ QWidget* ProjectLauncher::buildLearning(bool quickStart) {
         auto* title=label(tr("Привет! Я Рэдмун-тян"),"launcherIntroTitle",banner);
         title->setWordWrap(true);
         greeting->addWidget(title);
-        auto* text=label(tr("Добро пожаловать в C-Novel Studio! Выбери учебный проект и посмотри, как устроены диалоги, бои и интерактивные объекты."),
+        auto* text=label(tr("Добро пожаловать в C Novel! Выбери учебный проект и посмотри, как устроены диалоги, бои и интерактивные объекты."),
                          "launcherIntroDetail",banner);
         text->setWordWrap(true);
         greeting->addWidget(text);
@@ -772,7 +772,7 @@ void ProjectLauncher::addWelcome(QVBoxLayout* layout,QWidget* content,QLabel* ve
     body->addWidget(next,0,Qt::AlignRight);
 
     const auto retranslate=[this,heading,detail,caption,next,version,illustration] {
-        heading->setText(tr("Добро пожаловать в C-Novel-Studio!"));
+        heading->setText(tr("Добро пожаловать в C Novel!"));
         detail->setText(tr("Спасибо, что скачали движок."));
         caption->setText(tr("Выберите язык интерфейса"));
         next->setText(tr("Продолжить"));

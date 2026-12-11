@@ -1143,6 +1143,7 @@ Json NovelSession::snapshot(const NovelProgram& program) const {
     auto result=Json{{"version",1},{"revision",program.revision},{"cursor",cursor_},{"returns",returns_},
             {"background",frame_.background},{"portrait",frame_.portrait},{"voice",frame_.voice},
             {"sprites",frame_.sprites},{"actors",frame_.actors}};
+    if (program.legacySaveCompatibility) result["compatibility"]=*program.legacySaveCompatibility;
     const auto& resume=program.instructions.at(cursor_-1).resumeKey;
     if (!resume.empty()) {
         std::vector<std::string> calls;
