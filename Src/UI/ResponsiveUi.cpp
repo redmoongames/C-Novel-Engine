@@ -7,6 +7,7 @@
 #include "stb_image.h"
 
 #include <RmlUi/Core.h>
+#include <RmlUi/Core/StyleSheetContainer.h>
 #include "FontEngineInterfaceHarfBuzz.h"
 
 #include <algorithm>
@@ -562,6 +563,9 @@ struct ResponsiveUi::Impl final : Rml::EventListener {
         document->SetProperty("height",std::to_string(h)+"px");
     }
     std::vector<std::string> actions,diagnostics;
+    std::map<std::string,std::string> documentMarkup;
+    Json lastInput;
+    std::string lastAction;
     std::string language,languageBadge;
     bool languageMenu=false;
     std::function<std::string(const std::string&)> translate;
@@ -903,11 +907,13 @@ ResponsiveUi::~ResponsiveUi()=default;
 void ResponsiveUi::open(std::string id,const UiDocument& document,bool takeFocus) {
     auto& ui=*impl_;
     const FileScope files(ui.root,ui.sources,ui.diagnostics);
-    auto* loaded=ui.context->LoadDocumentFromMemory(renderableUiMarkup(document),utf8(fs::weakly_canonical(document.path)));
+    auto markup=renderableUiMarkup(document);
+    auto* loaded=ui.context->LoadDocumentFromMemory(markup,utf8(fs::weakly_canonical(document.path)));
     if (!loaded) throw std::runtime_error("RmlUi could not open "+utf8(document.path));
     close(id);
     const auto focusDocument=takeFocus || ui.documents.empty() || document.modal;
     ui.documents.emplace(id,loaded);
+    ui.documentMarkup.emplace(id,std::move(markup));
     if (document.frame) {
         ui.frames.emplace(id,*document.frame);
         const auto dimensions=ui.context->GetDimensions();
@@ -939,6 +945,7 @@ void ResponsiveUi::close(const std::string& id) {
     if (found==ui.documents.end()) return;
     found->second->Close();
     ui.documents.erase(found);
+    ui.documentMarkup.erase(id);
     ui.frames.erase(id);
     ui.viewports.erase(id);
     ui.cameras.erase(id);
@@ -1001,6 +1008,7 @@ void ResponsiveUi::clear() {
     ui.viewports.clear();
     ui.cameras.clear();
     ui.documents.clear();
+    ui.documentMarkup.clear();
     ui.actions.clear();
     ui.languageMenu=false;
     ui.model.DirtyVariable("language_menu");
@@ -1011,6 +1019,38 @@ void ResponsiveUi::setSourceOverrides(UiSources sources) {
     Rml::Factory::ClearStyleSheetCache();
     Rml::Factory::ClearTemplateCache();
     impl_->sources=std::move(sources);
+}
+
+std::vector<std::string> ResponsiveUi::reloadStyleOverrides(UiSources sources) {
+    auto& ui=*impl_;
+    std::vector<std::string> diagnostics;
+    const FileScope files(ui.root,sources,diagnostics);
+    Rml::Factory::ClearStyleSheetCache();
+    Rml::Factory::ClearTemplateCache();
+    std::vector<std::pair<Rml::ElementDocument*,Rml::SharedPtr<Rml::StyleSheetContainer>>> prepared;
+    for (const auto& [id,markup]:ui.documentMarkup) {
+        auto* document=ui.documents.at(id);
+        auto* candidate=ui.context->LoadDocumentFromMemory(markup,document->GetSourceURL());
+        if (!candidate) {
+            diagnostics.push_back("Could not reload styles for "+document->GetSourceURL());
+            break;
+        }
+        Rml::SharedPtr<Rml::StyleSheetContainer> styles;
+        if (const auto* parsed=candidate->GetStyleSheetContainer()) {
+            styles=std::make_shared<Rml::StyleSheetContainer>();
+            styles->MergeStyleSheetContainer(*parsed);
+        }
+        candidate->Close();
+        prepared.emplace_back(document,std::move(styles));
+    }
+    if (diagnostics.empty()) {
+        for (auto& [document,styles]:prepared) document->SetStyleSheetContainer(std::move(styles));
+        ui.sources=std::move(sources);
+    } else {
+        Rml::Factory::ClearStyleSheetCache();
+        Rml::Factory::ClearTemplateCache();
+    }
+    return diagnostics;
 }
 void ResponsiveUi::setLanguage(std::string language) {
     // The shaper's language map uses primary BCP 47 tags. Explicit RML lang and dir still apply.
@@ -1338,6 +1378,10 @@ bool ResponsiveUi::pointer(const SDL_Event& event,SDL_FPoint position,SDL_Keymod
     if (event.type==SDL_EVENT_WINDOW_MOUSE_LEAVE) { ui.context->ProcessMouseLeave(); return false; }
     ui.context->ProcessMouseMove(int(position.x),int(position.y),flags);
     auto* hit=ui.context->GetElementAtPoint({position.x,position.y});
+    if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN || event.type==SDL_EVENT_MOUSE_WHEEL) {
+        ui.lastInput={{"type",event.type==SDL_EVENT_MOUSE_WHEEL?"wheel":"pointer"},
+                      {"target",hit?hit->GetAddress():Rml::String{}},{"position",{position.x,position.y}}};
+    }
     if (event.type==SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button==SDL_BUTTON_RIGHT &&
         hit && ui.itemContext(hit)) return true;
     auto consumed=false;
@@ -1364,6 +1408,9 @@ bool ResponsiveUi::key(const SDL_Event& event) {
     const auto id=keyId(event.key.scancode);
     auto* modal=ui.modalLayer();
     auto* focus=ui.context->GetFocusElement();
+    if (event.type==SDL_EVENT_KEY_DOWN && !event.key.repeat)
+        ui.lastInput={{"type","key"},{"key",SDL_GetScancodeName(event.key.scancode)},
+                      {"target",focus?focus->GetAddress():Rml::String{}}};
     const bool confirmFocusedButton=id==Rml::Input::KI_RETURN && modal && focus &&
         focus->GetOwnerDocument()==modal && focus->GetTagName()=="button" &&
         focus->IsVisible(true) && !disabledAction(focus);
@@ -1413,7 +1460,10 @@ bool ResponsiveUi::key(const SDL_Event& event) {
         tag=="input" || tag=="textarea" || tag=="select";
 }
 
-std::vector<std::string> ResponsiveUi::takeActions() { return std::exchange(impl_->actions,{}); }
+std::vector<std::string> ResponsiveUi::takeActions() {
+    if (!impl_->actions.empty()) impl_->lastAction=impl_->actions.back();
+    return std::exchange(impl_->actions,{});
+}
 bool ResponsiveUi::activate(const std::string& elementId,const std::string& documentId) {
     auto* modal=impl_->modalLayer();
     auto* element=modal && documentId.empty()?modal->GetElementById(elementId):
@@ -1463,8 +1513,70 @@ std::optional<UiProperty> ResponsiveUi::property(const std::string& elementId,co
         info.selector=property->source->rule_name;
         info.line=property->source->line_number;
     }
-    info.inlineStyle=element->GetLocalProperty(name)!=nullptr;
+    info.inlineStyle=element->GetLocalStyleProperties().contains(Rml::StyleSheetSpecification::GetPropertyId(name));
     return info;
+}
+
+std::optional<UiLayout> ResponsiveUi::layout(const std::string& elementId) const {
+    auto* element=impl_->element(elementId,true);
+    if (!element) return std::nullopt;
+    const auto outer=element->GetAbsoluteOffset(Rml::BoxArea::Border);
+    const auto border=element->GetBox().GetSize(Rml::BoxArea::Border);
+    const auto inner=element->GetAbsoluteOffset(Rml::BoxArea::Content);
+    const auto content=element->GetBox().GetSize(Rml::BoxArea::Content);
+    return UiLayout{{outer.x,outer.y,border.x,border.y},{inner.x,inner.y,content.x,content.y},
+                    {std::max(0.f,element->GetScrollWidth()-element->GetClientWidth()),
+                     std::max(0.f,element->GetScrollHeight()-element->GetClientHeight())}};
+}
+
+Json ResponsiveUi::inspect(std::optional<SDL_FPoint> point) const {
+    const auto& ui=*impl_;
+    const auto dimensions=ui.context->GetDimensions();
+    auto* hit=point?ui.context->GetElementAtPoint({point->x,point->y}):nullptr;
+    auto* focus=ui.context->GetFocusElement();
+    Json result={{"size",{dimensions.x,dimensions.y}},{"density",ui.context->GetDensityIndependentPixelRatio()},
+                 {"documents",Json::array()},{"lastInput",ui.lastInput},{"lastAction",ui.lastAction}};
+    std::size_t visited=0;
+    const auto element=[&](auto& self,Rml::Element* part,unsigned depth)->Json {
+        ++visited;
+        const auto origin=part->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const auto border=part->GetBox().GetSize(Rml::BoxArea::Border);
+        const auto contentOrigin=part->GetAbsoluteOffset(Rml::BoxArea::Content);
+        const auto content=part->GetBox().GetSize(Rml::BoxArea::Content);
+        auto styles=Json::object();
+        for (const auto* name:{"display","position","flex-direction","width","height","min-width","min-height",
+                                "max-width","max-height","margin-left","margin-right","margin-top","margin-bottom",
+                                "padding-left","padding-right","padding-top","padding-bottom","overflow-x","overflow-y",
+                                "background-color","color","decorator"}) {
+            const auto* property=part->GetProperty(name);
+            if (!property) continue;
+            auto entry=Json{{"value",property->ToString()}};
+            if (property->source) entry.update({{"file",property->source->path},{"selector",property->source->rule_name},
+                                                {"line",property->source->line_number}});
+            entry["inline"]=part->GetLocalStyleProperties().contains(Rml::StyleSheetSpecification::GetPropertyId(name));
+            styles[name]=std::move(entry);
+        }
+        auto attributes=Json::object();
+        for (const auto& [key,value]:part->GetAttributes())
+            if (key.starts_with("data-") || key=="class") attributes[key]=value.Get<Rml::String>();
+        auto row=Json{{"id",part->GetId()},{"tag",part->GetTagName()},{"address",part->GetAddress()},
+                      {"bounds",{origin.x,origin.y,border.x,border.y}},
+                      {"content",{contentOrigin.x,contentOrigin.y,content.x,content.y}},
+                      {"overflow",{std::max(0.f,part->GetScrollWidth()-part->GetClientWidth()),
+                                    std::max(0.f,part->GetScrollHeight()-part->GetClientHeight())}},
+                      {"visible",part->IsVisible(true)},{"focused",part==focus},{"picked",part==hit},
+                      {"styles",std::move(styles)},{"attributes",std::move(attributes)},{"children",Json::array()}};
+        for (int i=0;i<part->GetNumChildren() && depth<48 && visited<512;++i)
+            row["children"].push_back(self(self,part->GetChild(i),depth+1));
+        return row;
+    };
+    for (const auto& [id,document]:ui.documents) {
+        if (visited>=512) break;
+        result["documents"].push_back({{"id",id},{"activeModal",document==ui.modalLayer()},
+                                       {"tree",element(element,document,0)}});
+    }
+    result["truncated"]=visited>=512;
+    return result;
 }
 
 std::vector<std::string> ResponsiveUi::takeDiagnostics() { return std::exchange(impl_->diagnostics,{}); }

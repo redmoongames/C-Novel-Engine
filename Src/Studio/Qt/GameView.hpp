@@ -5,7 +5,13 @@
 #include <QImage>
 #include <QHash>
 #include <QTimer>
+#include <QPointer>
 #include <QWidget>
+
+class QDialog;
+class QLabel;
+class QPlainTextEdit;
+class QTreeWidget;
 
 namespace cn::studio::qt {
 
@@ -18,6 +24,9 @@ public:
     void receiveFrames(QByteArray bytes);
     void beginProfile();
     void finishProfile(Json* capture=nullptr);
+    std::uint64_t requestUiInspection(std::optional<QPointF> point={});
+    Json uiInspection(std::uint64_t id);
+    void openUiInspector();
 
 protected:
     bool focusNextPrevChild(bool next) override;
@@ -36,6 +45,7 @@ private:
     void send(Json event);
     bool sendKey(QKeyEvent*,bool down);
     void sendButton(QMouseEvent*,bool down);
+    void updateUiInspector();
 
     fs::path session_;
     QByteArray partialFrame_;
@@ -51,6 +61,14 @@ private:
     Json input_=Json::array();
     std::optional<Json> motion_;
     unsigned packet_=0;
+    QPointer<QDialog> uiInspector_;
+    QLabel* uiInspectionSummary_=nullptr;
+    QTreeWidget* uiInspectionTree_=nullptr;
+    QPlainTextEdit* uiInspectionDetails_=nullptr;
+    std::uint64_t uiInspectionId_=0,uiInspectionShown_=0;
+    QSizeF uiInspectionSceneSize_;
+    QRectF uiInspectionHighlight_;
+    bool pickUi_=false;
 };
 
 }

@@ -1356,6 +1356,7 @@ public:
             }
             cn::FrameProfile sample;
             sample.frame=++frameSerial;
+            if (previewHost_ && frameSerial%6==0) reloadPreviewStyles(opts.preview);
             auto* profile=profilePath.empty()?nullptr:&sample;
             cn::ProfileTimer frameTimer(profile?&sample.totalMs:nullptr);
             cn::ProfileTimer updateTimer(profile?&sample.updateMs:nullptr);
@@ -1380,6 +1381,7 @@ public:
             uiTimer.stop();
             if (!level_.gameScreen) drawScanlines(level_,scanlines_,drewUi);
             if (debugOpen_) drawDebugConsole();
+            if (previewHost_ && frameSerial%3==0) inspectPreviewUi(opts.preview,frameSerial);
             if (!opts.screenshot.empty() && (!opts.frames || frame+1>=opts.frames)) {
                 std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> image(
                     SDL_RenderReadPixels(renderer_.get(),nullptr),SDL_DestroySurface);
@@ -1664,6 +1666,61 @@ private:
 
     bool paused_ = false,pauseMenuOpen_=false;
     std::optional<PreviewHost> previewHost_;
+    std::uint64_t uiInspectionRequest_=0;
+    std::uint64_t styleReloadRequest_=0;
+
+    void reloadPreviewStyles(const fs::path& session) {
+        const auto requestPath=session/"ui-style-request.json";
+        if (!fs::is_regular_file(requestPath)) return;
+        try {
+            const auto request=cn::readJson(requestPath);
+            const auto id=request.at("id").get<std::uint64_t>();
+            if (id<=styleReloadRequest_) return;
+            auto candidate=uiOverrides_;
+            for (const auto& [name,source]:request.at("styles").items()) {
+                const auto path=project_.asset(name);
+                if (path.extension()!=".rcss" || !cn::containsPath(project_.root()/"Assets",path))
+                    throw std::runtime_error("Expected a style sheet in preview Assets");
+                candidate[fs::weakly_canonical(path)]=source.get<std::string>();
+            }
+            auto issues=ui().reloadStyleOverrides(candidate);
+            if (issues.empty()) uiOverrides_=std::move(candidate);
+            cn::writeJson(session/"ui-style-result.json",{{"id",id},{"ok",issues.empty()},{"issues",issues}});
+            styleReloadRequest_=id;
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot reload preview styles: %s",error.what());
+        }
+    }
+
+    void inspectPreviewUi(const fs::path& session,std::uint64_t frame) {
+        const auto requestPath=session/"ui-inspect-request.json";
+        if (!fs::is_regular_file(requestPath)) return;
+        try {
+            const auto request=cn::readJson(requestPath);
+            const auto id=request.at("id").get<std::uint64_t>();
+            if (id<=uiInspectionRequest_) return;
+            std::optional<SDL_FPoint> point;
+            if (request.contains("point")) {
+                const auto coordinates=request.at("point").get<std::array<float,2>>();
+                point=SDL_FPoint{coordinates[0],coordinates[1]};
+            }
+            auto result=ui_?ui_->inspect(point):cn::Json{{"documents",cn::Json::array()}};
+            result.update({{"id",id},{"frame",frame},{"scene",level_.id},{"locale",language_}});
+            const auto reload=session/"ui-style-result.json";
+            if (fs::is_regular_file(reload)) result["styleReload"]=cn::readJson(reload);
+            std::unique_ptr<SDL_Surface,decltype(&SDL_DestroySurface)> image(
+                SDL_RenderReadPixels(renderer_.get(),nullptr),SDL_DestroySurface);
+            const auto bitmap=session/("ui-inspect-"+std::to_string(id)+".bmp");
+            if (!image || !SDL_SaveBMP(image.get(),bitmap.string().c_str()))
+                throw std::runtime_error(SDL_GetError());
+            cn::writeJson(session/"ui-inspect.json",result);
+            std::error_code cleanup;
+            if (uiInspectionRequest_) fs::remove(session/("ui-inspect-"+std::to_string(uiInspectionRequest_)+".bmp"),cleanup);
+            uiInspectionRequest_=id;
+        } catch (const std::exception& error) {
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot inspect preview UI: %s",error.what());
+        }
+    }
 
     void setPaused(bool paused) {
         if (paused_ == paused) return;

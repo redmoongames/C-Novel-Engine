@@ -5,6 +5,7 @@
 #include "Studio/ProjectEditSession.hpp"
 #include "UI/ResponsiveUi.hpp"
 #include "Core/Prefab.hpp"
+#include "Studio/Qt/AssetFileHistory.hpp"
 
 #include "World/Map2D.hpp"
 
@@ -53,7 +54,6 @@ class InspectorPanel;
 class HierarchyPanel;
 enum class HierarchyCommand;
 class AssetEditor;
-class AssetFileHistory;
 class AssetStorePanel;
 class BuildPanel;
 class AssetTree;
@@ -109,11 +109,19 @@ private:
     void openAsset(const std::string& id);
     void loadAssetTab(const std::string& tab);
     void createUiAsset();
+    void importUiAsset(bool reimport=false);
+    Json importUiPackage(const Json& options,bool plan,const std::string& confirmation,
+                         const std::string& scene={},const std::string& revision={});
+    std::string sceneRevision(const Document& document) const;
+    void checkUiImportUndo(const AssetFileHistory::StagedFolder& folder,const std::string& scene,
+                           const Json& updated,bool saved) const;
+    void closeUiImportTabs(const fs::path& folder);
     void createNovelAsset();
     void createLuaScript(const std::string& target={});
     void saveObjectPrefab(const std::string& target);
     void addObjectPrefab(const std::string& asset);
     void refreshUiEditors();
+    void sendPreviewStyles();
     UiSources uiSourceOverrides() const;
     struct SceneTab;
     Document readSceneDocument(const std::string& id,bool reportRecovery=false);
@@ -290,6 +298,7 @@ private:
     };
     std::optional<PendingProjectSave> pendingProjectSave_;
     std::set<Document::HistoryGroup> unsavedSceneGroups_;
+    std::map<Document::HistoryGroup,AssetFileHistory::StagedFolder> uiImportHistory_;
     std::map<std::string,AssetEditor*> assetEditors_;
     AssetEditor* activeAsset_=nullptr;
     Document* document_=nullptr;
@@ -367,6 +376,9 @@ private:
     Json agentPreview_=nullptr;
     std::unique_ptr<QTemporaryDir> preview_;
     QTimer previewStopTimer_, combatPreviewTimer_;
+    QTimer previewStyleTimer_;
+    std::uint64_t previewStyleRevision_=0;
+    std::uint64_t previewStyleReported_=0;
     QAction* combatGuides_=nullptr;
     QAction* projectAudio_=nullptr;
     QAction* projectStartup_=nullptr;

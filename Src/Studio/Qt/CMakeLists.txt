@@ -2,7 +2,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Concurrent Xml)
 
 add_library(cne_qt_studio_ui STATIC
   AssetEditor.cpp AssetFileHistory.cpp AssetStorePanel.cpp AssetTree.cpp BuildPanel.cpp HierarchyPanel.cpp InspectorControls.cpp InspectorPanel.cpp InteractionEditor.cpp MapCanvas.cpp NovelTextEditor.cpp ProjectCreationPage.cpp ProjectLauncher.cpp
-  FrameProfiler.cpp GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioStartup.cpp StudioTheme.cpp StudioTilePalette.cpp StudioTranslator.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp Workspace.cpp)
+  FrameProfiler.cpp GameUiInspector.cpp GameView.cpp RoomPanel.cpp SmartTileEditor.cpp StudioAgent.cpp StudioComponentFiles.cpp StudioMapEditor.cpp StudioStartup.cpp StudioTheme.cpp StudioTilePalette.cpp StudioTranslator.cpp StudioWindow.cpp TileAtlasModel.cpp UiEditor.cpp UiImport.cpp Workspace.cpp)
 target_link_libraries(cne_qt_studio_ui PUBLIC cne_studio_core cne_ui SDL3_ttf::SDL3_ttf Qt6::Widgets Qt6::Concurrent Qt6::Xml PRIVATE cne_project_preparation cne_scripting)
 if(APPLE)
   target_sources(cne_qt_studio_ui PRIVATE AssetStoreWebView.mm)

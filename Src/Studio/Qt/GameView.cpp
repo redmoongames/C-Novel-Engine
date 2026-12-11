@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 
 #include <QFocusEvent>
+#include <QDialog>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -60,6 +61,7 @@ void GameView::start(fs::path session) {
     finish();
     session_=std::move(session);
     timer_.start();
+    if (uiInspector_) requestUiInspection();
     update();
 }
 
@@ -74,6 +76,11 @@ void GameView::finish() {
     input_.clear();
     motion_.reset();
     packet_=0;
+    uiInspectionId_=0;
+    uiInspectionShown_=0;
+    pickUi_=false;
+    unsetCursor();
+    if (uiInspector_) updateUiInspector();
     update();
 }
 
@@ -98,6 +105,13 @@ void GameView::paintEvent(QPaintEvent*) {
         ProfileTimer paint(time);
         painter.setRenderHint(QPainter::SmoothPixmapTransform,false);
         painter.drawImage(frameRect(),image_);
+        if (uiInspector_ && uiInspector_->isVisible() && uiInspectionSceneSize_.width()>0 && !uiInspectionHighlight_.isEmpty()) {
+            const auto box=frameRect();
+            const auto sx=box.width()/uiInspectionSceneSize_.width(),sy=box.height()/uiInspectionSceneSize_.height();
+            painter.setPen(QPen(QColor(102,228,251),2));
+            painter.drawRect(QRectF(box.x()+uiInspectionHighlight_.x()*sx,box.y()+uiInspectionHighlight_.y()*sy,
+                                    uiInspectionHighlight_.width()*sx,uiInspectionHighlight_.height()*sy));
+        }
     }
     else {
         painter.setPen(palette().color(QPalette::WindowText));
@@ -116,6 +130,7 @@ void GameView::poll() {
             // The player can close while an input batch is being published.
         }
     }
+    if (uiInspector_) updateUiInspector();
 }
 
 void GameView::receiveFrames(QByteArray bytes) {
@@ -227,6 +242,17 @@ void GameView::sendButton(QMouseEvent* event,bool down) {
 }
 
 void GameView::mousePressEvent(QMouseEvent* event) {
+    if (pickUi_) {
+        const auto box=frameRect();
+        const auto point=event->position();
+        if (box.contains(point)) {
+            pickUi_=false;
+            unsetCursor();
+            requestUiInspection(QPointF((point.x()-box.x())*image_.width()/box.width(),
+                                       (point.y()-box.y())*image_.height()/box.height()));
+        }
+        return;
+    }
     setFocus(Qt::MouseFocusReason);
     sendButton(event,true);
 }

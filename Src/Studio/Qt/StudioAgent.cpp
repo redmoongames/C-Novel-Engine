@@ -7,6 +7,7 @@
 #include "Studio/Qt/AssetEditor.hpp"
 #include "Studio/Qt/AssetFileHistory.hpp"
 #include "Studio/Qt/BuildPanel.hpp"
+#include "Studio/Qt/GameView.hpp"
 #include "Studio/Qt/Workspace.hpp"
 
 #include <QApplication>
@@ -29,7 +30,10 @@ const Json& protocol() {
     return spec;
 }
 
-std::string draftRevision(const Project& project,const Document& document) {
+}
+
+std::string StudioWindow::sceneRevision(const Document& document) const {
+    const auto& project=*project_;
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(QByteArray::fromStdString(document.data.dump()));
     hash.addData(QByteArray::fromStdString(readText(document.path)));
@@ -51,6 +55,8 @@ std::string draftRevision(const Project& project,const Document& document) {
     }
     return hash.result().toHex().toStdString();
 }
+
+namespace {
 
 std::string textRevision(const std::string& draft,const std::string& disk) {
     const auto bytes=QByteArray::fromStdString(Json::array({draft,disk}).dump());
@@ -157,6 +163,17 @@ Json StudioWindow::agentRequest(const Json& request,const std::string& token) {
         fs::create_directories(image.parent_path());
         if (!grab().save(QString::fromStdU16String(image.u16string()))) throw std::runtime_error("Cannot write Studio screenshot");
         return {{"ok",true},{"path",image.string()},{"state",agentState()}};
+    } else if (action=="inspect-ui") {
+        const auto data=request.value("data",Json::object());
+        if (data.contains("captureId")) return gameView_->uiInspection(data.at("captureId").get<std::uint64_t>());
+        if (player_.state()==QProcess::NotRunning)
+            return {{"ok",false},{"code","player.offline"},{"error","Start Play Preview to inspect the UI"}};
+        std::optional<QPointF> point;
+        if (data.contains("point")) {
+            const auto xy=data.at("point").get<std::array<double,2>>();
+            point=QPointF(xy[0],xy[1]);
+        }
+        return {{"ok",true},{"ready",false},{"captureId",gameView_->requestUiInspection(point)}};
     } else if (action=="select-tab" || action=="close-tab" || action=="move-tab") {
         const auto& layout=workspace_->layout();
         if (!layout.groupWith(id)) throw std::runtime_error("Choose an open tab");
@@ -196,6 +213,9 @@ Json StudioWindow::agentRequest(const Json& request,const std::string& token) {
     } else if (action=="asset" || action=="edit-asset" || action=="create-asset" || action=="move-asset" || action=="create-folder" ||
                action=="create-scene" || action=="references" || action=="asset-undo" || action=="asset-redo")
         return agentProjectRequest(action,request);
+    else if (action=="import-ui")
+        return importUiPackage(request.at("data"),request.value("plan",false),request.value("confirm",std::string{}),
+                               scene,request.value("revision",std::string{}));
     else {
         auto target=scene.empty()?sceneId_:scene;
         if (target.empty() && action=="save" && request.value("data",Json::object()).value("scope",std::string{})=="project")
@@ -213,7 +233,7 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
         auto saved=existing==documents_.end()?std::optional{readSceneDocument(scene)}:std::nullopt;
         auto& document=saved?*saved:existing->second.document;
         auto result=Json{{"ok",true},{"source",saved && !saved->dirty()?"disk":"draft"},{"scene",scene},
-                         {"revision",draftRevision(*project_,document)},{"undoOperation",document.historyOperation(false)},
+                         {"revision",sceneRevision(document)},{"undoOperation",document.historyOperation(false)},
                          {"redoOperation",document.historyOperation(true)},{"state",agentState()}};
         if (id.empty()) result["document"]=document.data;
         else if (const auto* node=findNode(document.data.at("objects"),id)) result["node"]=*node;
@@ -233,7 +253,7 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
     loadSceneTab(scene);
     auto& document=documents_.at(scene).document;
     const auto expected=request.value("revision",std::string{});
-    const auto before=draftRevision(*project_,document);
+    const auto before=sceneRevision(document);
     if (!expected.empty() && expected!=before)
         return {{"ok",false},{"code","document.conflict"},{"error","The scene or its resources changed"},{"revision",before}};
     if (action!="play" && readText(document.path)!=document.baseRevision())
@@ -253,7 +273,7 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
         const auto track=[&](const fs::path& path) { files.insert(path.lexically_relative(project_->root()).generic_string()); };
         for (const auto& entry:scenes) {
             const auto& target=documents_.at(entry).document;
-            revisions[entry]=draftRevision(*project_,target);
+            revisions[entry]=sceneRevision(target);
             if (sceneNeedsSave(target)) {
                 auto sceneData=target.data;
                 const JsonWriter collect=[&](const fs::path& path,const Json&){ track(path); };
@@ -325,7 +345,7 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
             if (candidate==stages.end()) {
                 loadSceneTab(target);
                 const auto& original=documents_.at(target).document;
-                const auto revision=draftRevision(*project_,original);
+                const auto revision=sceneRevision(original);
                 if (!revisions.contains(target))
                     return {{"ok",false},{"code","document.revision_required"},{"error","Supply a revision for every scene in the batch"},{"scene",target}};
                 if (revisions.at(target)!=revision || readText(original.path)!=original.baseRevision())
@@ -369,7 +389,7 @@ Json StudioWindow::agentSceneRequest(const Json& request,const std::string& scen
         }
     }
     if (!result.contains("ok")) result["ok"]=true;
-    result["revision"]=draftRevision(*project_,document);
+    result["revision"]=sceneRevision(document);
     result["state"]=agentState();
     return result;
 }

@@ -342,15 +342,32 @@ void responsiveComponentsWorkflow(const fs::path& starter,const fs::path& font) 
     require(directory.isValid(),"Temporary project directory must be available");
     const auto project=cn::Project::create(fs::path(directory.path().toStdU16String()),"Component Test",starter);
     const auto asset=project.asset("Assets/UI/component-test.ui");
-    const auto original=R"(<rml version="2" role="rpg"><body style="width: 100%; height: 100%;">
-        <div id="panel" style="display: block; width: 120px; height: 80px;"><p id="label">Hello</p></div>
+    QImage atlas(28,28,QImage::Format_RGBA8888);
+    atlas.fill(QColor(48,88,102));
+    for (int i=0;i<24;++i) {
+        atlas.setPixelColor(i,0,QColor(153,219,178));
+        atlas.setPixelColor(0,i,QColor(214,176,112));
+    }
+    require(atlas.save(QString::fromStdU16String(project.asset("Assets/UI/component-atlas.png").u16string())),
+            "The test atlas must be saved in the temporary project");
+    const auto stylesheet=project.asset("Assets/UI/component-shared.rcss");
+    const std::string originalStyle=".panel-shared { background-color: #203529; }\n";
+    cn::writeText(stylesheet,originalStyle);
+    const auto original=R"(<rml version="2" role="rpg"><head><link type="text/rcss" href="component-shared.rcss"/></head>
+        <body style="width: 100%; height: 100%; font-family: cnovel;">
+        <div id="panel" class="panel-shared" data-cn-image="Assets/UI/component-atlas.png" data-cn-region="0 0 24 24"
+            style="display: block; width: 120px; height: 80px;"><p id="label">Hello</p></div>
         </body></rml>)";
     cn::writeText(asset,original);
     auto* source=new QPlainTextEdit;
     source->setPlainText(QString::fromUtf8(original));
     cn::studio::qt::UiEditor editor(asset,project,font,source);
+    std::string updatedStyle;
+    editor.editStyle=[&](const fs::path& path,const std::string& before,const std::string& after){
+        if (fs::equivalent(path,stylesheet) && before==originalStyle) updatedStyle=after;
+    };
     editor.show();
-    editor.selectElement("0/0");
+    editor.selectElement("1/0");
     QPushButton* menuButton=nullptr;
     require(QTest::qWaitFor([&]{ return (menuButton=editor.findChild<QPushButton*>("ui.addComponent")); },1000) && menuButton->menu(),
             "A responsive panel must expose component authoring");
@@ -369,11 +386,61 @@ void responsiveComponentsWorkflow(const fs::path& starter,const fs::path& font) 
     QMetaObject::invokeMethod(top,"editingFinished");
     require(source->toPlainText().contains("data-cn-slices=\"12 4 4 4\"") && cn::readText(asset)==original,
             "Inspector edits must go into the shared UI draft");
+    auto* visualSlices=editor.findChild<QPushButton*>("ui.nineSlice.edit");
+    require(visualSlices,"The 9-slice editor must be available from the Inspector");
+    bool checkedSlices=false;
+    QTimer::singleShot(0,&editor,[&]{
+        auto* dialog=editor.findChild<QDialog*>("ui.nineSlice.dialog");
+        auto* field=dialog?dialog->findChild<QSpinBox*>("ui.nineSlice.dialog.0"):nullptr;
+        auto* accept=dialog?dialog->findChild<QDialogButtonBox*>():nullptr;
+        auto* density=dialog?dialog->findChild<QComboBox*>():nullptr;
+        if (!field || !accept || !density) {
+            if (dialog) dialog->reject();
+            return;
+        }
+        if (const auto output=qEnvironmentVariable("CNOVELS_UI_VERIFICATION"); !output.isEmpty())
+            dialog->grab().save(output+"/nine-slice-1x.png");
+        field->setValue(22);
+        checkedSlices=!accept->button(QDialogButtonBox::Ok)->isEnabled();
+        density->setCurrentIndex(1);
+        field->setValue(8);
+        checkedSlices=checkedSlices && accept->button(QDialogButtonBox::Ok)->isEnabled();
+        if (const auto output=qEnvironmentVariable("CNOVELS_UI_VERIFICATION"); !output.isEmpty())
+            dialog->grab().save(output+"/nine-slice-2x.png");
+        accept->button(QDialogButtonBox::Ok)->click();
+    });
+    visualSlices->click();
+    require(checkedSlices && source->toPlainText().contains("data-cn-slices=\"8 4 4 4\""),
+            "Visual 9-slice must validate atlas edges at 2x and commit the corrected draft");
+    bool reviewedPresets=false;
+    QTimer::singleShot(0,&editor,[&]{
+        if (auto* dialog=editor.findChild<QDialog*>("uiCanvasSizeReview")) {
+            const auto labels=dialog->findChildren<QLabel*>();
+            reviewedPresets=std::ranges::count_if(labels,[](const QLabel* label){ return label->property("presetFrame").toBool(); })==4;
+            if (const auto output=qEnvironmentVariable("CNOVELS_UI_VERIFICATION"); !output.isEmpty())
+                dialog->grab().save(output+"/studio-presets.png");
+            dialog->reject();
+        }
+    });
+    editor.findChild<QPushButton*>("uiCanvasReviewSizes")->click();
+    require(reviewedPresets,"All responsive presets must be accessible from the layout editor");
+    auto* sharedStyle=editor.findChild<QPushButton*>("uiEditSharedStyle");
+    require(sharedStyle && sharedStyle->menu() && !sharedStyle->menu()->actions().isEmpty(),
+            "The computed stylesheet property must expose its shared rule");
+    QTimer::singleShot(0,&editor,[&]{
+        if (auto* change=editor.findChild<QInputDialog*>()) {
+            change->setTextValue("#355b71");
+            change->accept();
+        }
+    });
+    sharedStyle->menu()->actions().front()->trigger();
+    require(updatedStyle==".panel-shared { background-color: #355b71; }\n" && cn::readText(stylesheet)==originalStyle,
+            "Editing the computed property must stage a targeted shared stylesheet edit");
     attach(QString::fromUtf8("Размытие"));
     require(QTest::qWaitFor([&]{ return editor.findChild<QDoubleSpinBox*>("ui.componentField.data-cn-blur-radius"); },1000) &&
             source->toPlainText().contains("data-cn-blur-mode=\"backdrop\""),
             "The Blur inspector must initialize a real backdrop filter in the document");
-    editor.selectElement("0/0/0");
+    editor.selectElement("1/0/0");
     QComboBox* alignment=nullptr;
     require(QTest::qWaitFor([&]{ return (alignment=editor.findChild<QComboBox*>("ui.componentField.text-align")); },1000),
             "A text element must expose alignment in the Inspector");
