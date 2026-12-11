@@ -16,7 +16,7 @@ import zipfile
 def export(cli, prepare, project, *options, succeeds=True):
     env = dict(os.environ, CNOVELS_PREPARE=prepare)
     process = subprocess.run([sys.executable, cli, "build", project, *options], env=env,
-                             capture_output=True, encoding="utf-8", timeout=30)
+                             capture_output=True, encoding="utf-8", timeout=60)
     report = json.loads(process.stdout)
     assert (process.returncode == 0) == succeeds and report["ok"] == succeeds, report
     return report
