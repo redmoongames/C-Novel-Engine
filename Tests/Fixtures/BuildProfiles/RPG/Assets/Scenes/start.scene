@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "id": "start",
+  "objects": [
+    {
+      "id": "top-down",
+      "name": "Top Down Mechanic",
+      "type": "TopDownMechanic",
+      "tileSize": 16,
+      "mainCamera": "camera",
+      "children": [
+        {
+          "id": "camera",
+          "name": "Camera",
+          "type": "Object",
+          "x": 240,
+          "y": 136,
+          "camera": {
+            "width": 480,
+            "height": 270,
+            "follow": false
+          }
+        },
+        {
+          "id": "player",
+          "name": "Player",
+          "type": "Object",
+          "x": 240,
+          "y": 192,
+          "player": {
+            "orientation": "front"
+          },
+          "sprite": {},
+          "movement": {
+            "speed": 86
+          }
+        },
+        {
+          "id": "room",
+          "name": "Room",
+          "type": "Map2D",
+          "mapFile": "Assets/Maps/room.map",
+          "mapAssetId": "3e9b382f1a00411ca68873534debe626"
+        },
+        {
+          "id": "map-items",
+          "name": "Map Items",
+          "type": "Object",
+          "mapItems": {},
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "edition",
+      "type": "Object",
+      "script": {
+        "asset": "Assets/Scripts/edition.lua",
+        "mode": "gameplay"
+      }
+    },
+    {
+      "id": "gate",
+      "type": "Interface",
+      "asset": "Assets/UI/gate.ui"
+    }
+  ]
+}

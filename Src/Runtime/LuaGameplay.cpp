@@ -275,6 +275,10 @@ int invoke(lua_State* state) {
     lua_setfield(state,-2,"game");
     pushVariables(state,context.scene);
     lua_setfield(state,-2,"scene");
+    if (context.options.buildFlags && context.options.buildFlags->is_object())
+        pushVariables(state,*context.options.buildFlags);
+    else lua_newtable(state);
+    lua_setfield(state,-2,"buildFlags");
     pushWorld(state,context.world);
     lua_setfield(state,-2,"world");
     LuaCanvasEdit::push(state,context.canvas);

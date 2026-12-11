@@ -59,8 +59,11 @@ def release_settings(root, manifest):
     return app, mappings
 
 
-def build_receipt(app, platform, architecture):
-    return {"schema": 1, "appId": app, "platform": platform, "architecture": architecture}
+def build_receipt(app, platform, architecture, profile=None):
+    receipt = {"schema": 1, "appId": app, "platform": platform, "architecture": architecture}
+    if profile:
+        receipt["profile"] = profile["id"]
+    return receipt
 
 
 def cloud_rules(manifest):
@@ -82,6 +85,8 @@ def cloud_rules(manifest):
     package = manifest.get("packageName", "")
     if package in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", package):
         raise ValueError("Steam Auto-Cloud requires a stable packageName, e.g. my-novel")
+    if profile := manifest.get("buildProfile"):
+        package += "/BuildProfiles/" + profile["id"]
     return [{"root": "WinAppDataRoaming", "subdirectory": f"C-Novels/{package}{suffix}",
              "pattern": pattern, "recursive": False, "osRestriction": "Cross-Platform"}
             for suffix, pattern in files]
@@ -113,8 +118,10 @@ def inspect_export(artifact, platform, manifest, expected_id, mappings):
     resources = artifact / "Contents/Resources" if macos else artifact
     staged = json.loads((resources / "project.cnproj").read_text(encoding="utf-8"))
     staged_app, staged_mappings = release_settings(resources, staged)
-    if staged_app != expected_id or any(staged.get(key) != manifest.get(key) for key in ("packageName", "name")):
-        raise ValueError(f"Exported game does not match this Steam project: {artifact}")
+    if staged_app != expected_id:
+        raise ValueError(f"Exported Steam App ID {staged_app} does not match expected App ID {expected_id}: {artifact}")
+    if any(staged.get(key) != manifest.get(key) for key in ("packageName", "name", "buildProfile")):
+        raise ValueError(f"Exported game does not match this Steam project or build profile: {artifact}")
     if staged_mappings != mappings or cloud_rules(staged) != cloud_rules(manifest):
         raise ValueError(f"Steam achievements or saves changed since export. Rebuild the game: {artifact}")
     if any(path.name.lower() == "steam_appid.txt" for path in artifact.rglob("*")):
@@ -142,7 +149,7 @@ def inspect_export(artifact, platform, manifest, expected_id, mappings):
     if receipt.is_file():
         build = json.loads(receipt.read_text(encoding="utf-8"))
         arch = build.get("architecture")
-        if arch not in STEAM_ARCHITECTURES[platform] or build != build_receipt(expected_id, platform, arch):
+        if arch not in STEAM_ARCHITECTURES[platform] or build != build_receipt(expected_id, platform, arch, manifest.get("buildProfile")):
             raise ValueError(f"Steam build receipt does not match the selected platform or App ID: {artifact}")
         if not (artifact / STEAM_LIBRARIES[platform]).is_file():
             raise ValueError(f"Missing the packaged Steamworks library: {artifact / STEAM_LIBRARIES[platform]}")

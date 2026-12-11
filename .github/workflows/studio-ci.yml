@@ -45,6 +45,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           Tools/cnovels studio --build-dir Output/Build/Release --output Output/Release --macdeployqt "$(brew --prefix qtbase)/bin/macdeployqt" --jobs 3
+          python Tests/BuildProfileExamples.py Output/Release/C-Novel-Studio.app/Contents/Resources/Tools/cnovels Tests/Fixtures/BuildProfiles
           version=$(cat VERSION)
           ditto -c -k --sequesterRsrc --keepParent Output/Release/C-Novel-Studio.app "C-Novel-Studio-$version-macOS-arm64.zip"
           ditto -c -k --sequesterRsrc --keepParent Output/Release/C-Novel-Studio.app/Contents/Resources/PlayerKit "C-Novel-Player-$version-macOS-arm64.zip"

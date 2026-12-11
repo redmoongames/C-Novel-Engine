@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "id": "full",
+  "objects": [
+    {
+      "id": "top-down",
+      "name": "Top Down Mechanic",
+      "type": "TopDownMechanic",
+      "tileSize": 16,
+      "mainCamera": "camera",
+      "children": [
+        {
+          "id": "camera",
+          "name": "Camera",
+          "type": "Object",
+          "x": 240,
+          "y": 136,
+          "camera": {
+            "width": 480,
+            "height": 270,
+            "follow": false
+          }
+        },
+        {
+          "id": "player",
+          "name": "Player",
+          "type": "Object",
+          "x": 240,
+          "y": 192,
+          "player": {
+            "orientation": "front"
+          },
+          "sprite": {},
+          "movement": {
+            "speed": 86
+          }
+        },
+        {
+          "id": "room",
+          "name": "Room",
+          "type": "Map2D",
+          "mapFile": "Assets/Maps/full.map",
+          "mapAssetId": "78e61f4ae0214436a9c2c931e6737a35"
+        },
+        {
+          "id": "map-items",
+          "name": "Map Items",
+          "type": "Object",
+          "mapItems": {},
+          "children": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "object": {
+    "type": "Object",
+    "name": "Barricade",
+    "collider": true,
+    "sprite": { "asset": "Assets/Art/barricade.png", "width": 32, "height": 32, "castsShadows": true }
+  }
+}

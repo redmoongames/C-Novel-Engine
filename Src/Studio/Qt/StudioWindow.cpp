@@ -4240,7 +4240,7 @@ void StudioWindow::setupPreviewControls() {
     playProject_=menu->addAction(tr("Играть проект"),this,[this]{
         run([this]{
             if (!project_ || player_.state()!=QProcess::NotRunning) return;
-            launchPreview(project_->startupScene());
+            launchPreview({});
         });
     });
     playProject_->setObjectName("playProject");
@@ -4502,7 +4502,9 @@ Project StudioWindow::capturePlaytest(const fs::path& destination,const std::opt
     std::map<fs::path,std::string> assets;
     for (const auto& [id,editor]:assetEditors_)
         if (editor->dirty()) assets.emplace(editor->path.lexically_relative(project_->root()),editor->source());
-    return stagePlaytestProject(*project_,destination,scenes,assets,detached);
+    const auto snapshot=stagePlaytestProject(*project_,destination,scenes,assets,detached);
+    buildPanel_->applyPlayProfile(snapshot);
+    return Project::open(snapshot.manifest);
 }
 
 std::string StudioWindow::playtestRevision(const Project& snapshot,const Json& preparation) {
@@ -4520,7 +4522,7 @@ std::string StudioWindow::playtestRevision(const Project& snapshot,const Json& p
     return aggregate.result().toHex().toStdString();
 }
 
-void StudioWindow::launchPreview(const std::string& scene,const std::string& novel,bool editing,
+void StudioWindow::launchPreview(const std::string& requestedScene,const std::string& novel,bool editing,
                                  const std::string& novelEntry,const std::string& detachedNovel,
                                  int novelLine,AssetEditor* frameEditor,const fs::path& novelRoute) {
     const auto directory=fs::path(QCoreApplication::applicationDirPath().toStdU16String());
@@ -4535,8 +4537,9 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
     if (!scratch->isValid()) throw std::runtime_error(scratch->errorString().toStdString());
     const auto session=fs::path(scratch->path().toStdU16String());
     std::optional<DetachedNovelPreview> detached;
-    if (!detachedNovel.empty()) detached=DetachedNovelPreview{scene,novel,detachedNovel,novelEntry};
+    if (!detachedNovel.empty()) detached=DetachedNovelPreview{requestedScene,novel,detachedNovel,novelEntry};
     const auto snapshot=capturePlaytest(session/"Project",detached);
+    const auto scene=requestedScene.empty()?snapshot.startupScene():requestedScene;
     const auto preparation=prepareProject(snapshot);
     if (!preparation.at("ok").get<bool>()) {
         QStringList errors;
@@ -4550,7 +4553,12 @@ void StudioWindow::launchPreview(const std::string& scene,const std::string& nov
         }
         throw PreviewValidationError(errors.join(u'\n').toStdString(),preparation.at("issues"));
     }
-    const auto profile=project_->root()/".cnovels"/"PlaytestProfile";
+    auto profile=project_->root()/".cnovels"/"PlaytestProfile";
+    if (const auto named=snapshot.data.find("buildProfile");named!=snapshot.data.end() && named->is_object()) {
+        const auto id=named->value("id",std::string{});
+        if (QRegularExpression("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$").match(string(id)).hasMatch())
+            profile/="BuildProfiles"/fs::path(id);
+    }
     QStringList args{"--project",pathString(snapshot.manifest),"--scene",string(scene),
                      "--preview",pathString(session),"--playtest-profile",pathString(profile),"--embedded-preview","1"};
     if (editing && document_ && sceneId_==scene) {

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "id": "abf281d5-1786-4e15-8398-a2b15715bf1b",
+      "name": "Windows Demo",
+      "platform": "windows",
+      "scenes": [
+        "start"
+      ],
+      "flags": {
+        "DEMO": true
+      }
+    },
+    {
+      "id": "25d57243-499a-4bdb-8692-7f69a0024ed4",
+      "name": "Windows Full",
+      "platform": "windows",
+      "scenes": [
+        "start",
+        "full"
+      ],
+      "flags": {
+        "DEMO": false
+      }
+    }
+  ]
+}

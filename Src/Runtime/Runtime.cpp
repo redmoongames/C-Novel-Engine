@@ -1094,12 +1094,30 @@ bool usesBundledManifest(const fs::path& manifest) {
         fs::equivalent(manifest,base/"../Resources/project.cnproj",error);
 }
 
+std::string buildProfileId(const Project& project) {
+    const auto profile=project.data.find("buildProfile");
+    if (profile==project.data.end() || !profile->is_object()) return {};
+    const auto id=profile->find("id");
+    if (id==profile->end() || !id->is_string()) return {};
+    const auto& text=id->get_ref<const std::string&>();
+    if (text.size()!=36) return {};
+    for (std::size_t i=0;i<text.size();++i) {
+        const char c=text[i];
+        if (i==8 || i==13 || i==18 || i==23) {
+            if (c!='-') return {};
+        } else if (!(c>='a' && c<='f') && !(c>='0' && c<='9')) return {};
+    }
+    return text;
+}
+
 fs::path defaultPlayerProfile(const Project& project,const std::string& gameId) {
+    const auto profile=buildProfileId(project);
+    const auto scoped=[&](fs::path base) { return profile.empty()?base:base/"BuildProfiles"/profile; };
     const char* organization="C-Novels";
     std::string application=gameId;
     if (application.empty()) {
         if (!usesBundledManifest(project.manifest))
-            return project.root()/".cnovels/PlayerProfile"/project.manifest.filename();
+            return scoped(project.root()/".cnovels/PlayerProfile"/project.manifest.filename());
 
         // Distinguish installed copies without writing into the package or changing save IDs.
         std::uint64_t hash=14695981039346656037ull;
@@ -1110,7 +1128,7 @@ fs::path defaultPlayerProfile(const Project& project,const std::string& gameId) 
     }
 
     const std::unique_ptr<char, decltype(&SDL_free)> directory(SDL_GetPrefPath(organization,application.c_str()), SDL_free);
-    if (directory) return directory.get();
+    if (directory) return scoped(directory.get());
     SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,"Cannot open game profile storage: %s",SDL_GetError());
     return {};
 }
@@ -2269,6 +2287,13 @@ button:hover, button:focus { background-color: #487483; }
         if (map!=scene->end()) cn::restoreMapProps(project_,*level.map(),level.objectIds,*map);
     }
 
+    const Json* buildFlags() const {
+        const auto profile=project_.data.find("buildProfile");
+        if (profile==project_.data.end() || !profile->is_object()) return nullptr;
+        const auto flags=profile->find("flags");
+        return flags!=profile->end() && flags->is_object()?&*flags:nullptr;
+    }
+
     bool runGameplay(GameplayInstance& instance,LuaGameplay::Callback callback,
                      std::string_view event={},float dt=0.f,const Json& payload=nullptr,
                      std::string_view source={},bool* handled=nullptr) {
@@ -2306,7 +2331,7 @@ button:hover, button:focus { background-color: #487483; }
                     commands.push_back(command);
                     return true;
                 },
-                .settings=scriptSettings(level_,instance.object)
+                .settings=scriptSettings(level_,instance.object),.buildFlags=buildFlags()
             });
             const bool worldChanged=world.changed();
             const bool variablesChanged=!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty();
@@ -2523,7 +2548,7 @@ button:hover, button:focus { background-color: #487483; }
                             return queryEntities(next,selector,tag,&world,next.combat());
                         },
                         .animation=[&](std::string_view id,std::string_view clip) { return hasAnimation(next,id,clip); },
-                        .settings=scriptSettings(next,entry.object)
+                        .settings=scriptSettings(next,entry.object),.buildFlags=buildFlags()
                     });
                     if (restoring && !changes.loadScene.empty())
                         throw std::runtime_error("A Lua hook cannot change the scene while restoring a save");
@@ -3381,7 +3406,7 @@ button:hover, button:focus { background-color: #487483; }
             try {
                 const auto changes=entry.script->run(LuaGameplay::Callback::Save,session_.gameVariables,session_.sceneVariables.at(level_.id),
                     {.savedState=&scriptData(scripts,level_.id,entry.object),.clock=&session_.clock,
-                     .settings=scriptSettings(level_,entry.object)});
+                     .settings=scriptSettings(level_,entry.object),.buildFlags=buildFlags()});
                 if (!changes.game.empty() || !changes.scene.empty() || !changes.actions.empty() || !changes.loadScene.empty())
                     throw std::runtime_error("on_save may only change script save data: "+entry.object);
                 if (changes.scriptState) scripts[level_.id][entry.object]=*changes.scriptState;

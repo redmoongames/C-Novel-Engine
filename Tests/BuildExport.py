@@ -1,5 +1,6 @@
 """Check cross-exported desktop archives and Linux menu registration with a stand-in Player."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -159,6 +160,38 @@ def check_target(cli, prepare, project, root, target, version):
     assert result["architecture"] == "x86_64" and not result["canRun"], result
     assert result["smoke"]["status"] == "skipped" and result["smoke"]["startupScene"] == "battle", result
     launcher = Path(result["launcher"]).name
+    profile_id = "4e852071-b332-45fc-9ca4-c3c0736b73af"
+    profile_file = project/"build-profiles.json"
+    profile_file.write_text(json.dumps({"schema": 1, "profiles": [{"id": profile_id, "name": "Test profile",
+        "platform": target, "version": "1.2.3", "startupScene": "battle",
+        **({"windowsSymbols": True} if target == "windows" else {"linuxArchive": "xz"})}]}), encoding="utf-8")
+    named = export(cli, prepare, project, "--profile", profile_id, "--player-kit", kit,
+                   "--output", root/f"{target} builds")
+    assert named["buildProfile"]["id"] == profile_id and named["gameVersion"] == "1.2.3", named
+    profiled_manifest = json.loads((artifact/"project.cnproj").read_text(encoding="utf-8"))
+    assert profiled_manifest.pop("buildProfile") == {"id": profile_id, "flags": {}}
+    assert profiled_manifest == snapshot
+    profile_data = json.loads(profile_file.read_text(encoding="utf-8"))
+    profile_data["profiles"][0]["scenes"] = ["intro", "battle", "aftermath"]
+    profile_data["profiles"][0]["includeAssets"] = ["Assets/dynamic-only.txt"]
+    profile_data["profiles"][0]["flags"] = {"DEMO": True}
+    profile_file.write_text(json.dumps(profile_data), encoding="utf-8")
+    selected = export(cli, prepare, project, "--profile", profile_id, "--player-kit", kit,
+                      "--output", root/f"{target} builds")
+    assert (artifact/"Assets/dynamic-only.txt").is_file() and not (artifact/"Assets/full-only.txt").exists()
+    assert not (artifact/"Assets/Scenes/full-only.scene").exists()
+    staged = json.loads((artifact/"project.cnproj").read_text(encoding="utf-8"))
+    assert "full-only" not in staged["scenes"] and staged["buildProfile"]["flags"]["DEMO"] is True
+    inputs = json.loads(Path(selected["inputManifest"]).read_text(encoding="utf-8"))
+    assert any(item["path"] == "Assets/dynamic-only.txt" and item["reason"] == "explicit profile file" for item in inputs["files"])
+    profile_data["profiles"][0]["excludeAssets"] = [icon]
+    profile_file.write_text(json.dumps(profile_data), encoding="utf-8")
+    failed = export(cli, prepare, project, "--profile", profile_id, "--player-kit", kit,
+                    "--output", root/f"{target} builds", succeeds=False)
+    assert any(issue["code"] == "build.excluded_asset" and issue["path"] == icon for issue in failed["issues"]), failed
+    assert hashlib.sha256(Path(selected["archive"]).read_bytes()).hexdigest() == selected["archiveSha256"]
+    assert json.loads((artifact/"project.cnproj").read_text(encoding="utf-8")) == staged
+    profile_file.unlink()
     if target == "windows":
         assert result["windowsResources"] == "embedded", result
         assert source.read_bytes() == original_exe, "Export changed the original Player kit"
@@ -205,6 +238,10 @@ def main(cli, prepare, template):
         path = project/"project.cnproj"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         manifest["startup"]["showEngineLogo"] = False
+        manifest["scenes"]["full-only"] = "Assets/Scenes/full-only.scene"
+        (project/"Assets/Scenes/full-only.scene").write_text(json.dumps({"schema": 1, "id": "full-only", "objects": []}), encoding="utf-8")
+        (project/"Assets/dynamic-only.txt").write_text("dynamic", encoding="utf-8")
+        (project/"Assets/full-only.txt").write_text("full", encoding="utf-8")
         icon = "Assets/Release Icon.png"
         shutil.copyfile(engine/"Assets/Studio/AppIcon.png", project/icon)
         manifest["application"] = {"displayName": "Готовая игра", "publisher": "Example Studio",

@@ -5,7 +5,7 @@
 namespace cn {
 
 // Validates the supplied project revision and lists its known static runtime dependencies.
-Json prepareProject(const Project& project);
+Json prepareProject(const Project& project,bool strictDependencies=false);
 
 struct ProjectReferenceSources {
     std::function<Json(const std::string&)> scene;

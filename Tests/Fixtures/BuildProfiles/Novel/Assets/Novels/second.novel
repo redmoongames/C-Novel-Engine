@@ -1,0 +1,3 @@
+label start:
+    "The full story continues."
+    return

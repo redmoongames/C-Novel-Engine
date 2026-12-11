@@ -1,0 +1,44 @@
+{
+  "format": "cnovels-map",
+  "schema": 2,
+  "assetId": "78e61f4ae0214436a9c2c931e6737a35",
+  "object": {
+    "id": "room",
+    "name": "Room",
+    "type": "Map2D",
+    "lighting": false,
+    "tileGrid": {
+      "tileSize": 16,
+      "width": 30,
+      "height": 17,
+      "floor": "#52385a",
+      "walls": [
+        [
+          0,
+          0,
+          30,
+          1
+        ],
+        [
+          0,
+          16,
+          30,
+          1
+        ],
+        [
+          0,
+          1,
+          1,
+          15
+        ],
+        [
+          29,
+          1,
+          1,
+          15
+        ]
+      ]
+    },
+    "children": []
+  }
+}

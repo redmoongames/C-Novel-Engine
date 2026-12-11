@@ -45,7 +45,7 @@ jobs:
           cmake --build build --config Release --target cnovels_studio cnovels_prepare cne_qt_studio_tests cne_splash_tests --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check scene formats, Game Screen and Studio
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R 'cne_(agent_workflow|compatibility_baseline|game_screen|qt_canvas_creation|qt_build_profiles|runtime_transactions|player_splash|cross_export)$'
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R 'cne_(agent_workflow|compatibility_baseline|game_screen|qt_canvas_creation|qt_build_profiles|named_build_profiles|build_profile_runtime|steam_publishing|runtime_transactions|player_splash|cross_export)$'
       - name: Check Visual Novel playback and saves
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R 'cne_novel_(save_slots|interactive)$'
       - name: Check legacy Visual Novel release scenario
@@ -67,12 +67,13 @@ jobs:
           New-Item -ItemType Directory -Force "$package/Resources/Tools" | Out-Null
           Copy-Item VERSION, build/RmlUi-LICENSE.txt "$package/Resources"
           Copy-Item Third-Party/Lua/LICENSE.txt "$package/Resources/Lua-LICENSE.txt"
-          Copy-Item Tools/cnovels, Tools/AgentCommands.json, Tools/windows_resources.py "$package/Resources/Tools"
+          Copy-Item Tools/cnovels, Tools/AgentCommands.json, Tools/windows_resources.py, Tools/build_profiles.py, Tools/steam_release.py "$package/Resources/Tools"
           python Tools/cnovels player-kit --player build/Bin/Release/cnovels_player.exe --license build/RmlUi-LICENSE.txt --libraries vcpkg_installed/x64-windows/bin --output "$package/Resources/PlayerKit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python "$package/Resources/Tools/cnovels" play Templates/Starter --strict --input activate:start-playing --expect-scene startup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python "$package/Resources/Tools/cnovels" assets Templates/Starter list
+          python Tests/BuildProfileExamples.py "$package/Resources/Tools/cnovels" Tests/Fixtures/BuildProfiles
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -Recurse Templates/Starter appearance-project
           Copy-Item Assets/Studio/AppIcon.png appearance-project/Assets/ReleaseIcon.png
@@ -160,7 +161,7 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_REQUIRE_FIND_PACKAGE_Python3=ON
           cmake --build build --target cnovels_studio cnovels_prepare cne_qt_studio_tests cne_splash_tests --parallel 4
       - name: Check scene formats, Game Screen and Studio
-        run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_(agent_workflow|compatibility_baseline|game_screen|qt_canvas_creation|qt_build_profiles|runtime_transactions|player_splash|cross_export|top_down_work)$'
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_(agent_workflow|compatibility_baseline|game_screen|qt_canvas_creation|qt_build_profiles|named_build_profiles|build_profile_runtime|steam_publishing|runtime_transactions|player_splash|cross_export|top_down_work)$'
       - name: Check Visual Novel playback and saves
         run: ctest --test-dir build --output-on-failure --no-tests=error -R 'cne_novel_(save_slots|interactive)$'
       - name: Package Linux preview
@@ -177,7 +178,7 @@ jobs:
           mkdir -p "$resources/Tools"
           cp VERSION build/RmlUi-LICENSE.txt "$resources/"
           cp Third-Party/Lua/LICENSE.txt "$resources/Lua-LICENSE.txt"
-          cp Tools/cnovels Tools/AgentCommands.json Tools/windows_resources.py "$resources/Tools/"
+          cp Tools/cnovels Tools/AgentCommands.json Tools/windows_resources.py Tools/build_profiles.py Tools/steam_release.py "$resources/Tools/"
           python3 Tools/cnovels player-kit --player build/Bin/cnovels_player --license build/RmlUi-LICENSE.txt --output "$resources/PlayerKit"
           cp -a Templates/Starter menu-game
           cp Assets/Studio/AppIcon.png 'menu-game/Assets/Menu Icon.png'
@@ -226,6 +227,7 @@ jobs:
           chmod +x "$package/C-Novel-Studio"
           python3 "$resources/Tools/cnovels" play Templates/Starter --strict --input activate:start-playing --expect-scene startup
           python3 "$resources/Tools/cnovels" assets Templates/Starter list
+          python3 Tests/BuildProfileExamples.py "$resources/Tools/cnovels" Tests/Fixtures/BuildProfiles
           tar -czf "C-Novel-Studio-$version-Linux-x64.tar.gz" "$package"
       - name: Check Linux x64 application menu
         run: |

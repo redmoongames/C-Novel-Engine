@@ -22,6 +22,7 @@ import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 
 ENGINE = Path(__file__).resolve().parent.parent
 NATIVE = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}.get(platform.system())
@@ -813,9 +814,11 @@ def preparation_tool(explicit=None):
     return executable
 
 
-def validate_for_tools(project_file, root, manifest, *, native_tool=None, dependencies=None):
+def validate_for_tools(project_file, root, manifest, *, native_tool=None, dependencies=None, references=None, override=False):
     executable = preparation_tool(native_tool)
-    result = subprocess.run([executable, project_file], capture_output=True, text=True, encoding="utf-8")
+    command = [executable, "--manifest-override", project_file] if override else [executable, project_file]
+    result = subprocess.run(command, input=json.dumps(manifest) if override else None,
+                            capture_output=True, text=True, encoding="utf-8")
     try:
         prepared = json.loads(result.stdout)
         issues = prepared["issues"]
@@ -823,6 +826,8 @@ def validate_for_tools(project_file, root, manifest, *, native_tool=None, depend
             raise ValueError("Inconsistent project preparation result")
         if dependencies is not None:
             dependencies.update(prepared.get("files", []))
+        if references is not None:
+            references.update(prepared.get("incoming", {}))
     except (KeyError, TypeError, ValueError) as error:
         raise RuntimeError(f"Invalid response from {executable}: {result.stderr.strip()}") from error
     # Keep existing asset-format checks until their loaders are part of preparation.
@@ -967,6 +972,8 @@ def frame_profile_summary(profile):
 def play_project(args):
     if args.exported and args.player:
         raise ValueError("Use either --exported or --player")
+    if args.exported and args.profile:
+        raise ValueError("An exported game already contains its build profile")
     suffix=".exe" if NATIVE=="windows" else ""
     studio_player=ENGINE.parent/("MacOS" if NATIVE=="macos" else "")/("cnovels_player"+suffix)
     executable=Path(args.player).expanduser().resolve() if args.player else None
@@ -1002,7 +1009,20 @@ def play_project(args):
         command=[executable,"--state",captured,"--save",temporary/"autosave.json",
                  "--frames",str(args.frames),"--seed",str(args.seed)]
         if not args.exported:
-            command.extend(("--project",project_file_path(args.project)))
+            manifest_path=project_file_path(args.project)
+            if args.profile:
+                root, manifest = project(manifest_path)
+                selected = select_named_profile(root, manifest, args.profile)
+                dependencies = set()
+                issues = validate_for_tools(manifest_path, root, manifest, dependencies=dependencies)
+                if issues:
+                    return {"ok": False, "issues": issues}
+                snapshot = temporary/"project"
+                stage_managed_project(manifest_path, root, manifest, dependencies, snapshot)
+                manifest = profile_manifest(manifest, selected)
+                manifest_path = snapshot/"project.cnproj"
+                write(manifest_path, manifest)
+            command.extend(("--project",manifest_path))
         for name,value in (("--scene",args.scene),("--map",args.map),("--novel",args.novel),("--novel-route",args.novel_route),
                            ("--novel-entry",args.novel_entry),("--expect-scene",args.expect_scene),
                            ("--ticks",args.ticks),("--font",args.font),("--lang",args.lang)):
@@ -1200,7 +1220,7 @@ def export_asset_files(root, directory, ancestors):
             yield entry.relative_to(root).as_posix()
 
 
-def export_source_files(project_file, root, dependencies):
+def export_source_files(project_file, root, dependencies, *, all_assets=True):
     def fingerprint(location):
         source = within(root, location)
         info = source.stat()
@@ -1208,21 +1228,21 @@ def export_source_files(project_file, root, dependencies):
             raise ValueError(f"Expected a regular project file: {location}")
         return source, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    locations = set(export_asset_files(root, root/"Assets", (root,)))
+    locations = set(export_asset_files(root, root/"Assets", (root,))) if all_assets else set()
     locations.update(Path(os.path.normpath(location)).as_posix() for location in dependencies)
     sources = {location: fingerprint(location) for location in locations if location != "project.cnproj"}
     sources["project.cnproj"] = fingerprint(project_file)
     return sources
 
 
-def stage_managed_project(project_file, root, manifest, dependencies, destination):
+def stage_managed_project(project_file, root, manifest, dependencies, destination, *, all_assets=True):
     destination = destination.resolve()
-    before = export_source_files(project_file, root, dependencies)
+    before = export_source_files(project_file, root, dependencies, all_assets=all_assets)
     for location, (source, _) in sorted(before.items()):
         target = within(destination, location)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(within(root, source), target)
-    after = export_source_files(project_file, root, dependencies)
+    after = export_source_files(project_file, root, dependencies, all_assets=all_assets)
     if before != after or read(destination/"project.cnproj") != manifest:
         raise RuntimeError("Project files changed while taking the export snapshot")
 
@@ -1232,13 +1252,46 @@ def export_input_manifest(snapshot):
     for path in sorted(snapshot.rglob("*"), key=lambda file: file.relative_to(snapshot).as_posix()):
         if not path.is_file():
             continue
-        digest = hashlib.sha256()
         with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        files.append({"path": path.relative_to(snapshot).as_posix(), "sha256": digest.hexdigest()})
+            files.append({"path": path.relative_to(snapshot).as_posix(), "sha256": file_digest(stream)})
     serialized = json.dumps(files, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return {"schema": 1, "revision": hashlib.sha256(serialized).hexdigest(), "files": files}
+
+
+def file_digest(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_profile_archive(package, prefix, inputs, resources):
+    expected = {entry["path"]: entry["sha256"] for entry in inputs["files"]}
+    for fallback in ("Assets/Fonts/Montserrat-Regular.ttf", "Assets/Fonts/Montserrat-OFL.txt"):
+        if fallback not in expected and (resources/fallback).is_file():
+            with (resources/fallback).open("rb") as stream:
+                expected[fallback] = file_digest(stream)
+
+    def verify(names, open_entry):
+        names = [name.removeprefix(prefix) for name in names if name.startswith(prefix)]
+        if len(names) != len(set(names)):
+            raise ValueError("The archive contains duplicate resource paths")
+        missing = set(expected) - set(names)
+        unexpected = {name for name in names if name.startswith("Assets/")} - set(expected)
+        if missing or unexpected:
+            path = sorted(missing or unexpected)[0]
+            raise ValueError(f"{'Missing' if missing else 'Unexpected'} archive resource: {path}")
+        for path, digest in expected.items():
+            with open_entry(prefix+path) as stream:
+                if file_digest(stream) != digest:
+                    raise ValueError(f"The archive resource differs from the build manifest: {path}")
+
+    if package.suffix == ".zip":
+        with zipfile.ZipFile(package) as archive:
+            verify((entry.filename for entry in archive.infolist() if not entry.is_dir()), archive.open)
+    else:
+        with tarfile.open(package) as archive:
+            verify((entry.name for entry in archive.getmembers() if entry.isfile()), archive.extractfile)
 
 
 def smoke_staged_player(executable, staging, manifest, log):
@@ -1517,13 +1570,197 @@ def build_project(args):
     project_file = project_file_path(args.project).resolve()
     root, manifest = project(project_file)
     with project_build_lock(root):
+        resolve_build_options(args, root, manifest)
         return export_project(args, project_file, root, manifest)
+
+
+def profile_document(root, manifest):
+    sys.dont_write_bytecode = True
+    from build_profiles import validate_profiles
+    path = root/"build-profiles.json"
+    document = read(path) if path.is_file() else {"schema": 1, "profiles": []}
+    validate_profiles(document, manifest)
+    return document
+
+
+def local_profile_settings(root):
+    path = root/".cnovels/build-profiles.json"
+    local = read(path) if path.is_file() else {}
+    if not isinstance(local, dict):
+        raise ValueError("Local build settings must be an object")
+    return path, local
+
+
+def select_named_profile(root, manifest, selector):
+    if selector == "active":
+        _, local = local_profile_settings(root)
+        selector = local.get("activeProfile")
+        if not selector:
+            raise ValueError("No build profile is selected locally")
+    profile = next((p for p in profile_document(root, manifest)["profiles"] if p["id"] == selector), None)
+    if profile is None:
+        raise ValueError(f"Unknown build profile ID: {selector}")
+    return profile
+
+
+def profile_manifest(manifest, profile, startup_scene=None, *, export=False):
+    if not profile and not startup_scene:
+        return manifest
+    result = dict(manifest)
+    if not startup_scene and profile:
+        startup_scene = profile.get("startupScene")
+    if startup_scene:
+        result["startup"] = {**manifest["startup"], "scene": startup_scene}
+    if not profile:
+        return result
+    result["buildProfile"] = {"id": profile["id"], "flags": profile.get("flags", {})}
+    if "steam" in profile:
+        result["steam"] = {**manifest.get("steam", {}), **profile["steam"], "depots": profile["steam"].get("depots", {})}
+    if export and "scenes" in profile:
+        result["scenes"] = {key: value for key, value in manifest["scenes"].items() if key in profile["scenes"]}
+        if result["startup"]["scene"] not in result["scenes"]:
+            raise ValueError("The startup scene must be included in the build profile")
+    if export and "includeAssets" in profile:
+        included = manifest.get("includeAssets", [])
+        if not isinstance(included, list) or any(not isinstance(path, str) for path in included):
+            raise ValueError("Project includeAssets must be a list of file paths")
+        result["includeAssets"] = list(dict.fromkeys([*included, *profile["includeAssets"]]))
+    if export and "steam" in result and {"scenes", "includeAssets", "excludeAssets"} & profile.keys():
+        markers = ["Assets/Asset-Store/C-Novel/Steam-Publishing/package.json"]
+        if steam_tooling().achievement_mappings(result):
+            markers.append("Assets/Asset-Store/C-Novel/Achievements/package.json")
+        result["includeAssets"] = list(dict.fromkeys([*result.get("includeAssets", []), *markers]))
+    return result
+
+
+def check_profile_content(root, authored, manifest, profile, dependencies, references):
+    issues = []
+    def issue(code, path, message):
+        issues.append({"code": code, "severity": "error", "path": path, "message": message})
+
+    for scene, sources in references.get("scenes", {}).items():
+        if scene not in manifest["scenes"]:
+            for source in sources:
+                issue("build.excluded_scene", source["file"], f"Required scene {scene!r} is excluded ({source.get('field', 'scene reference')})")
+    excluded = set(profile.get("excludeAssets", []))
+    excluded.update(path for scene, path in authored["scenes"].items() if scene not in manifest["scenes"])
+    excluded_targets = {within(root, path) for path in excluded}
+    for path in sorted(dependencies):
+        target = within(root, path)
+        relative = target.relative_to(root)
+        if any(part in {".cnovels", ".git", "Output"} for part in relative.parts) or relative.name in {
+                "steam_appid.txt", "build-profiles.json"}:
+            issue("build.local_dependency", path, "The file resolves to local project state rather than a runtime asset")
+        if target in excluded_targets:
+            owners = ", ".join(sorted({edge["file"] for edge in references.get("assets", {}).get(path, [])}))
+            issue("build.excluded_asset", path, f"Required file is excluded{f' (referenced by {owners})' if owners else ''}")
+    for path in profile.get("includeAssets", []):
+        candidate = within(root, path)
+        if not candidate.is_relative_to(root/"Assets") or not candidate.is_file():
+            issue("build.invalid_include", path, "Expected an existing runtime file under Assets")
+    return issues
+
+
+def named_profiles(args, root, manifest):
+    path = root/"build-profiles.json"
+    with project_build_lock(root):
+        document = profile_document(root, manifest)
+        profiles = document["profiles"]
+        if args.action == "list":
+            return {"ok": True, "profiles": profiles}
+        if args.action == "clear":
+            local_path, local = local_profile_settings(root)
+            local.pop("activeProfile", None)
+            write(local_path, local)
+            return {"ok": True}
+        if args.action == "create":
+            profile = {"id": str(uuid.uuid4()), "name": args.name, "platform": args.platform}
+            profiles.append(profile)
+        else:
+            profile = next((item for item in profiles if item["id"] == args.id), None)
+            if profile is None:
+                raise ValueError(f"Unknown build profile ID: {args.id}")
+            if args.action == "copy":
+                import copy
+                profile = copy.deepcopy(profile)
+                profile.update(id=str(uuid.uuid4()), name=args.name)
+                profiles.append(profile)
+            elif args.action == "rename":
+                profile["name"] = args.name
+            elif args.action == "update":
+                updates = json.loads(args.json)
+                if not isinstance(updates, dict) or "id" in updates:
+                    raise ValueError("Profile updates must be an object and cannot change id")
+                from build_profiles import PROFILE_FIELDS
+                if updates.keys() - PROFILE_FIELDS:
+                    raise ValueError("Unknown build profile fields: " + ", ".join(sorted(updates.keys() - PROFILE_FIELDS)))
+                for key, value in updates.items():
+                    if value is None:
+                        profile.pop(key, None)
+                    else:
+                        profile[key] = value
+            elif args.action == "delete":
+                profiles.remove(profile)
+            elif args.action == "select":
+                local_path, local = local_profile_settings(root)
+                local["activeProfile"] = profile["id"]
+                write(local_path, local)
+                return {"ok": True, "profile": profile}
+            elif args.action == "apply-play":
+                snapshot = Path(args.snapshot).expanduser().resolve()
+                staged = read(snapshot)
+                if not isinstance(staged, dict) or staged.get("schema") != 1:
+                    raise ValueError("Invalid Play snapshot manifest")
+                write(snapshot, profile_manifest(staged, profile))
+                return {"ok": True, "profile": profile}
+        from build_profiles import validate_profiles
+        validate_profiles(document, manifest)
+        write(path, document)
+        return {"ok": True, "profile": profile}
+
+
+def resolve_build_options(args, root, manifest):
+    """Resolve explicit CLI overrides over a named profile; legacy builds remain unchanged."""
+    selected = None
+    if args.profile:
+        selected = select_named_profile(root, manifest, args.profile)
+        if args.platform and args.platform != selected["platform"]:
+            raise ValueError("The requested platform does not match the selected build profile")
+        for attribute, key in (("platform", "platform"), ("config", "config"), ("version", "version"),
+                               ("startup_scene", "startupScene"), ("bundle_id", "bundleId"),
+                               ("windows_symbols", "windowsSymbols"), ("linux_archive", "linuxArchive")):
+            if getattr(args, attribute) is None and key in selected:
+                setattr(args, attribute, selected[key])
+        _, local = local_profile_settings(root)
+        local = local.get("platforms", {})
+        local = local.get(selected["platform"], {}) if isinstance(local, dict) else {}
+        if isinstance(local, dict):
+            for attribute, key in (("output", "output"), ("player_kit", "playerKit"), ("steam_sdk", "steamSdk")):
+                # Steam credentials or toolkit paths do not select a Steam export by themselves.
+                if attribute == "steam_sdk" and "steam" not in selected:
+                    continue
+                path = local.get(key)
+                if getattr(args, attribute, None) is None and isinstance(path, str) and path.strip():
+                    resolved = root/Path(path).expanduser()
+                    setattr(args, attribute, resolved/selected["id"] if attribute == "output" else resolved)
+        args.version = args.version or manifest.get("version")
+    args.platform = args.platform or NATIVE
+    args.config = args.config or "Release"
+    args.linux_archive = args.linux_archive or "gz"
+    args.windows_symbols = bool(args.windows_symbols)
+    args.named_profile = selected
 
 
 def export_project(args, project_file, root, manifest):
     locked = manifest.get("runtime") == "locked"
     startup = manifest["startup"]
     managed = not locked and "source" not in startup
+    named = args.named_profile
+    if named and not managed:
+        raise ValueError("Named profiles require a standard Player project")
+    authored_manifest = manifest
+    manifest = profile_manifest(manifest, named, args.startup_scene if managed else None, export=True)
+    selective = bool(named and {"scenes", "includeAssets", "excludeAssets"} & named.keys())
     target_platform = args.platform
     default_arch = native_arch()
     kit = args.player_kit.expanduser().resolve() if args.player_kit else None
@@ -1542,6 +1779,8 @@ def export_project(args, project_file, root, manifest):
     can_run = target_platform == NATIVE and arch == default_arch
     steam_sdk = args.steam_sdk.expanduser().resolve() if args.steam_sdk else ""
     steam_app = None
+    if named and "steam" in named:
+        steam_app, _ = steam_tooling().release_settings(root,manifest)
     if steam_sdk:
         steam_app, _ = steam_tooling().release_settings(root,manifest)
         if player is not None or not managed or args.config != "Release":
@@ -1566,6 +1805,8 @@ def export_project(args, project_file, root, manifest):
     build_dir = Path(args.build_dir).resolve() if args.build_dir else root/"Output"/"Build"/f"{profile}-{args.platform}-{arch}-{args.config}"
     dist = root/"Output"/"Dist"
     out = Path(args.output).expanduser().resolve() if args.output else (dist/"Steam" if steam_sdk else dist)/args.platform
+    if named and not args.output:
+        out /= named["id"]
     if any(out.is_relative_to((root/location).resolve()) for location in ("Assets", ".cnovels")):
         raise ValueError("Choose a build output directory outside Assets and .cnovels")
     state = root/".cnovels"/"build.json"
@@ -1609,19 +1850,40 @@ def export_project(args, project_file, root, manifest):
                     native_tool = build_dir/"Bin"/("cnovels_prepare"+suffix)
                 else:
                     native_tool = preparation_tool()
-                dependencies = set()
-                issues = validate_for_tools(project_file, root, manifest, native_tool=native_tool, dependencies=dependencies)
+                dependencies, references = set(), {}
+                issues = validate_for_tools(project_file, root, manifest if selective else authored_manifest,
+                                            native_tool=native_tool, dependencies=dependencies,
+                                            references=references if selective else None, override=selective)
                 if issues:
                     return reject(issues)
+                if selective:
+                    issues = check_profile_content(root, authored_manifest, manifest, named, dependencies, references)
+                    if issues:
+                        return reject(issues)
                 snapshot = Path(input_folder).resolve()/"project"
-                stage_managed_project(project_file, root, manifest, dependencies, snapshot)
-                if args.startup_scene:
-                    manifest = {**manifest, "startup": {**startup, "scene": args.startup_scene}}
+                stage_managed_project(project_file, root, authored_manifest, dependencies, snapshot, all_assets=not selective)
+                if manifest is not authored_manifest:
                     write(snapshot/"project.cnproj", manifest)
-                issues = validate_for_tools(snapshot/"project.cnproj", snapshot, manifest, native_tool=native_tool)
+                staged_dependencies, staged_references = set(), {}
+                issues = validate_for_tools(snapshot/"project.cnproj", snapshot, manifest, native_tool=native_tool,
+                                            dependencies=staged_dependencies, references=staged_references, override=selective)
+                if selective and not issues:
+                    issues = check_profile_content(snapshot, authored_manifest, manifest, named, staged_dependencies, staged_references)
                 if issues:
                     return reject(issues)
                 input_manifest = export_input_manifest(snapshot)
+                if selective:
+                    declared=set(manifest.get("includeAssets", []))
+                    scene_files=set(manifest["scenes"].values())
+                    for entry in input_manifest["files"]:
+                        path=entry["path"]
+                        entry["reason"] = ("project manifest" if path=="project.cnproj" else
+                                           "explicit profile file" if path in declared else
+                                           "selected scene" if path in scene_files else "detected project dependency")
+                        if path in references.get("assets", {}):
+                            entry["referencedBy"] = references["assets"][path]
+                    input_manifest["limitations"] = ["Dynamic resource paths cannot be inferred; list them in includeAssets.",
+                        "Included files are copied whole, including shared novel and localization content."]
                 input_path = root/".cnovels"/"build-inputs.json"
                 write(input_path, input_manifest)
                 inputs = {"inputRevision":input_manifest["revision"], "inputManifest":str(input_path)}
@@ -1654,12 +1916,13 @@ def export_project(args, project_file, root, manifest):
                 application = staged_manifest.get("application", {})
                 if not isinstance(application, dict):
                     raise ValueError("Application settings must be an object")
-                if steam_sdk:
+                if steam_sdk or steam_app is not None:
                     steam = steam_tooling()
                     staged_app, _ = steam.release_settings(resources,read(resources/"project.cnproj"))
                     if staged_app != steam_app:
                         raise ValueError("Steam App ID changed during export. Retry the build.")
-                    write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch))
+                    if steam_sdk:
+                        write(resources/steam.STEAM_RECEIPT,steam.build_receipt(steam_app,args.platform,arch,staged_manifest.get("buildProfile")))
                 executable.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(binary,executable)
                 engine_license = ENGINE/"LICENSE"
@@ -1741,7 +2004,7 @@ def export_project(args, project_file, root, manifest):
                 extras = []
                 if macos:
                     package = staging/f"{name}-{version}-macOS-{arch}.zip"
-                    run(["ditto","-c","-k","--keepParent",staged_game,package],log)
+                    run(["ditto","-c","-k","--norsrc","--keepParent",staged_game,package],log)
                     if locked:
                         map_editor_name = name + " Map Editor.app"
                         source_editor = build_dir/"Bin"/"locked_tile_editor.app"
@@ -1764,6 +2027,16 @@ def export_project(args, project_file, root, manifest):
                         return info
                     with tarfile.open(package, "w:"+compression) as archive_file:
                         archive_file.add(staged_game, arcname=name, filter=preserve_executables)
+                if named:
+                    verify_profile_archive(package, staged_game.name+("/Contents/Resources/" if macos else "/"),
+                                           input_manifest, resources)
+                    with package.open("rb") as stream:
+                        archive_hash = file_digest(stream)
+                    report_name = package.name+".build.json"
+                    report = {**input_manifest, "profile": named["id"], "platform": target_platform,
+                              "archive": package.name, "archiveSha256": archive_hash}
+                    write(staging/report_name, report)
+                    extras.append((staging/report_name, out/report_name))
                 artifact, archive, *_ = publish((staged_game,out/staged_game.name), (package,out/package.name), *extras)
         launch_path = artifact if macos else artifact/launcher.relative_to(staged_game)
         packages = {"artifact":str(artifact),"archive":str(archive),"launcher":str(launch_path),
@@ -1775,7 +2048,10 @@ def export_project(args, project_file, root, manifest):
         if managed:
             packages.update(engineVersion=STUDIO_VERSION, gameVersion=version,
                             playerProfile="player-kit" if args.player_kit else "bundled-release" if installed is not None else "source")
-        if steam_sdk:
+        if args.named_profile:
+            packages["buildProfile"] = {key: args.named_profile[key] for key in ("id", "name", "platform")}
+            packages.update(archiveSha256=archive_hash, buildReport=str(out/report_name))
+        if steam_app is not None:
             packages["steamAppId"]=steam_app
         if smoke is not None:
             packages["smoke"] = smoke
@@ -1880,6 +2156,7 @@ def studio(args):
             shutil.copy2(Path(__file__).resolve().with_name("unity_scene.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("steam_release.py"), tools)
             shutil.copy2(Path(__file__).resolve().with_name("windows_resources.py"), tools)
+            shutil.copy2(Path(__file__).resolve().with_name("build_profiles.py"), tools)
             shutil.copy2(ENGINE/"Tools"/"Unity"/"ExportCNovelsSprites.cs", tools)
             shutil.copy2(ENGINE/"VERSION", resources/"VERSION")
             kit = resources/"PlayerKit"
@@ -2386,6 +2663,7 @@ def main():
     play.add_argument("--strict",action="store_true",help="fail on runtime diagnostics")
     play.add_argument("--log",help="save Player output, including failed runs")
     play.add_argument("--profile-output",help="save Player frame timings as JSON")
+    play.add_argument("--profile",help="play with a named build profile ID")
     play.add_argument("--frames",type=int,default=1)
     play.add_argument("--seed",type=int,default=0)
     play.add_argument("--ticks",type=int)
@@ -2393,7 +2671,7 @@ def main():
     play.add_argument("--timeout",type=float,default=20)
     for name in ("build","studio"):
         sub=commands.choices[name] if name=="build" else commands.add_parser(name)
-        sub.add_argument("--config",default="Release",choices=["Debug","Release"])
+        sub.add_argument("--config",default=None if name=="build" else "Release",choices=["Debug","Release"])
         sub.add_argument("--build-dir")
         sub.add_argument("--output")
         sub.add_argument("--jobs",default=6,type=int)
@@ -2403,15 +2681,33 @@ def main():
     commands.choices["migrate-maps"].add_argument("--output",help="write a migrated copy to a new directory")
     commands.choices["migrate-scene-model"].add_argument("--output",help="write a validated v2 project copy to a new directory")
     build=commands.choices["build"]
-    build.add_argument("--platform",default=NATIVE,choices=["macos","windows","linux"])
+    build.add_argument("--platform",choices=["macos","windows","linux"])
+    build.add_argument("--profile",help="build using a named profile ID")
     build.add_argument("--arch")
     build.add_argument("--version")
     build.add_argument("--startup-scene", help="override the startup scene in the exported project")
     build.add_argument("--bundle-id", help="override the macOS bundle identifier")
-    build.add_argument("--windows-symbols", action="store_true", help="include the Windows Player PDB")
-    build.add_argument("--linux-archive", choices=["gz","xz"], default="gz")
+    build.add_argument("--windows-symbols", action=argparse.BooleanOptionalAction, help="include the Windows Player PDB")
+    build.add_argument("--linux-archive", choices=["gz","xz"])
     build.add_argument("--player-kit", type=Path, help="directory of a matching prebuilt Windows or Linux Player kit")
     build.add_argument("--steam-sdk",type=Path,help="link a local Steamworks SDK for this Release build")
+    profiles=commands.add_parser("profiles",help="manage shared named build profiles")
+    profiles.add_argument("project")
+    actions=profiles.add_subparsers(dest="action",required=True)
+    actions.add_parser("list")
+    actions.add_parser("clear",help="clear the locally selected profile")
+    create=actions.add_parser("create")
+    create.add_argument("--name",required=True)
+    create.add_argument("--platform",required=True,choices=["macos","windows","linux"])
+    for action in ("copy", "rename", "update", "delete", "select", "apply-play"):
+        item=actions.add_parser(action)
+        item.add_argument("id")
+        if action in ("copy", "rename"):
+            item.add_argument("--name",required=True)
+        if action == "update":
+            item.add_argument("--json",required=True,help="JSON object of profile fields to replace")
+        if action == "apply-play":
+            item.add_argument("--snapshot",required=True,help=argparse.SUPPRESS)
     kit=commands.add_parser("player-kit",help="package a native Release Player for Windows or Linux exports")
     kit.add_argument("--player", required=True, type=Path)
     kit.add_argument("--license", required=True, type=Path, help="path to the CMake build's RmlUi-LICENSE.txt")
@@ -2422,6 +2718,7 @@ def main():
     steam.add_argument("--artifact",action="append",default=[],metavar="PLATFORM=PATH",
                        help="directory or .app returned by build; repeat for each depot")
     steam.add_argument("--output",type=Path)
+    steam.add_argument("--profile",help="prepare SteamPipe for a named build profile ID")
     steam.add_argument("--preview",action="store_true",help="generate a SteamPipe preview build that skips upload")
     live=commands.choices["agent"]
     live.add_argument("action",choices=agent_protocol()["commands"])
@@ -2459,7 +2756,16 @@ def main():
     if args.command=="migrate-maps": return migrate_maps(args)
     if args.command=="migrate-scene-model": return migrate_scene_model(args)
     root,manifest=project(args.project)
+    if args.command=="profiles": return named_profiles(args,root,manifest)
     if args.command=="steam":
+        if args.profile:
+            selected = select_named_profile(root, manifest, args.profile)
+            if "steam" not in selected:
+                raise ValueError("Select an existing profile with its own Steam App ID")
+            for artifact in args.artifact:
+                if artifact.partition("=")[0] != selected["platform"]:
+                    raise ValueError("The Steam artifact platform must match the selected build profile")
+            manifest = profile_manifest(manifest, selected)
         return steam_tooling().prepare(args,root,manifest,write)
     if args.command=="migrate-grid":
         sys.dont_write_bytecode=True

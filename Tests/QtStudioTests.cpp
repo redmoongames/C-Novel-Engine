@@ -1223,6 +1223,9 @@ void buildProfilesWorkflow(const fs::path& starter) {
     const auto iconFile=project.root()/"Assets/test-icon.png";
     require(icon.save(QString::fromStdU16String(iconFile.u16string()),"PNG"),"Application appearance test needs a PNG");
     cn::writeJson(settings,{{"selected","macos"},{"platforms",{{"macos",{{"config","Debug"},{"version","1.2.3"}}}}}});
+    cn::writeJson(project.root()/"build-profiles.json",{{"schema",1},{"profiles",Json::array({{
+        {"id","4e852071-b332-45fc-9ca4-c3c0736b73af"},{"name","Windows Demo"},
+        {"platform","windows"},{"version","2.3.4"},{"startupScene","battle"}}})}});
     const auto check=[&](StudioWindow& studio,bool edit) {
         studio.openProject(project.manifest);
         studio.show();
@@ -1282,6 +1285,7 @@ void buildProfilesWorkflow(const fs::path& starter) {
         auto* platforms=panel->findChild<QListWidget*>("buildPlatforms");
         auto* version=panel->findChild<QLineEdit*>("buildVersion");
         auto* config=panel->findChild<QComboBox*>("buildConfig");
+        auto* named=panel->findChild<QComboBox*>("namedBuildProfile");
         auto* archive=panel->findChild<QComboBox*>("buildLinuxArchive");
         auto* scene=panel->findChild<QComboBox*>("buildStartupScene");
         auto* bundle=panel->findChild<QLineEdit*>("buildBundleId");
@@ -1313,6 +1317,25 @@ void buildProfilesWorkflow(const fs::path& starter) {
             require(profiles.at("platforms").at("linux").at("linuxArchive")=="xz" &&
                     profiles.at("platforms").at("macos").at("version")=="1.2.3",
                     "Editing a platform must preserve the other profile");
+            require(named && named->count()==2,"Named profile must be visible in Build");
+            named->setCurrentIndex(1);
+            require(platforms->currentItem()->data(Qt::UserRole).toString()=="windows" &&
+                    version->text()=="2.3.4" && !version->isEnabled(),"Named profile settings must be shown as shared settings");
+            require(cn::readJson(settings).at("activeProfile")=="4e852071-b332-45fc-9ca4-c3c0736b73af",
+                    "Named profile selection must be local");
+            auto* playProject=studio.findChild<QAction*>("playProject");
+            auto* stop=studio.findChild<QAction*>("stopPlayer");
+            require(playProject && stop,"Studio needs preview controls");
+            playProject->trigger();
+            const auto stateFile=project.root()/".cnovels/QtPlaytest/player.json";
+            require(QTest::qWaitFor([&]{
+                try { return fs::is_regular_file(stateFile) && cn::readJson(stateFile).value("scene","")=="battle"; }
+                catch (const std::exception&) { return false; }
+            },10000),"Play Project must start in the selected build profile scene");
+            stop->trigger();
+            require(QTest::qWaitFor([&]{return playProject->isEnabled();},5000),"Profile preview must stop");
+            named->setCurrentIndex(0);
+            select("linux");
         }
         require(studio.close(),"Closing Build profiles should not leave a dirty project");
     };

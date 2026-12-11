@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "id": "full",
+  "objects": [
+    {
+      "id": "chapter",
+      "type": "VisualNovel",
+      "asset": "Assets/Novels/second.novel",
+      "mode": "fullscreen",
+      "autoplay": true
+    }
+  ]
+}

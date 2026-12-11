@@ -206,6 +206,34 @@ with tempfile.TemporaryDirectory(prefix="cne-steam-test-") as directory:
     (windows / "steam_appid.txt").write_text("480", encoding="utf-8")
     assert "steam_appid.txt" in command("steam", *options, ok=False)["error"]
 
+    (windows/"steam_appid.txt").unlink()
+
+    # The same project has distinct App IDs and storage for the two editions.
+    demo = {"id": "abe657aa-208e-438c-bd06-0cfbb86e86fc", "name": "Windows Demo",
+            "platform": "windows", "flags": {"DEMO": True},
+            "steam": {"appId": 2234560, "depots": {"windows": 2234561}}}
+    full = {"id": "32b37af8-4ed1-45f1-bf1a-b428dc51e9ef", "name": "Windows Full",
+            "platform": "windows", "flags": {"DEMO": False},
+            "steam": manifest["steam"]}
+    # Keep achievement configuration at the project level.
+    full["steam"] = {key: full["steam"][key] for key in ("appId", "depots")}
+    write(project/"build-profiles.json", {"schema": 1, "profiles": [demo, full]})
+    packaged = {**manifest, "steam": {**manifest["steam"], **demo["steam"]},
+                "buildProfile": {"id": demo["id"], "flags": demo["flags"]}}
+    write(windows/"project.cnproj", packaged)
+    write(windows/"steam-build.json", {"schema": 1, "appId": demo["steam"]["appId"], "platform": "windows",
+                                      "architecture": "x86_64", "profile": demo["id"]})
+    report = command("steam", "--profile", demo["id"], "--artifact", f"windows={windows}", "--preview")
+    assert report["appId"] == demo["steam"]["appId"]
+    assert report["preflight"]["steamworksPlatforms"] == ["windows"]
+    assert all(f"/BuildProfiles/{demo['id']}" in rule["subdirectory"] for rule in report["autoCloud"]["rootPaths"])
+    rejected = command("steam", "--profile", full["id"], "--artifact", f"windows={windows}", "--preview", ok=False)
+    assert "App ID" in rejected["error"], rejected
+    packaged["buildProfile"]["id"] = full["id"]
+    write(windows/"project.cnproj", packaged)
+    rejected = command("steam", "--profile", demo["id"], "--artifact", f"windows={windows}", "--preview", ok=False)
+    assert "build profile" in rejected["error"], rejected
+
     mappings["novel"] = mappings["lua"]
     write(manifest_path, manifest)
     report = command("validate", ok=False)

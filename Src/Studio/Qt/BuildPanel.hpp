@@ -27,6 +27,7 @@ public:
 
     void setProject(const Project* project);
     void refreshScenes();
+    void applyPlayProfile(const Project& snapshot);
     bool busy() const { return building_; }
 
     std::function<bool()> onPrepare;
@@ -34,6 +35,9 @@ public:
 
 private:
     void loadProfile();
+    void loadNamedProfiles();
+    void editNamedProfile(const QString& action);
+    Json runProfileCommand(const QStringList& arguments);
     bool saveProfile();
     void refresh();
     void startBuild(bool runAfter);
@@ -46,6 +50,7 @@ private:
     fs::path resources_;
     const Project* project_=nullptr;
     Json profiles_=Json::object();
+    Json namedProfiles_=Json::array();
     QString platform_;
     QString native_;
     QString architecture_;
@@ -67,6 +72,8 @@ private:
     QLabel* unsupported_;
     QLabel* status_;
     QComboBox* config_;
+    QComboBox* namedProfile_;
+    QPushButton* manageProfiles_;
     QComboBox* scene_;
     QComboBox* linuxArchive_;
     QLineEdit* version_;

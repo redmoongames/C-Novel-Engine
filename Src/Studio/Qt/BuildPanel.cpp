@@ -7,12 +7,16 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
+#include <QFontMetrics>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -24,6 +28,7 @@
 #include <QSysInfo>
 #include <QUrl>
 
+#include <algorithm>
 #include <array>
 
 namespace cn::studio::qt {
@@ -64,6 +69,15 @@ QLabel* wrappedLabel(QWidget* parent) {
     return label;
 }
 
+QString pythonExecutable() {
+#ifdef Q_OS_WIN
+    const auto python=QStandardPaths::findExecutable("python");
+    return python.isEmpty()?QStandardPaths::findExecutable("py"):python;
+#else
+    return QStandardPaths::findExecutable("python3");
+#endif
+}
+
 } // namespace
 
 BuildPanel::BuildPanel(fs::path resources,QWidget* parent)
@@ -71,17 +85,49 @@ BuildPanel::BuildPanel(fs::path resources,QWidget* parent)
     setObjectName("buildPanel");
     auto* layout=new QHBoxLayout(this);
     auto* sidebar=new QVBoxLayout;
+    sidebar->addWidget(new QLabel(tr("Профиль сборки"),this));
+    namedProfile_=new QComboBox(this);
+    namedProfile_->setObjectName("namedBuildProfile");
+    sidebar->addWidget(namedProfile_);
+    manageProfiles_=new QPushButton(tr("Управление профилями"),this);
+    manageProfiles_->setObjectName("manageBuildProfiles");
+    auto* profileMenu=new QMenu(manageProfiles_);
+    const auto profileAction=[&](const QString& name,const QString& command) {
+        profileMenu->addAction(name,this,[this,command]{ editNamedProfile(command); });
+    };
+    profileAction(tr("Создать…"),"create");
+    profileAction(tr("Копировать…"),"copy");
+    profileAction(tr("Переименовать…"),"rename");
+    profileAction(tr("Редактировать настройки…"),"update");
+    profileAction(tr("Удалить…"),"delete");
+    profileAction(tr("Обновить список"),"reload");
+    connect(profileMenu,&QMenu::aboutToShow,this,[this,profileMenu] {
+        const auto actions=profileMenu->actions();
+        const auto id=namedProfile_->currentData().toString();
+        const bool selected=!id.isEmpty() && std::ranges::any_of(namedProfiles_,[&](const Json& p){return setting(p,"id")==id;});
+        actions.front()->setEnabled(desktop(platform_));
+        for (int i=1;i<=4;++i) actions[i]->setEnabled(selected);
+    });
+    manageProfiles_->setMenu(profileMenu);
+    sidebar->addWidget(manageProfiles_);
     sidebar->addWidget(new QLabel(tr("Платформы"),this));
     platforms_=new QListWidget(this);
     platforms_->setObjectName("buildPlatforms");
-    platforms_->setFixedWidth(142);
+    int platformWidth=142;
     constexpr std::array<std::pair<const char*,const char*>,6> platforms{{
         {"macos","macOS"},{"windows","Windows"},{"linux","Linux"},{"android","Android"},{"ios","iOS"},{"web","Web"}
     }};
     for (const auto& [id,name]:platforms) {
-        auto* item=new QListWidgetItem(QString::fromLatin1(name),platforms_);
-        item->setData(Qt::UserRole,QString::fromLatin1(id));
+        const auto platform=QString::fromLatin1(id);
+        const auto label=QString::fromLatin1(name);
+        const bool available=desktop(platform);
+        const auto title=available?label:tr("%1 (недоступно)").arg(label);
+        auto* item=new QListWidgetItem(title,platforms_);
+        item->setData(Qt::UserRole,platform);
+        if (!available) item->setToolTip(tr("Для этой платформы пока нет экспортёра C-Novel."));
+        platformWidth=std::max(platformWidth,platforms_->fontMetrics().horizontalAdvance(title)+24);
     }
+    platforms_->setFixedWidth(platformWidth);
     sidebar->addWidget(platforms_,1);
     layout->addLayout(sidebar);
 
@@ -185,9 +231,29 @@ BuildPanel::BuildPanel(fs::path resources,QWidget* parent)
 
     connect(platforms_,&QListWidget::currentItemChanged,this,[this](QListWidgetItem* item) {
         if (loading_ || !item) return;
-        saveProfile();
+        if (!namedProfile_->currentData().toString().isEmpty()) {
+            const QSignalBlocker block(namedProfile_);
+            namedProfile_->setCurrentIndex(0);
+        }
         platform_=item->data(Qt::UserRole).toString();
         setStatus({});
+        loadProfile();
+        saveProfile();
+    });
+    connect(namedProfile_,&QComboBox::currentIndexChanged,this,[this] {
+        if (loading_ || !project_) return;
+        const auto id=namedProfile_->currentData().toString();
+        for (const auto& profile:namedProfiles_) {
+            if (setting(profile,"id")!=id) continue;
+            const auto target=setting(profile,"platform");
+            for (int i=0;i<platforms_->count();++i) if (platforms_->item(i)->data(Qt::UserRole).toString()==target) {
+                const QSignalBlocker block(platforms_);
+                platform_=target;
+                platforms_->setCurrentRow(i);
+                break;
+            }
+            break;
+        }
         loadProfile();
         saveProfile();
     });
@@ -221,6 +287,7 @@ BuildPanel::BuildPanel(fs::path resources,QWidget* parent)
 void BuildPanel::setProject(const Project* project) {
     project_=project;
     profiles_=Json::object();
+    namedProfiles_=Json::array();
     result_={};
     setStatus({});
     if (project_) {
@@ -234,7 +301,10 @@ void BuildPanel::setProject(const Project* project) {
         const auto state=jsonFile(pathString(project_->root()/".cnovels/build.json"));
         if (field(state,"phase")=="complete") result_=state;
     }
+    loadNamedProfiles();
     platform_=setting(profiles_,"selected",native_);
+    for (const auto& profile:namedProfiles_)
+        if (setting(profile,"id")==namedProfile_->currentData().toString()) platform_=setting(profile,"platform",platform_);
     loading_=true;
     int row=0;
     for (;row<platforms_->count();++row)
@@ -246,6 +316,37 @@ void BuildPanel::setProject(const Project* project) {
     platforms_->setCurrentRow(row);
     loadProfile();
     setEnabled(project_!=nullptr);
+}
+
+void BuildPanel::loadNamedProfiles() {
+    const QSignalBlocker block(namedProfile_);
+    namedProfile_->clear();
+    namedProfiles_=Json::array();
+    namedProfile_->addItem(tr("Без профиля"),QString{});
+    if (!project_) return;
+    const auto path=project_->root()/"build-profiles.json";
+    try {
+        if (fs::exists(path)) {
+            const auto document=readJson(path);
+            if (!document.is_object() || document.value("schema",0)!=1 || !document.contains("profiles") || !document.at("profiles").is_array())
+                throw std::runtime_error("Invalid build-profiles.json");
+            namedProfiles_=document.at("profiles");
+            for (const auto& profile:namedProfiles_)
+                if (profile.is_object() && !setting(profile,"id").isEmpty() && !setting(profile,"name").isEmpty())
+                    namedProfile_->addItem(setting(profile,"name"),setting(profile,"id"));
+        }
+    } catch (const std::exception& error) {
+        setStatus(QString::fromUtf8(error.what()));
+    }
+    const auto active=setting(profiles_,"activeProfile");
+        if (!active.isEmpty()) {
+            auto index=namedProfile_->findData(active);
+            if (index<0) {
+                namedProfile_->addItem(tr("Профиль отсутствует (%1)").arg(active),active);
+                index=namedProfile_->count()-1;
+            }
+            namedProfile_->setCurrentIndex(index);
+        }
 }
 
 void BuildPanel::loadProfile() {
@@ -265,6 +366,17 @@ void BuildPanel::loadProfile() {
     windowsSymbols_->setChecked(profile.contains("windowsSymbols") && profile.at("windowsSymbols")==true);
     linuxArchive_->setCurrentIndex(setting(profile,"linuxArchive")=="xz"?1:0);
     requestedScene_=setting(profile,"startupScene");
+    const auto active=namedProfile_->currentData().toString();
+    if (!active.isEmpty()) for (const auto& named:namedProfiles_) {
+        if (setting(named,"id")!=active) continue;
+        config_->setCurrentIndex(setting(named,"config","Release")=="Debug"?1:0);
+        version_->setText(setting(named,"version",setting(project_->data,"version","0.1.0")));
+        bundleId_->setText(setting(named,"bundleId"));
+        requestedScene_=setting(named,"startupScene");
+        windowsSymbols_->setChecked(named.contains("windowsSymbols") && named.at("windowsSymbols")==true);
+        linuxArchive_->setCurrentIndex(setting(named,"linuxArchive","gz")=="xz"?1:0);
+        break;
+    }
     refreshScenes();
     loading_=false;
     refresh();
@@ -288,19 +400,24 @@ bool BuildPanel::saveProfile() {
     const auto path=project_->root()/".cnovels/build-profiles.json";
     auto updated=profiles_;
     updated["selected"]=platform_.toStdString();
+    const auto active=namedProfile_->currentData().toString();
+    if (active.isEmpty()) updated.erase("activeProfile");
+    else updated["activeProfile"]=active.toStdString();
     if (desktop(platform_)) {
         auto& platforms=updated["platforms"];
         if (!platforms.is_object()) platforms=Json::object();
         auto& profile=platforms[platform_.toStdString()];
         if (!profile.is_object()) profile=Json::object();
-        profile["config"]=platform_!="macos" && !kit_->text().trimmed().isEmpty()?"Release":config_->currentText().toStdString();
-        profile["version"]=version_->text().trimmed().toStdString();
-        profile["startupScene"]=scene_->currentData().toString().toStdString();
         profile["output"]=output_->text().trimmed().toStdString();
-        if (platform_=="macos") profile["bundleId"]=bundleId_->text().trimmed().toStdString();
-        else profile["playerKit"]=kit_->text().trimmed().toStdString();
-        if (platform_=="windows") profile["windowsSymbols"]=windowsSymbols_->isChecked();
-        if (platform_=="linux") profile["linuxArchive"]=linuxArchive_->currentData().toString().toStdString();
+        if (platform_!="macos") profile["playerKit"]=kit_->text().trimmed().toStdString();
+        if (namedProfile_->currentData().toString().isEmpty()) {
+            profile["config"]=platform_!="macos" && !kit_->text().trimmed().isEmpty()?"Release":config_->currentText().toStdString();
+            profile["version"]=version_->text().trimmed().toStdString();
+            profile["startupScene"]=scene_->currentData().toString().toStdString();
+            if (platform_=="macos") profile["bundleId"]=bundleId_->text().trimmed().toStdString();
+            if (platform_=="windows") profile["windowsSymbols"]=windowsSymbols_->isChecked();
+            if (platform_=="linux") profile["linuxArchive"]=linuxArchive_->currentData().toString().toStdString();
+        }
     }
     if (updated==profiles_) return true;
     try {
@@ -337,12 +454,20 @@ void BuildPanel::refresh() {
     form_->setRowVisible(windowsSymbols_,platform_=="windows");
     form_->setRowVisible(linuxArchive_,platform_=="linux");
     form_->setRowVisible(scene_,managed);
-    config_->setEnabled(!hasKit);
-    if (hasKit && config_->currentIndex()!=0) {
+    const bool named=!namedProfile_->currentData().toString().isEmpty();
+    config_->setEnabled(!hasKit && !named);
+    version_->setEnabled(!named);
+    scene_->setEnabled(!named);
+    bundleId_->setEnabled(!named);
+    windowsSymbols_->setEnabled(!named);
+    linuxArchive_->setEnabled(!named);
+    if (hasKit && !named && config_->currentIndex()!=0) {
         const QSignalBlocker block(config_);
         config_->setCurrentIndex(0);
     }
     platforms_->setEnabled(!building_);
+    namedProfile_->setEnabled(!building_);
+    manageProfiles_->setEnabled(!building_);
     details_->setEnabled(!building_);
     progress_->setVisible(building_);
     build_->setVisible(supported);
@@ -379,6 +504,75 @@ QString BuildPanel::sourceTool() {
     return tool;
 }
 
+Json BuildPanel::runProfileCommand(const QStringList& arguments) {
+    const auto manifest=project_->manifest;
+    const auto bundled=resources_/"Tools/cnovels";
+    const auto tool=QFileInfo(pathString(bundled)).isFile()?pathString(bundled):sourceTool();
+    if (tool.isEmpty() || !project_ || project_->manifest!=manifest)
+        throw std::runtime_error("Cannot find Tools/cnovels to manage build profiles");
+    const auto python=pythonExecutable();
+    if (python.isEmpty()) throw std::runtime_error("Python is required to manage build profiles");
+    QProcess resolver;
+    auto environment=QProcessEnvironment::systemEnvironment();
+    environment.insert("PYTHONUTF8","1");
+    resolver.setProcessEnvironment(environment);
+    resolver.start(python,QStringList{tool,"profiles",pathString(manifest)}+arguments);
+    if (!resolver.waitForStarted(5000) || !resolver.waitForFinished(5000))
+        throw std::runtime_error("Build profile command did not finish");
+    const auto output=resolver.readAllStandardOutput();
+    const auto result=QJsonDocument::fromJson(output).object();
+    if (resolver.exitStatus()!=QProcess::NormalExit || resolver.exitCode()!=0 || !result.value("ok").toBool()) {
+        const auto error=field(result,"error");
+        throw std::runtime_error((error.isEmpty()?QString::fromUtf8(resolver.readAllStandardError()):error).toStdString());
+    }
+    return Json::parse(output.constData(),output.constData()+output.size());
+}
+
+void BuildPanel::editNamedProfile(const QString& action) {
+    if (!project_ || building_) return;
+    try {
+        if (action=="reload") {
+            setProject(project_);
+            return;
+        }
+        bool accepted=false;
+        QStringList arguments{action};
+        const auto id=namedProfile_->currentData().toString();
+        if (action!="create") arguments << id;
+        if (action=="delete") {
+            if (QMessageBox::question(this,tr("Удалить профиль"),tr("Удалить профиль «%1»?").arg(namedProfile_->currentText()))
+                !=QMessageBox::Yes) return;
+            if (namedProfile_->currentIndex()!=0) namedProfile_->setCurrentIndex(0);
+        } else if (action=="update") {
+            auto profile=*std::ranges::find_if(namedProfiles_,[&](const Json& p){return setting(p,"id")==id;});
+            profile.erase("id");
+            const auto draft=QInputDialog::getMultiLineText(this,tr("Настройки профиля"),
+                tr("Настройки в JSON. Чтобы сбросить поле, укажите null."),QString::fromStdString(profile.dump(2)),&accepted);
+            if (!accepted) return;
+            arguments << "--json" << draft;
+        } else {
+            const auto name=QInputDialog::getText(this,tr("Профиль сборки"),tr("Имя"),QLineEdit::Normal,
+                                                 action=="rename"?namedProfile_->currentText():QString{},&accepted).trimmed();
+            if (!accepted || name.isEmpty()) return;
+            arguments << "--name" << name;
+            if (action=="create") arguments << "--platform" << platform_;
+        }
+        const auto result=runProfileCommand(arguments);
+        setProject(project_);
+        if (action=="create" || action=="copy") namedProfile_->setCurrentIndex(namedProfile_->findData(setting(result.at("profile"),"id")));
+    } catch (const std::exception& error) {
+        setStatus(QString::fromUtf8(error.what()));
+    }
+}
+
+void BuildPanel::applyPlayProfile(const Project& snapshot) {
+    if (!project_) return;
+    const auto path=project_->root()/".cnovels/build-profiles.json";
+    if (!fs::is_regular_file(path)) return;
+    const auto id=setting(readJson(path),"activeProfile");
+    if (!id.isEmpty()) runProfileCommand({"apply-play",id,"--snapshot",pathString(snapshot.manifest)});
+}
+
 void BuildPanel::startBuild(bool runAfter) {
     if (!project_ || building_) return;
     const auto manifest=project_->manifest;
@@ -392,14 +586,15 @@ void BuildPanel::startBuild(bool runAfter) {
     const auto kit=kit_->text().trimmed();
     const auto bundled=resources_/"Tools/cnovels";
     const bool managed=!project_->data.at("startup").contains("source");
-    const auto tool=managed && config_->currentText()=="Release" && QFileInfo(pathString(bundled)).isFile()
+    const auto named=namedProfile_->currentData().toString();
+    const auto selected=std::ranges::find_if(namedProfiles_,[&](const Json& p){return setting(p,"id")==named;});
+    const auto& local=profiles_.value("platforms",Json::object());
+    const auto sdk=setting(local.value(platform_.toStdString(),Json::object()),"steamSdk");
+    const bool nativeSteam=selected!=namedProfiles_.end() && selected->contains("steam") && !sdk.isEmpty();
+    const auto tool=managed && !nativeSteam && config_->currentText()=="Release" && QFileInfo(pathString(bundled)).isFile()
         ?pathString(bundled):sourceTool();
     if (tool.isEmpty() || !project_ || project_->manifest!=manifest || platform_!=target) return;
-    QString python=QStandardPaths::findExecutable("python3");
-#ifdef Q_OS_WIN
-    python=QStandardPaths::findExecutable("python");
-    if (python.isEmpty()) python=QStandardPaths::findExecutable("py");
-#endif
+    const auto python=pythonExecutable();
     if (python.isEmpty()) {
         setStatus(tr("Установите Python 3 и добавьте его в PATH."));
         return;
@@ -410,23 +605,23 @@ void BuildPanel::startBuild(bool runAfter) {
         return;
     }
 
-    QStringList args{tool,"build",pathString(project_->manifest),"--platform",platform_,"--config",config_->currentText(),
-                     "--version",version};
+    QStringList args{tool,"build",pathString(project_->manifest)};
+    if (!named.isEmpty()) args << "--profile" << named;
+    else args << "--platform" << platform_ << "--config" << config_->currentText() << "--version" << version;
     const auto optional=[&args](const QString& name,const QString& value) {
         if (!value.isEmpty()) args << name << value;
     };
-    optional("--output",output_->text().trimmed());
-    if (managed) optional("--startup-scene",scene_->currentData().toString());
-    if (platform_=="macos") optional("--bundle-id",bundleId_->text().trimmed());
-    else if (managed) optional("--player-kit",kit);
-    if (platform_=="windows" && windowsSymbols_->isChecked()) args << "--windows-symbols";
-    if (platform_=="linux") args << "--linux-archive" << linuxArchive_->currentData().toString();
+    if (named.isEmpty()) optional("--output",output_->text().trimmed());
+    if (named.isEmpty() && managed) optional("--startup-scene",scene_->currentData().toString());
+    if (named.isEmpty() && platform_=="macos") optional("--bundle-id",bundleId_->text().trimmed());
+    else if (named.isEmpty() && managed) optional("--player-kit",kit);
+    if (named.isEmpty() && platform_=="windows" && windowsSymbols_->isChecked()) args << "--windows-symbols";
+    if (named.isEmpty() && platform_=="linux") args << "--linux-archive" << linuxArchive_->currentData().toString();
 
     previousBuildId_=field(jsonFile(pathString(project_->root()/".cnovels/build.json")),"id");
     progressRecorded_=false;
     building_=true;
     runAfter_=runAfter;
-    result_={};
     setStatus(tr("Запуск сборки…"));
     refresh();
     progressTimer_.start();

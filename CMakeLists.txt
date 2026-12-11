@@ -283,6 +283,11 @@ if(BUILD_TESTING)
   set_tests_properties(cne_player_start cne_player_new_game cne_player_interactions PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software" TIMEOUT 20)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME cne_named_build_profiles COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/NamedBuildProfiles.py")
+    add_test(NAME cne_build_profile_runtime COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/Tests/BuildProfileRuntime.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"
+      "$<TARGET_FILE:cnovels_player>" "${cne_starter_project}")
     if(TARGET cnovels_studio)
       add_test(NAME cne_agent_workflow COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/Tests/AgentWorkflow.py" "${CMAKE_CURRENT_SOURCE_DIR}/Tools/cnovels"

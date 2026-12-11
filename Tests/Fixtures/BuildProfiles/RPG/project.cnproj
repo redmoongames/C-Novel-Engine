@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "Build Profiles RPG",
+  "runtime": "cnovels",
+  "language": "en",
+  "startup": {
+    "scene": "start",
+    "showEngineLogo": false
+  },
+  "scenes": {
+    "start": "Assets/Scenes/start.scene",
+    "full": "Assets/Scenes/full.scene"
+  },
+  "variables": {
+    "edition": ""
+  }
+}

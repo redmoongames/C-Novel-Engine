@@ -123,6 +123,7 @@ struct LuaGameplayOptions {
     std::function<std::string_view()> movement;
     std::function<bool(PlayerCommand)> playerCommand;
     const Json* settings=nullptr;
+    const Json* buildFlags=nullptr;
 };
 
 class LuaGameplay {

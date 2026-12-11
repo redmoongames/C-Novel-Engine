@@ -146,6 +146,10 @@ int main(int argc,char** argv) {
                 }
                 result={{"ok",true},{"lines",std::move(lines)}};
             }
+        } else if (action=="--manifest-override" && argc==3) {
+            auto project=cn::Project::open(argumentPath(argv[2]));
+            project.data=cn::Json::parse(std::cin);
+            result=cn::prepareProject(project,true);
         } else if (argc==2) result=cn::prepareProject(cn::Project::open(argumentPath(action)));
         else throw std::runtime_error("Invalid project preparation arguments");
     } catch (const std::exception& error) {

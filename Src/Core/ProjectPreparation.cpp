@@ -48,8 +48,8 @@ void visitObjects(const Json& value,const Visitor& visit) {
 
 class Preparation {
 public:
-    explicit Preparation(const Project& project,const ProjectReferenceSources* drafts=nullptr)
-        : project_(project),root_(project.root()),drafts_(drafts) {}
+    explicit Preparation(const Project& project,const ProjectReferenceSources* drafts=nullptr,bool strictDependencies=false)
+        : project_(project),root_(project.root()),drafts_(drafts),strictDependencies_(strictDependencies) {}
 
     Json run() {
         try {
@@ -75,6 +75,7 @@ private:
     const Project& project_;
     fs::path root_;
     const ProjectReferenceSources* drafts_;
+    bool strictDependencies_;
     Json issues_=Json::array();
     std::set<std::string> files_;
     std::set<std::string> scanned_;
@@ -122,8 +123,13 @@ private:
     }
 
     void file(const fs::path& base,std::string_view reference) {
+        if (reference.empty()) return;
         const auto path=resolve(base,reference);
-        if (path.empty()) return;
+        if (path.empty()) {
+            if (strictDependencies_)
+                issue("dependency.missing",source_,"Cannot find required project file: "+std::string(reference));
+            return;
+        }
         remember(path);
         const auto relative=pathString(path.lexically_relative(root_));
         recordReference("assets",relative);
@@ -263,6 +269,12 @@ private:
         if (extension==".ui" || extension==".rml") readMarkupReferences(path.parent_path(),assetText(path));
         else if (extension==".rcss") styleReferences(path.parent_path(),assetText(path));
         else if (extension==".novel") novelFiles(path);
+        else if (strictDependencies_ && extension==".prefab") {
+            const auto prefab=Json::parse(assetText(path));
+            const auto& object=member(prefab,"object");
+            if (object.is_object())
+                sceneNodes(Json::array({object}),{},true);
+        }
         else if (path.filename().string().ends_with(novelCastSuffix)) {
             const auto cast=readNovelCast(root_,Json::parse(assetText(path)));
             for (const auto& [id,character]:cast.characters) {
@@ -447,7 +459,8 @@ private:
             file(root_,string(item,"worldSprite"));
         }
         for (const auto& item:itemAssetPaths(project_)) file(root_,item);
-        file(root_,"Assets/Fonts/Montserrat-Regular.ttf");
+        if (fs::is_regular_file(root_/"Assets/Fonts/Montserrat-Regular.ttf"))
+            file(root_,"Assets/Fonts/Montserrat-Regular.ttf");
         const auto locales=root_/"Assets/Locales";
         if (fs::is_directory(locales)) {
             for (const auto& entry:fs::directory_iterator(locales)) {
@@ -513,10 +526,10 @@ private:
 
 }
 
-Json prepareProject(const Project& project) {
+Json prepareProject(const Project& project,bool strictDependencies) {
     auto indexed=project;
     indexed.indexMapAssets();
-    return Preparation(indexed).run();
+    return Preparation(indexed,nullptr,strictDependencies).run();
 }
 
 Json projectReferenceIndex(const Project& project,const ProjectReferenceSources& sources) {

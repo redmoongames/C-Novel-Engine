@@ -1,0 +1,1 @@
+<rml version="2" role="rpg" input="overlay"><body><button id="proceed" data-action="script_event edition continue">Open the gate</button></body></rml>

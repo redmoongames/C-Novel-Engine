@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "id": "start",
+  "objects": [
+    {
+      "id": "edition",
+      "type": "Object",
+      "script": {
+        "asset": "Assets/Scripts/edition.lua",
+        "mode": "gameplay"
+      }
+    },
+    {
+      "id": "chapter",
+      "type": "VisualNovel",
+      "asset": "Assets/Novels/opening.novel",
+      "mode": "fullscreen",
+      "autoplay": true
+    }
+  ]
+}
